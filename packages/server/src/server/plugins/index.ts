@@ -22,6 +22,7 @@ import { BUILTIN_PROVIDER_IDS } from "@getpaseo/protocol/provider-manifest";
 import type { DaemonConfigStore } from "../daemon-config-store.js";
 import { type ManagedPluginCandidate, ManagedPluginSources } from "./managed-source.js";
 import { readPluginManifest } from "./manifest.js";
+import { isNativeBuild } from "./native-sidecar.js";
 import { expandTilde } from "../../utils/path.js";
 import { runPluginBuild } from "./preparation.js";
 import { PluginRuntime, type PluginWorktreeManagerRuntime } from "./runtime.js";
@@ -95,7 +96,12 @@ interface PluginServiceDependencies {
   managedSources?: ManagedPluginSources;
   builtinPlugins?: BuiltinPluginLoader;
   onRequiredPluginFailure?: (failure: { pluginId: string; reason: string }) => void;
+  /** How long start() waits for plugins that are not required. Unset waits for all of them. */
+  startupGraceMs?: number;
 }
+
+/** Cached native plugins start in 1 to 3 s; compiling one takes about a minute. */
+const NATIVE_STARTUP_GRACE_MS = 15_000;
 
 function resolvePluginStatus(input: {
   enabled: boolean;
@@ -138,6 +144,13 @@ export class PluginService {
   >();
   private started = false;
   private startupComplete = false;
+  /** Plugins from startup that have not started or failed yet. */
+  private readonly startingPlugins = new Set<string>();
+  private lateStarts: Promise<void> | null = null;
+  private requestStop: () => void = () => undefined;
+  private readonly stopRequested = new Promise<void>((resolve) => {
+    this.requestStop = resolve;
+  });
   private stopping = false;
   private requiredFailureReported = false;
   private readonly settingsListeners = new Set<(pluginId: string, settingsId: string) => void>();
@@ -336,6 +349,15 @@ export class PluginService {
     return () => this.providerListeners.delete(listener);
   }
 
+  /** Settles once plugins that outlasted start() have started or failed. Null when none did. */
+  get pendingStarts(): Promise<void> | null {
+    return this.lateStarts;
+  }
+
+  /**
+   * Starts all plugins. Rejects if a required plugin fails. Other plugins may still be starting
+   * when this returns, see `pendingStarts`; they are published like plugins enabled at runtime.
+   */
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
@@ -374,17 +396,21 @@ export class PluginService {
     });
     if (config.pluginsEnabled === true) {
       let earlierPublished: Promise<unknown> = Promise.resolve();
-      await Promise.all(
-        Object.entries(config.plugins ?? {})
-          .filter(([, source]) => source.enabled !== false)
-          .map(async ([pluginId]) => {
-            const publishTurn = earlierPublished;
-            const starting = this.startConfigured(pluginId, publishTurn);
-            earlierPublished = Promise.all([publishTurn, starting]);
-            await starting;
-            this.notify(pluginId);
-          }),
-      );
+      const required: Promise<void>[] = [];
+      const starts = Object.entries(config.plugins ?? {})
+        .filter(([, source]) => source.enabled !== false)
+        .map(async ([pluginId, source]) => {
+          const publishTurn = earlierPublished;
+          this.startingPlugins.add(pluginId);
+          const starting = this.startConfigured(pluginId, publishTurn).finally(() =>
+            this.startingPlugins.delete(pluginId),
+          );
+          earlierPublished = Promise.all([publishTurn, starting]);
+          if (source.required === true) required.push(starting);
+          await starting;
+          this.notify(pluginId);
+        });
+      await this.waitForStarts(Promise.all(starts), required);
       if (enabledRequired.length > 0) {
         const running = new Set(this.runtime.catalog().map((plugin) => plugin.id));
         const failed = enabledRequired.filter((pluginId) => !running.has(pluginId));
@@ -413,6 +439,36 @@ export class PluginService {
     this.configStore.onFieldChange("providers", () => {
       this.usageSources.invalidateDiscovery();
     });
+  }
+
+  private async waitForStarts(all: Promise<unknown>, required: Promise<void>[]): Promise<void> {
+    const graceMs =
+      this.dependencies.startupGraceMs ?? (isNativeBuild() ? NATIVE_STARTUP_GRACE_MS : undefined);
+    if (graceMs === undefined) {
+      await all;
+      return;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const grace = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, graceMs);
+    });
+    await Promise.race([all, Promise.all([grace, ...required])]);
+    clearTimeout(timer);
+    if (this.startingPlugins.size === 0) {
+      await all;
+      return;
+    }
+    this.logger.info(
+      { plugins: [...this.startingPlugins] },
+      "Accepting clients while plugins are still starting",
+    );
+    const late = (async () => {
+      await all;
+      this.lateStarts = null;
+    })();
+    this.lateStarts = late;
+    // Installs, reloads and enables wait, so none starts a plugin twice. Shutdown does not wait.
+    void this.enqueue(() => Promise.race([late, this.stopRequested]));
   }
 
   async listPlugins(): Promise<PluginListItem[]> {
@@ -450,7 +506,10 @@ export class PluginService {
           item.commit = item.installation.currentRevision;
         }
         const error = this.errors.get(id);
-        if (error && item.status === "failed") item.error = error;
+        if (item.status === "failed") {
+          if (this.startingPlugins.has(id)) item.error = "Plugin is still starting";
+          else if (error) item.error = error;
+        }
         return item;
       }),
     );
@@ -817,6 +876,7 @@ export class PluginService {
   async stopAllPlugins(): Promise<void> {
     this.stopping = true;
     this.globalStartsBlocked = true;
+    this.requestStop();
     const stopping = this.stopAll();
     await this.enqueue(async () => {
       await stopping;

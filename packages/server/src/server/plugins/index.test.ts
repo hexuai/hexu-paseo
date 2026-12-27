@@ -654,6 +654,79 @@ export default function contribute(server) {
     await service.stopAllPlugins();
   });
 
+  it("returns after the grace period and publishes slow plugins when they start", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
+    roots.push(home);
+    const gated = createGatedRuntime();
+    const service = createService(
+      home,
+      {
+        fast: { source: "directory", path: "/plugins/fast" },
+        slow: { source: "directory", path: "/plugins/slow" },
+      },
+      { runtime: gated.runtime, startupGraceMs: 1 },
+    );
+    gated.finish("fast");
+    await service.start();
+
+    expect(await service.listPlugins()).toMatchObject([
+      { id: "fast", status: "running" },
+      { id: "slow", status: "failed", error: "Plugin is still starting" },
+    ]);
+    // An enable during the late start waits for it instead of starting the plugin twice.
+    const enabling = service.enablePlugin("slow");
+    const pending = service.pendingStarts;
+    expect(pending).not.toBeNull();
+    gated.finish("slow");
+    await pending;
+    expect(await enabling).toMatchObject({ id: "slow", status: "running" });
+    expect(gated.begun).toEqual(["fast", "slow"]);
+    expect(service.pendingStarts).toBeNull();
+    await service.stopAllPlugins();
+  });
+
+  it("waits for required plugins past the grace period", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
+    roots.push(home);
+    const gated = createGatedRuntime();
+    const service = createService(
+      home,
+      {
+        guard: { source: "directory", path: "/plugins/guard", required: true },
+        slow: { source: "directory", path: "/plugins/slow" },
+      },
+      { runtime: gated.runtime, startupGraceMs: 1 },
+    );
+    let started = false;
+    const starting = (async () => {
+      await service.start();
+      started = true;
+    })();
+    await expect.poll(() => gated.begun).toEqual(["guard", "slow"]);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(started).toBe(false);
+
+    gated.finish("guard");
+    await starting;
+    expect(catalogIds(service)).toEqual(["guard"]);
+    await service.stopAllPlugins();
+  });
+
+  it("stops without waiting for a plugin that is still starting", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
+    roots.push(home);
+    const gated = createGatedRuntime();
+    const service = createService(
+      home,
+      { slow: { source: "directory", path: "/plugins/slow" } },
+      { runtime: gated.runtime, startupGraceMs: 1 },
+    );
+    await service.start();
+    expect(service.pendingStarts).not.toBeNull();
+    await service.stopAllPlugins();
+    expect(catalogIds(service)).toEqual([]);
+  });
+
   it("starts the other configured plugins when one fails while they are still starting", async () => {
     const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
     roots.push(home);

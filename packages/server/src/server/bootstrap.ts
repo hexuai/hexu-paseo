@@ -1308,6 +1308,8 @@ async function assemblePaseoDaemon({
       !record.workspaceId || !(await workspaceRegistry?.get(record.workspaceId))?.archivedAt,
     dispatch: (agentId, prompt) => {
       if (!wsServer) throw new Error("Daemon is not accepting agent messages");
+      // A client can prompt the agent first while slow plugins hold back its resume.
+      if (agentManager.getAgent(agentId)?.lifecycle === "running") return Promise.resolve();
       return sendPromptToAgent({
         agentMessages: wsServer.agentMessages,
         agentId,
@@ -2266,6 +2268,8 @@ async function assemblePaseoDaemon({
 
   logger.info({ elapsed: elapsed() }, "Bootstrap complete, ready to start listening");
 
+  let stopping = false;
+
   const start = async () => {
     let mainStarted = false;
     try {
@@ -2481,9 +2485,13 @@ async function assemblePaseoDaemon({
             if (pluginStartResult.status === "rejected") {
               throw pluginStartResult.reason;
             }
+            const pendingPluginStarts = pluginRuntime.pendingStarts;
             // Scheduled runs open agents, so dispatch waits until plugins have started.
-            await scheduleService.start();
-            providerSnapshotManager.settlePluginProviders();
+            const startSchedules = async () => {
+              await scheduleService.start();
+              providerSnapshotManager.settlePluginProviders();
+            };
+            if (!pendingPluginStarts) await startSchedules();
             connectAgentMessageLifecycle(wsServer.agentMessages, wsServer.agentQueue, (agentId) =>
               wsServer?.evictAgentNotificationState(agentId),
             );
@@ -2492,7 +2500,18 @@ async function assemblePaseoDaemon({
               waitForResume: (agentId) =>
                 restartRecovery.waitForResume(agentId, new AbortController().signal),
             });
-            restartRecovery.resumePending();
+            if (pendingPluginStarts) {
+              void (async () => {
+                await pendingPluginStarts;
+                if (stopping) return;
+                await startSchedules();
+                if (!stopping) restartRecovery.resumePending();
+              })().catch((error) => {
+                logger.error({ err: error }, "Failed to start schedules after plugins");
+              });
+            } else {
+              restartRecovery.resumePending();
+            }
             // Restore PR watches before subscriptions evaluate whether targets have settled.
             await changeRequestWatches.start();
             await agentSubscriptions.start();
@@ -2558,6 +2577,7 @@ async function assemblePaseoDaemon({
       speechService.start();
       scriptHealthMonitor.start();
     } catch (error) {
+      stopping = true;
       await scheduleService.stop().catch(() => undefined);
       agentMcpTokens.clear();
       await ownerListener?.close().catch(() => undefined);
@@ -2592,6 +2612,7 @@ async function assemblePaseoDaemon({
   };
 
   const stop = async (options?: { keepTerminals?: boolean }) => {
+    stopping = true;
     try {
       const keepTerminals = options?.keepTerminals === true;
       let terminalShutdownError: unknown = null;
