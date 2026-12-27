@@ -1424,6 +1424,8 @@ async function waitForWorkerRecordRemoval(paseoHome: string, workerPid: number):
       () => true,
       (error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return false;
+        // Windows reports EPERM while the removed file still has an open handle.
+        if (error.code === "EPERM") return true;
         throw error;
       },
     )
