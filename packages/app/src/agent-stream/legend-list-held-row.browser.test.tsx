@@ -138,6 +138,9 @@ function mountList(heldRowId: string) {
         .toBeLessThanOrEqual(1);
     }
     await expect.poll(() => listRef.current?.getState().scrollVelocity ?? 1).toBe(0);
+    // react-native-web reports the DOM offset once more 100 ms after the last scroll, which would
+    // undo an adjustment made before then.
+    await wait(150);
   };
   const heldRowTop = () => {
     const state = listRef.current?.getState();
