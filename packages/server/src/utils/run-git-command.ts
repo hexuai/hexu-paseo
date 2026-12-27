@@ -680,6 +680,8 @@ function executeGitCommand<Output>(
       child.on("exit", markProcessExited);
 
       child.on("close", async (exitCode, signal) => {
+        // A proxied spawn and close can arrive together, before waitForSpawnedPid resolves.
+        if (child.pid !== undefined) spawnGitCommandTrace(commandTrace, child.pid);
         if (timer) clearTimeout(timer);
         if (termination) await termination;
         markProcessExited(exitCode, signal);
