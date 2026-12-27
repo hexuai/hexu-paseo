@@ -542,7 +542,13 @@ for (const display of ["collapseToolCalls", "collapseTurns"] as const) {
       const group = page.getByTestId("tool-call-group").first();
       if (display === "collapseTurns") {
         await expect(page.getByTestId("tool-call-badge")).toHaveCount(0);
-        await openToolDetails(page.getByTestId("turn-summary").first());
+        // A click can be lost while the reloaded chat is still mounting.
+        await expect(async () => {
+          if ((await page.getByTestId("tool-call-badge").count()) === 0) {
+            await openToolDetails(page.getByTestId("turn-summary").first());
+          }
+          await expect(page.getByTestId("tool-call-badge").first()).toBeVisible({ timeout: 2_000 });
+        }).toPass({ timeout: 30_000 });
       } else {
         await expect(group).toBeVisible();
         await expect(group.getByTestId("tool-call-badge")).toHaveCount(0);

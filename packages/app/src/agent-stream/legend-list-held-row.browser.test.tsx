@@ -39,6 +39,15 @@ function wait(ms: number): Promise<void> {
   return act(() => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 }
 
+/** Polls because LegendList settles over several frames, which a busy machine can delay. */
+async function expectSettled(read: () => number | undefined, expected: number): Promise<void> {
+  for (let elapsed = 150; elapsed <= 2_000; elapsed += 150) {
+    await wait(150);
+    if (read() === expected) break;
+  }
+  expect(read()).toBe(expected);
+}
+
 const LIST_STYLE = { flex: 1 };
 const ESTIMATED_LIST_SIZE = { width: 300, height: VIEWPORT_HEIGHT };
 const rowStyles = new Map<number, { height: number }>();
@@ -173,9 +182,7 @@ it("anchors a data change on a held row whose top is above the viewport", async 
 
   const inserted: Row = { id: "inserted", height: 30 };
   list.render([...rows.slice(0, 2), inserted, ...rows.slice(2)]);
-  await wait(150);
-
-  expect(list.heldRowTop()).toBe(-20);
+  await expectSettled(() => list.heldRowTop(), -20);
 });
 
 it("anchors a size change on a held row whose top is above the viewport", async () => {
@@ -191,9 +198,7 @@ it("anchors a size change on a held row whose top is above the viewport", async 
   expect(list.heldRowTop()).toBe(-20);
 
   act(() => growRow("row-3", 260));
-  await wait(150);
-
-  expect(list.heldRowTop()).toBe(-20);
+  await expectSettled(() => list.heldRowTop(), -20);
 });
 
 // A long message's show more sits under the text it opens, on the bottom edge of its row. The
@@ -218,12 +223,10 @@ it("keeps the bottom of a row whose trigger sits under its growing content", asy
   expect(triggerBottom).toBe(80);
 
   act(() => growRow("row-3", 260));
-  await wait(150);
-  expect(list.rowBottom("row-3")).toBe(triggerBottom);
+  await expectSettled(() => list.rowBottom("row-3"), triggerBottom);
 
   act(() => growRow("row-3", 60));
-  await wait(150);
-  expect(list.rowBottom("row-3")).toBe(triggerBottom);
+  await expectSettled(() => list.rowBottom("row-3"), triggerBottom);
 });
 
 it("keeps the bottom of a bottom-trigger row whose top is above the viewport", async () => {
@@ -235,12 +238,10 @@ it("keeps the bottom of a bottom-trigger row whose top is above the viewport", a
   expect(triggerBottom).toBe(40);
 
   act(() => growRow("row-3", 260));
-  await wait(150);
-  expect(list.rowBottom("row-3")).toBe(triggerBottom);
+  await expectSettled(() => list.rowBottom("row-3"), triggerBottom);
 
   act(() => growRow("row-3", 60));
-  await wait(150);
-  expect(list.rowBottom("row-3")).toBe(triggerBottom);
+  await expectSettled(() => list.rowBottom("row-3"), triggerBottom);
 });
 
 it("keeps the bottom of a bottom-trigger row that ends below the viewport", async () => {
@@ -254,12 +255,10 @@ it("keeps the bottom of a bottom-trigger row that ends below the viewport", asyn
   expect(rowBottom).toBe(140);
 
   act(() => growRow("row-3", 260));
-  await wait(150);
-  expect(list.rowBottom("row-3")).toBe(rowBottom);
+  await expectSettled(() => list.rowBottom("row-3"), rowBottom);
 
   act(() => growRow("row-3", 60));
-  await wait(150);
-  expect(list.rowBottom("row-3")).toBe(rowBottom);
+  await expectSettled(() => list.rowBottom("row-3"), rowBottom);
 });
 
 it("keeps measured row sizes while the list is not laid out", async () => {
