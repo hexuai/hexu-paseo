@@ -211,8 +211,14 @@ export function preparePorfforTerminalWorkerRuntime(input: {
   paseoVersion: string;
   bundleDirectory: string;
 }): TerminalWorkerEntry {
-  const bundleName = "paseo-terminal-worker";
-  const library = process.platform === "darwin" ? "libpaseo-pty.dylib" : "libpaseo-pty.so";
+  const bundleName =
+    process.platform === "win32" ? "paseo-terminal-worker.exe" : "paseo-terminal-worker";
+  const library =
+    process.platform === "darwin"
+      ? "libpaseo-pty.dylib"
+      : process.platform === "win32"
+        ? "libpaseo-pty.dll"
+        : "libpaseo-pty.so";
   const entries = [bundleName, library, "shell-integration"];
   const hash = createHash("sha256");
   const stagedFiles: StagedFile[] = [];

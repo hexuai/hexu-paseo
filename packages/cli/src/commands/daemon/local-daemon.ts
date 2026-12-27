@@ -64,7 +64,10 @@ export async function launchLocalDaemon(options: {
     return await startDaemonInstance({
       home: resolvePaseoHome({ PASEO_HOME: options.home }),
       command: native
-        ? path.join(path.dirname(process.execPath), "paseo-daemon")
+        ? path.join(
+            path.dirname(process.execPath),
+            process.platform === "win32" ? "paseo-daemon.exe" : "paseo-daemon",
+          )
         : process.execPath,
       args: native ? [] : [...sourceLoaderExecArgv(entry), entry],
       env: process.env,

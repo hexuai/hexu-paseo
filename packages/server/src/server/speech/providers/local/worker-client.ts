@@ -94,11 +94,14 @@ function resolveWorkerExecArgv(): string[] {
 
 export function forkLocalSpeechWorker(forkChild: typeof fork = fork): LocalSpeechWorkerProcess {
   const env = { ...process.env };
-  if (process.versions.v8 === "0.0.0" && process.platform === "linux") {
-    return spawn(path.join(path.dirname(process.execPath), "paseo-speech-worker"), [], {
+  if (process.versions.v8 === "0.0.0") {
+    const workerExe =
+      process.platform === "win32" ? "paseo-speech-worker.exe" : "paseo-speech-worker";
+    return spawn(path.join(path.dirname(process.execPath), workerExe), [], {
       env,
       serialization: "advanced",
       stdio: ["ignore", "ignore", "pipe", "ipc"],
+      windowsHide: true,
     }) as LocalSpeechWorkerProcess;
   }
   applySherpaLoaderEnv(env);

@@ -120,8 +120,15 @@ describe("terminal worker runtime copy", () => {
   it("copies the native executable and preserves earlier native runtime versions", () => {
     const paseoHome = makeDir("tw-porffor-home-");
     const { bundleDirectory } = makeSources();
-    const library = process.platform === "darwin" ? "libpaseo-pty.dylib" : "libpaseo-pty.so";
-    writeFileSync(path.join(bundleDirectory, "paseo-terminal-worker"), "native worker", {
+    const bundleName =
+      process.platform === "win32" ? "paseo-terminal-worker.exe" : "paseo-terminal-worker";
+    const library =
+      process.platform === "darwin"
+        ? "libpaseo-pty.dylib"
+        : process.platform === "win32"
+          ? "libpaseo-pty.dll"
+          : "libpaseo-pty.so";
+    writeFileSync(path.join(bundleDirectory, bundleName), "native worker", {
       mode: 0o755,
     });
     writeFileSync(path.join(bundleDirectory, library), "library v1");
