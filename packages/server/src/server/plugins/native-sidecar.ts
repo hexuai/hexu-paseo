@@ -1,30 +1,35 @@
 import { type ChildProcess, spawn, type StdioOptions } from "node:child_process";
 import path from "node:path";
+import { resolvePaseoHome } from "../paseo-home.js";
 import { attachNativeSidecarCodec } from "./native-sidecar-codec.js";
 
 export const isNativeBuild = (): boolean => process.versions.v8 === "0.0.0";
 
-const NODE_REQUIRED =
-  "This native Paseo build runs external plugins with Node.js. Install Node.js 22 or newer and put it on the daemon's PATH.";
+/** Where the plugin compiler keeps the executables it builds. */
+export const NATIVE_PLUGIN_CACHE_ENV = "PASEO_NATIVE_PLUGIN_CACHE";
 
 /**
- * Native binaries cannot evaluate plugin code, so plugin compilation and plugin processes run
- * under the installed Node.js from bundles shipped beside the executable
- * (scripts/build-plugin-runtime.mjs).
+ * Native binaries cannot evaluate plugin code. They ship a plugin compiler that turns a server
+ * bundle into an executable (compiler-native.ts), and run that executable as the plugin process.
  */
-export function spawnNativeSidecar(
-  entry: "compiler-worker" | "plugin-process",
-  stdio: StdioOptions,
-): ChildProcess {
+export function spawnNativeCompiler(stdio: StdioOptions): ChildProcess {
   const root = path.join(path.dirname(process.execPath), "plugin-runtime");
-  const child = spawn(
-    "node",
-    ["--import", path.join(root, "native-ipc.mjs"), path.join(root, `${entry}.mjs`)],
-    { stdio, windowsHide: true },
-  );
+  return spawnNativeSidecar(path.join(root, "paseo-plugin-compiler"), stdio, {
+    ...process.env,
+    ESBUILD_BINARY_PATH: path.join(root, "esbuild"),
+    [NATIVE_PLUGIN_CACHE_ENV]: path.join(resolvePaseoHome(), "native-plugins"),
+  });
+}
+
+export function spawnNativeSidecar(
+  executable: string,
+  stdio: StdioOptions,
+  env: NodeJS.ProcessEnv = process.env,
+): ChildProcess {
+  const child = spawn(executable, [], { stdio, env, windowsHide: true });
   if (child.pid === undefined) {
     child.once("error", () => {});
-    throw new Error(NODE_REQUIRED);
+    throw new Error(`Could not start ${executable}`);
   }
   attachNativeSidecarCodec(child);
   return child;

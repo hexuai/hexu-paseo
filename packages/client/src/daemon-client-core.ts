@@ -1486,6 +1486,8 @@ const DEFAULT_RECONNECT_BASE_DELAY_MS = 1500;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 30000;
 const FOREGROUND_STALE_CONNECT_MS = 3_000;
 const DEFAULT_SESSION_RPC_TIMEOUT_MS = 60_000;
+/** A native daemon compiles a plugin's server code before it answers. */
+const PLUGIN_BUILD_TIMEOUT_MS = 5 * 60_000;
 // Allow the daemon's 120-second run-start wait to finish and return its result.
 const SEND_AGENT_MESSAGE_TIMEOUT_MS = 150_000;
 // The daemon allows 90s per provider; retain its result through the delivery margin.
@@ -8019,6 +8021,7 @@ export class DaemonClientCore {
       requestId,
       message: { type: "plugin.directory.install.request", requestId, path, ...(id ? { id } : {}) },
       responseType: "plugin.directory.install.response",
+      timeout: PLUGIN_BUILD_TIMEOUT_MS,
     });
     return payload.plugin;
   }
@@ -8043,7 +8046,7 @@ export class DaemonClientCore {
         ...(input.ref ? { ref: input.ref } : {}),
       },
       responseType: "plugin.source.install.response",
-      timeout: 5 * 60 * 1000,
+      timeout: PLUGIN_BUILD_TIMEOUT_MS,
     });
     return payload.plugin;
   }

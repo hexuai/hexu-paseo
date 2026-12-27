@@ -105,7 +105,7 @@ interface IpcEndpoint {
   emit(event: string | symbol, ...args: never[]): boolean;
 }
 
-/** Applied to the ChildProcess in the daemon and to `process` in the Node child. */
+/** Applied to the ChildProcess in the daemon and to `process` in the child. */
 export function attachNativeSidecarCodec(endpoint: IpcEndpoint): void {
   const send = endpoint.send?.bind(endpoint) as
     | ((message: string, ...rest: unknown[]) => boolean)

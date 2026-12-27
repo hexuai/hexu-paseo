@@ -408,9 +408,6 @@ function resolveWorkerExecArgv(): string[] {
 }
 
 export function spawnPluginChild(forkChild: typeof fork = fork): PluginChild {
-  if (isNativeBuild()) {
-    return spawnNativeSidecar("plugin-process", ["ignore", "pipe", "pipe", "ipc"]) as PluginChild;
-  }
   const workerPath = fileURLToPath(resolveWorkerUrl());
   if ("paseoAot" in globalThis) {
     const aotEnv = { ...process.env };
@@ -1413,13 +1410,17 @@ export class PluginRuntime {
         sessionClosed: null,
       };
     }
+    // A native build's compiler returns the plugin's executable instead of its code.
+    const native = isNativeBuild();
     return this.launchPlugin({
       pluginId,
       name: manifest.name ?? pluginId,
       pluginDirectory: directory,
       requirements: manifest.requirements,
-      child: this.spawnChild(),
-      bundle: serverBundle,
+      child: native
+        ? (spawnNativeSidecar(serverBundle, ["ignore", "pipe", "pipe", "ipc"]) as PluginChild)
+        : this.spawnChild(),
+      bundle: native ? "" : serverBundle,
       clientBundle: bundles.clientBundle ?? "",
     });
   }

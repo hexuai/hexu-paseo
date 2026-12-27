@@ -1311,7 +1311,8 @@ export function createPluginWorker(options: {
   return { shutdown };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+/** Serves the daemon over this process's IPC channel. `load` turns the received bundle into the plugin. */
+export function runPluginProcess(load: (bundle: string) => PluginServerContribution): void {
   let worker: ReturnType<typeof createPluginWorker> | null = null;
   let closedByShutdown = false;
   const handlers = new Set<(message: PluginProcessRequest) => void>();
@@ -1356,7 +1357,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
           try {
             const { initializeEnvironmentProxy } = await import("../network/index.js");
             initializeEnvironmentProxy();
-            worker = createPluginWorker({ channel, contribute: evaluateBundle(bundle) });
+            worker = createPluginWorker({ channel, contribute: load(bundle) });
             deliverMessage(raw);
             for (const queued of queuedMessages.splice(0)) deliverMessage(queued);
           } catch (error) {
@@ -1372,3 +1373,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     deliverMessage(raw);
   });
 }
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) runPluginProcess(evaluateBundle);

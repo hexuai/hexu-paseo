@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import pLimit from "p-limit";
 import { ZodError } from "zod";
 import type * as build from "./compiler-build.js";
-import { isNativeBuild, spawnNativeSidecar } from "./native-sidecar.js";
+import { isNativeBuild, spawnNativeCompiler } from "./native-sidecar.js";
 import type { PluginManifest } from "./manifest.js";
 import type { CompilerReply } from "./compiler-worker.js";
 
@@ -94,7 +94,7 @@ export class PluginCompiler {
       : [];
     let child: ChildProcess;
     if (isNativeBuild()) {
-      child = spawnNativeSidecar("compiler-worker", ["ignore", "inherit", "inherit", "ipc"]);
+      child = spawnNativeCompiler(["ignore", "inherit", "inherit", "ipc"]);
     } else if ("paseoAot" in globalThis) {
       const aotEnv = { ...process.env };
       delete aotEnv.BUN_BE_BUN;
