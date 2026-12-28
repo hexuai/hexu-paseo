@@ -106,7 +106,8 @@ export interface ManagedProcessRegistry {
   record(input: ManagedProcessRecordInput): Promise<ManagedProcessRecord>;
   remove(id: string): Promise<void>;
   list(): Promise<ManagedProcessRecord[]>;
-  reapStale(): Promise<ManagedProcessReapResult>;
+  /** Ends the processes earlier daemons left, except those with a pid in `inUse`. */
+  reapStale(inUse?: ReadonlySet<number>): Promise<ManagedProcessReapResult>;
 }
 
 interface ManagedProcessRegistryOptions {
@@ -294,11 +295,11 @@ class FileBackedManagedProcessRegistry implements ManagedProcessRegistry {
     return entries.map((entry) => entry.record);
   }
 
-  async reapStale(): Promise<ManagedProcessReapResult> {
-    return this.runSerialized(() => this.reapStaleUnlocked());
+  async reapStale(inUse: ReadonlySet<number> = new Set()): Promise<ManagedProcessReapResult> {
+    return this.runSerialized(() => this.reapStaleUnlocked(inUse));
   }
 
-  private async reapStaleUnlocked(): Promise<ManagedProcessReapResult> {
+  private async reapStaleUnlocked(inUse: ReadonlySet<number>): Promise<ManagedProcessReapResult> {
     const result: ManagedProcessReapResult = {
       checked: 0,
       dead: 0,
@@ -309,7 +310,7 @@ class FileBackedManagedProcessRegistry implements ManagedProcessRegistry {
     };
 
     for (const entry of await this.readEntries()) {
-      if (this.recordRemovedDuringReap(entry.record.id)) continue;
+      if (this.recordRemovedDuringReap(entry.record.id) || inUse.has(entry.record.pid)) continue;
       result.checked += 1;
       try {
         const inspection = await this.processTable.inspect(entry.record.pid);

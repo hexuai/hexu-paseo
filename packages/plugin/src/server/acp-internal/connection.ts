@@ -58,12 +58,15 @@ import { AcpFormElicitation } from "./elicitation.js";
 import { ObserverSessionTree } from "./observer-session-tree.js";
 import { standardToolCallDetail } from "./tool-call-detail.js";
 import {
+  PROCESS_MARK_METHOD,
   PROVIDER_PROTOCOL_VERSION,
   isJsonValue,
   negotiateProviderCapabilities,
   parseProviderInput,
   parseStrictProviderEvent,
   requireProviderCapabilities,
+  type OpenProviderProcess,
+  type ProcessMark,
   type ProviderCatalog,
   type ProviderCapability,
   type ProviderClientInfo,
@@ -80,6 +83,7 @@ import {
   type ProviderPermissionResponse,
   type ProviderToolCallDetail,
   type ProviderPersistence,
+  type ProviderProcess,
   type ProviderSessionConfig,
   type ProviderSetting,
   type ProviderTimelineItem,
@@ -141,6 +145,7 @@ export async function createAcpProviderConnection(
   const supportedCapabilities: ProviderCapability[] = [...ADAPTER_CAPABILITIES];
   // A connector stream has no process of its own to wrap.
   if (options.command) supportedCapabilities.push("session.launch_wrap");
+  if (options.command && request.openProcess) supportedCapabilities.push("session.host_process");
   if (probe.agentCapabilities.promptCapabilities?.image) {
     supportedCapabilities.push("prompt.image");
   }
@@ -211,6 +216,7 @@ export async function createAcpProviderConnection(
   const state: AcpConnectionState = {
     options,
     launch: request.launch,
+    openProcess: request.openProcess,
     clientInfo,
     capabilities,
     sessions,
@@ -292,6 +298,7 @@ export async function createAcpProviderConnection(
 
 interface AcpConnectionState {
   launch?: ProviderLaunch;
+  openProcess?: OpenProviderProcess;
   clientInfo: ProviderClientInfo;
   options: RunAcpProviderOptions;
   capabilities: readonly ProviderCapability[];
@@ -530,6 +537,7 @@ async function openSession(
     cwd: input.config.cwd,
     env: input.config.env,
     wrap: input.config.wrap,
+    openProcess: input.process ? state.openProcess : undefined,
     emit: state.emit,
     onRetired: (error) => state.retireSession(input.sessionId, error),
   });
@@ -574,6 +582,8 @@ interface StartRuntimeOptions {
   cwd?: string;
   env: Readonly<Record<string, string>>;
   wrap?: readonly [string, ...string[]];
+  /** Runs the agent in Paseo instead of in this process. */
+  openProcess?: OpenProviderProcess;
   /** Aborting it during startup closes the runtime and rejects with the abort reason. */
   signal?: AbortSignal;
   emit(event: ProviderEvent): void;
@@ -617,6 +627,8 @@ interface ActivePrompt {
   retired: boolean;
   wirePromptsInFlight: number;
   wirePromptLane: Promise<void>;
+  /** Counts this turn's messages without a `messageId`, so replaying the turn names them alike. */
+  unnamedMessages: number;
   lastPromptResponseWireSeq: number | null;
   crossedEndTurn: boolean;
   replyState: DeferredReplyState;
@@ -660,6 +672,29 @@ function beginOrderedLoad(historyLane: Promise<void>): OrderedLoad {
     releaseLive = resolve;
   });
   return { historyLane, liveReady, releaseLive };
+}
+
+function resolveProcessLaunch(
+  options: StartRuntimeOptions,
+  command: readonly string[],
+): ProviderLaunch {
+  // COMPAT(pluginProviderLaunch): added in v0.10.0, remove after 2027-03-29 once plugin host floor >= v0.10.0.
+  // Standalone callers and older hosts do not send a daemon-resolved launch.
+  const launch = options.launch ?? {
+    command: command[0],
+    args: command.slice(1),
+    env: process.env,
+  };
+  const effectiveEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(launch.env)) {
+    if (typeof value === "string") effectiveEnv[key] = value;
+  }
+  Object.assign(effectiveEnv, options.env);
+  return {
+    command: launch.command,
+    args: [...launch.args],
+    env: effectiveEnv,
+  };
 }
 
 class AcpRuntime {
@@ -734,10 +769,13 @@ class AcpRuntime {
   private readonly observers: AcpSessionObserver[] = [];
   private closeObserversPromise: Promise<void> | null = null;
   private observersClosed = false;
+  /** Set until an interrupted agent's messages were repeated; observers read what they led to. */
+  private startObserversAfterReplay: (() => Promise<void>) | null = null;
 
   static async start(options: StartRuntimeOptions): Promise<AcpRuntime> {
     options.signal?.throwIfAborted();
     let child: ChildProcessWithoutNullStreams | null = null;
+    let hosted: ProviderProcess | null = null;
     let spawnFailure: Promise<never> | null = null;
     let stream: Stream;
     let effectiveLaunch: ProviderLaunch | undefined;
@@ -749,35 +787,35 @@ class AcpRuntime {
     let onPartialWireRead: (() => void) | null = null;
     let onStreamLimit: ((error: ProviderStreamLimitError) => void) | null = null;
     if (options.options.command) {
-      // COMPAT(pluginProviderLaunch): added in v0.10.0, remove after 2027-03-29 once plugin host floor >= v0.10.0.
-      // Standalone callers and older hosts do not send a daemon-resolved launch.
-      const launch = options.launch ?? {
-        command: options.options.command[0],
-        args: options.options.command.slice(1),
-        env: process.env,
-      };
-      const effectiveEnv: Record<string, string> = {};
-      for (const [key, value] of Object.entries(launch.env)) {
-        if (typeof value === "string") effectiveEnv[key] = value;
+      effectiveLaunch = resolveProcessLaunch(options, options.options.command);
+      if (options.openProcess) {
+        hosted = options.openProcess({
+          ...effectiveLaunch,
+          sessionId: options.boundarySessionId,
+          cwd: options.cwd,
+          wrap: options.wrap,
+        });
+        spawnFailure = hosted.exited.then((reason) => {
+          throw new Error(reason);
+        });
+        const owned = ownConnectorStream(hosted as unknown as Stream);
+        stream = owned.stream;
+        closeConnector = owned.close;
+        whenConnectorClosed = owned.whenClosed;
+      } else {
+        child = spawnProcess(effectiveLaunch.command, effectiveLaunch.args, {
+          wrap: options.wrap,
+          cwd: options.cwd,
+          env: effectiveLaunch.env,
+          stdio: "pipe",
+        });
+        spawnFailure = new Promise<never>((_resolve, reject) => child!.once("error", reject));
+        child.stderr.on("data", () => undefined);
+        const output = Writable.toWeb(child.stdin) as unknown as NodeWritableStream;
+        const rawInput = Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>;
+        const input = observePartialWireReads(rawInput, () => onPartialWireRead?.());
+        stream = createBoundedAcpNdJsonStream(output, input, (error) => onStreamLimit?.(error));
       }
-      Object.assign(effectiveEnv, options.env);
-      effectiveLaunch = {
-        command: launch.command,
-        args: [...launch.args],
-        env: effectiveEnv,
-      };
-      child = spawnProcess(launch.command, launch.args, {
-        wrap: options.wrap,
-        cwd: options.cwd,
-        env: effectiveEnv,
-        stdio: "pipe",
-      });
-      spawnFailure = new Promise<never>((_resolve, reject) => child!.once("error", reject));
-      child.stderr.on("data", () => undefined);
-      const output = Writable.toWeb(child.stdin) as unknown as NodeWritableStream;
-      const rawInput = Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>;
-      const input = observePartialWireReads(rawInput, () => onPartialWireRead?.());
-      stream = createBoundedAcpNdJsonStream(output, input, (error) => onStreamLimit?.(error));
     } else {
       if (options.wrap) throw new Error("An ACP connector cannot run behind a launch wrap");
       const owned = ownConnectorStream(await options.options.connector());
@@ -788,6 +826,7 @@ class AcpRuntime {
     const runtime = new AcpRuntime(
       stream,
       child,
+      hosted,
       closeConnector,
       whenConnectorClosed,
       options,
@@ -830,6 +869,7 @@ class AcpRuntime {
   private constructor(
     stream: Stream,
     child: ChildProcessWithoutNullStreams | null,
+    hosted: ProviderProcess | null,
     closeConnector: (options?: { force?: boolean; timeoutMs?: number }) => Promise<void>,
     whenConnectorClosed: () => Promise<void> | null,
     private readonly options: StartRuntimeOptions,
@@ -897,8 +937,8 @@ class AcpRuntime {
       ),
     );
     void this.connection.closed.then(() => {
-      if (child) {
-        // The pipe can close and reject pending RPCs before the child emits "close".
+      if (child || hosted) {
+        // The pipe can close and reject pending RPCs before the exit is known.
         this.hadWorkAtTransportClose = this.hasPendingWork();
       } else {
         this.handleUnexpectedExit("ACP transport closed unexpectedly");
@@ -920,6 +960,7 @@ class AcpRuntime {
     child?.once("close", (code, signal) => {
       this.handleUnexpectedExit(`ACP process exited (${signal ?? code ?? "unknown"})`);
     });
+    void hosted?.exited.then((reason) => this.handleUnexpectedExit(reason));
   }
 
   isUsable(): boolean {
@@ -982,7 +1023,14 @@ class AcpRuntime {
       cwd: input.config.cwd,
     });
     this.emitConfig();
-    this.startSessionObservers(input, sessionCapabilities, isLoadedReplay);
+    if (input.process === "interrupted") {
+      this.startObserversAfterReplay = async () => {
+        this.startSessionObservers(input, sessionCapabilities, isLoadedReplay);
+        await this.settleObservers(isConnectionClosed);
+      };
+    } else {
+      this.startSessionObservers(input, sessionCapabilities, isLoadedReplay);
+    }
     this.orderedLoad?.releaseLive(true);
     this.orderedLoad = null;
     await this.finishSessionOpen(isConnectionClosed);
@@ -1201,6 +1249,7 @@ class AcpRuntime {
       retired: false,
       wirePromptsInFlight: 1,
       wirePromptLane: Promise.resolve(),
+      unnamedMessages: 0,
       lastPromptResponseWireSeq: null,
       crossedEndTurn: false,
       replyState: "idle",
@@ -2131,7 +2180,10 @@ class AcpRuntime {
     }
     let id = this.fallbackChunkIds.get(kind);
     if (!id) {
-      id = `${kind}:${++this.messageSequence}`;
+      const active = this.activePrompt;
+      id = active
+        ? `${kind}:${active.turnId}:${++active.unnamedMessages}`
+        : `${kind}:${++this.messageSequence}`;
       this.fallbackChunkIds.set(kind, id);
     }
     return id;
@@ -2443,6 +2495,7 @@ class AcpRuntime {
       launch: this.effectiveLaunch,
       wrap: input.config.wrap,
       history: isLoadedReplay ? "replay" : "skip",
+      stillRunning: input.process === "interrupted",
       emit: (event) => this.emitObserverEvent(event, sessionTree),
     };
     for (const transformer of this.transformers) {
@@ -2529,7 +2582,26 @@ class AcpRuntime {
     return this.options.options.acpOptions?.includeToolCall?.(snapshot) ?? true;
   }
 
+  /**
+   * Drains twice: the first covers the messages before the mark, and the second the turn that a
+   * prompt response among them ends after a drain of its own.
+   */
+  private async returnProcessMark({ id, replayEnded }: ProcessMark): Promise<void> {
+    await this.drainNotifications();
+    await this.drainNotifications();
+    if (replayEnded) {
+      await this.startObserversAfterReplay?.();
+      this.startObserversAfterReplay = null;
+    }
+    await this.connection.extNotification(PROCESS_MARK_METHOD, { id });
+  }
+
   private vendorNotification(method: string, params: unknown): void {
+    if (method === PROCESS_MARK_METHOD) {
+      // It fails only when the agent is gone, and then nobody waits for the mark.
+      this.returnProcessMark(params as ProcessMark).catch(() => undefined);
+      return;
+    }
     const notification = { method, params: jsonValue(params) };
     const context = { sessionId: this.options.boundarySessionId };
     for (const transformer of this.transformers) {
