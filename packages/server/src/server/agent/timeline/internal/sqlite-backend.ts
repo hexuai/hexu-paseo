@@ -25,6 +25,7 @@ import {
   type TimelineSearchPage,
   type TimelineSearchRow,
   foldTimelineRow,
+  toTimelineSearchRow,
   mergeAssistantEntries,
   type ProjectedTimelineRow,
   type TimelineRetirement,
@@ -198,6 +199,8 @@ export const timelineSchema: SchemaModule = {
            (scope_id, seq_start, seq_end, item_type) WHERE retired_by IS NULL`,
         ),
     },
+    // Earlier masks describe unbounded text, and some a different entity decoding.
+    { up: (sql) => sql.exec("DELETE FROM timeline_search_pages") },
   ],
 };
 
@@ -1048,10 +1051,10 @@ function readSearchPage(
     end_seq: number;
     seq_start: number | null;
     item_type: TimelineSearchRow["item"]["type"] | null;
-    text_json: string | null;
+    item_json: string | null;
   }>(
     "SELECT ranges.end_seq, rows.seq_start, rows.item_type, " +
-      "CASE WHEN rows.item_type = 'user_message' THEN rows.row -> '$.item.text' END AS text_json " +
+      "rows.row -> '$.item' AS item_json " +
       "FROM timeline_source_ranges AS ranges " +
       "LEFT JOIN timeline_rows AS rows INDEXED BY timeline_rows_search_cover " +
       "ON rows.scope_id = ranges.scope_id " +
@@ -1083,22 +1086,11 @@ function readSearchPage(
       ? readTextBySeq(sql, id, assistantKeys, minAssistantSeq, maxAssistantSeq)
       : undefined;
   const rows: TimelineSearchRow[] = [];
-  for (const { end_seq, seq_start, item_type, text_json } of ranges) {
+  for (const { end_seq, seq_start, item_type, item_json } of ranges) {
     if (end_seq > throughSeq || item_type === null) continue;
-    if (item_type === "assistant_message") {
-      rows.push({
-        seqEnd: end_seq,
-        item: {
-          type: item_type,
-          text: seq_start !== null ? (assistantText?.get(seq_start) ?? "") : "",
-        },
-      });
-    } else if (text_json !== null) {
-      rows.push({
-        seqEnd: end_seq,
-        item: { type: item_type, text: JSON.parse(text_json) as string },
-      });
-    }
+    const item = JSON.parse(item_json!) as Parameters<typeof toTimelineSearchRow>[2];
+    if (item.type === "assistant_message") item.text = assistantText?.get(seq_start!) ?? "";
+    rows.push(toTimelineSearchRow(seq_start!, end_seq, item));
   }
   return {
     rows,

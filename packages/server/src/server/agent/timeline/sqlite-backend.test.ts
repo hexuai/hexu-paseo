@@ -777,8 +777,8 @@ describe("SQLite timeline reads", () => {
     backend.append(target, [chunk("c"), entry({ type: "user_message", text: "next" })]);
     expect(backend.searchRows(target, 2, 5)).toEqual({
       rows: [
-        { seqEnd: 4, item: { type: "assistant_message", text: "abc" } },
-        { seqEnd: 5, item: { type: "user_message", text: "next" } },
+        { seqStart: 2, seqEnd: 4, item: { type: "assistant_message", text: "abc" } },
+        { seqStart: 5, seqEnd: 5, item: { type: "user_message", text: "next" } },
       ],
       endSeq: 5,
     });

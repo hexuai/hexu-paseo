@@ -10790,6 +10790,7 @@ export class Session {
       const result = await this.agentManager.searchTimeline(msg.agentId, {
         query: msg.query,
         cursor: msg.cursor,
+        signal,
       });
       const epoch = this.wireEpoch(result.epoch, result.retirementCount, source);
       this.emitForSource(

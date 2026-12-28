@@ -1,7 +1,5 @@
-import type { SearchPageFilter } from "./page-filter.js";
 import { TimelineDeliveryHistory, type TimelineDelivery } from "../../timeline-delivery.js";
 import { randomUUID } from "node:crypto";
-import { setImmediate } from "node:timers/promises";
 import type {
   AgentMetric,
   HistoryReply,
@@ -19,11 +17,7 @@ import type {
   AgentTimelineRow,
   TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
-import type {
-  ProjectedTimelineRow,
-  TimelineRetirement,
-  TimelineSearchPage,
-} from "../../timeline-projection.js";
+import type { ProjectedTimelineRow, TimelineRetirement } from "../../timeline-projection.js";
 import type { ProviderSubagentDescriptor } from "../../provider-subagents/store.js";
 import type {
   AgentTimelineBackend,
@@ -43,13 +37,8 @@ import type {
 import { toTimelinePrompt, UnknownTimelineError, type PromptTimelineRow } from "./backend.js";
 import { MemoryTimelineBackend } from "./memory-backend.js";
 import { planProviderHistory, type ProviderHistoryPlan } from "./provider-history.js";
-import {
-  TIMELINE_SEARCH_PAGE_SIZE,
-  compileSearchQuery,
-  matchTimelineSearchRow,
-  type TimelineSearchLocation,
-} from "./search.js";
-
+import { readSearchBatches, searchTimeline, type TimelineSearchLocation } from "./search.js";
+import { compileSearchPageFilter } from "./page-filter.js";
 export type { TimelineSearchLocation } from "./search.js";
 
 export type {
@@ -143,7 +132,7 @@ export interface TimelineWalkBackOptions {
 export interface TimelineSearchOptions {
   query: string;
   cursor?: number;
-  batchSize?: number;
+  signal?: AbortSignal;
 }
 
 export interface TimelineSearchResult {
@@ -543,17 +532,6 @@ export class AgentTimeline {
     return this.run(scope, () => this.backendFor(scope).fetch(scope, options));
   }
 
-  searchRows(
-    scope: TimelineScope,
-    afterSeq: number,
-    throughSeq: number,
-    filter?: SearchPageFilter,
-  ): Promise<TimelineSearchPage> {
-    return this.run(scope, () =>
-      this.backendFor(scope).searchRows(scope, afterSeq, throughSeq, filter),
-    );
-  }
-
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
     return this.run(scope, () => this.backendFor(scope).readRows(scope));
   }
@@ -567,70 +545,40 @@ export class AgentTimeline {
     scope: TimelineScope,
     options: TimelineWalkBackOptions = {},
   ): AsyncGenerator<ProjectedTimelineRow, void, undefined> {
-    return this.walk(scope, "backward", {
-      cursorSeq: options.beforeSeq,
-      batchSize: options.batchSize,
-      expected: options.expected,
-    });
+    return this.walk(scope, options);
   }
 
   /**
-   * Searches active projected user and assistant messages forward from `cursor`
-   * (`seqStart > cursor`) in bounded batches. Rejects with `TimelineHistoryChangedError`
-   * if history changes mid-search.
+   * Searches active projected user and assistant messages that start after `cursor`, each bounded
+   * as `walkBack` bounds it. Reads pages of source sequences, including rows appended while it
+   * runs. Rejects with `TimelineHistoryChangedError` if history is rewound or replaced mid-search.
    */
   async search(
     scope: TimelineScope,
     options: TimelineSearchOptions,
   ): Promise<TimelineSearchResult> {
+    const { query, cursor, signal } = options;
+    signal?.throwIfAborted();
     const head = await this.run(scope, () => this.requireHead(scope));
-    const locations: TimelineSearchLocation[] = [];
-    const trimmedQuery = options.query.trim();
-    if (!trimmedQuery) {
-      return {
-        epoch: head.epoch,
-        retirementCount: head.retirementCount,
-        locations,
-        nextCursor: null,
-      };
-    }
-    const compiled = compileSearchQuery(trimmedQuery);
-    let nextCursor: number | null = null;
-    let lastYield = performance.now();
+    const filter = compileSearchPageFilter(query);
+    const readPage = (afterSeq: number, throughSeq: number) =>
+      this.run(scope, async () => {
+        assertSameHistoryHead(await this.requireHead(scope), head);
+        return this.backendFor(scope).searchRows(scope, afterSeq, throughSeq, filter);
+      });
     try {
-      for await (const entry of this.walkForward(scope, {
-        afterSeq: options.cursor,
-        batchSize: options.batchSize,
-        expected: head,
-      })) {
-        const match = await matchTimelineSearchRow(entry, compiled);
-        if (match) {
-          if (locations.length === TIMELINE_SEARCH_PAGE_SIZE) {
-            nextCursor = locations[TIMELINE_SEARCH_PAGE_SIZE - 1]!.seq;
-            break;
-          }
-          locations.push(match);
-        }
-        if (performance.now() - lastYield >= 8) {
-          await setImmediate();
-          lastYield = performance.now();
-        }
-      }
+      const batches = readSearchBatches(readPage, Number.MAX_SAFE_INTEGER, cursor, signal);
+      const result = await searchTimeline({ batches, query, cursor });
       await this.run(scope, async () => {
         assertSameHistoryHead(await this.requireHead(scope), head);
       });
+      return { ...result, epoch: head.epoch, retirementCount: head.retirementCount };
     } catch (error) {
       if (error instanceof TimelineHistoryChangedError) {
         throw new TimelineHistoryChangedError("History changed; search again");
       }
       throw error;
     }
-    return {
-      epoch: head.epoch,
-      retirementCount: head.retirementCount,
-      locations,
-      nextCursor,
-    };
   }
 
   /** The active user prompt rows and the head they belong to, without replies or tool output. */
@@ -928,35 +876,15 @@ export class AgentTimeline {
     }
   }
 
-  private walkForward(
-    scope: TimelineScope,
-    options: {
-      afterSeq?: number;
-      batchSize?: number;
-      expected?: Pick<TimelineHead, "epoch" | "retirementCount">;
-    } = {},
-  ): AsyncGenerator<ProjectedTimelineRow, void, undefined> {
-    return this.walk(scope, "forward", {
-      cursorSeq: options.afterSeq,
-      batchSize: options.batchSize,
-      expected: options.expected,
-    });
-  }
-
   private async *walk(
     scope: TimelineScope,
-    direction: "backward" | "forward",
-    options: {
-      cursorSeq?: number;
-      batchSize?: number;
-      expected?: Pick<TimelineHead, "epoch" | "retirementCount">;
-    } = {},
+    options: TimelineWalkBackOptions,
   ): AsyncGenerator<ProjectedTimelineRow, void, undefined> {
     const batchSize = normalizeWalkBatchSize(options.batchSize);
     let pinned: Pick<TimelineHead, "epoch" | "retirementCount"> | null = options.expected
       ? { epoch: options.expected.epoch, retirementCount: options.expected.retirementCount }
       : null;
-    let cursorSeq = options.cursorSeq;
+    let beforeSeq = options.beforeSeq;
     for (;;) {
       const batch = await this.run(scope, async () => {
         const head = await this.requireHead(scope);
@@ -965,17 +893,14 @@ export class AgentTimeline {
         } else {
           assertSameHistoryHead(head, pinned);
         }
-        const backend = this.backendFor(scope);
-        return direction === "backward"
-          ? await backend.rowsBefore(scope, { beforeSeq: cursorSeq, limit: batchSize })
-          : await backend.rowsAfter(scope, { afterSeq: cursorSeq, limit: batchSize });
+        return await this.backendFor(scope).rowsBefore(scope, { beforeSeq, limit: batchSize });
       });
       if (batch.length === 0) return;
       for (const row of batch) {
         yield boundProjectedRow(row);
       }
       if (batch.length < batchSize) return;
-      cursorSeq = batch[batch.length - 1]!.seqStart;
+      beforeSeq = batch[batch.length - 1]!.seqStart;
     }
   }
 
