@@ -1217,14 +1217,11 @@ export class PluginAgentClientRegistry {
       if (this.providers.has(id)) continue;
       const client = new PluginAgentClient(registration, this.logger);
       const clients = new Set([client]);
-      const definition = createPluginProviderDefinition(
-        registration,
-        (logger, runtimeSettings) => {
-          const configuredClient = new PluginAgentClient(registration, logger, runtimeSettings);
-          clients.add(configuredClient);
-          return configuredClient;
-        },
-      );
+      const definition = createPluginProviderDefinition(registration, (logger, runtimeSettings) => {
+        const configuredClient = new PluginAgentClient(registration, logger, runtimeSettings);
+        clients.add(configuredClient);
+        return configuredClient;
+      });
       this.providers.set(id, { registration, client, definition, clients });
     }
   }
