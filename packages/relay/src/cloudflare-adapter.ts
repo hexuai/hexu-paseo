@@ -25,6 +25,55 @@ type RelayProtocolVersion = "1" | "2";
 
 const LEGACY_RELAY_VERSION: RelayProtocolVersion = "1";
 const CURRENT_RELAY_VERSION: RelayProtocolVersion = "2";
+const TURBOPASEO_WS_PROTOCOL = "turbopaseo";
+const TP_MAGIC = 0x54;
+const TP_RELAY_SYNC = 0x01;
+const TP_RELAY_CONNECTED = 0x02;
+const TP_RELAY_DISCONNECTED = 0x03;
+const TP_RELAY_PING = 0x04;
+const TP_RELAY_PONG = 0x05;
+
+const TP_TEXT_ENCODER = new TextEncoder();
+
+function writeVaruint(out: number[], value: number): void {
+  let n = value >= 0 && Number.isFinite(value) ? Math.floor(value) : 0;
+  while (n >= 0x80) {
+    out.push((n % 128) | 0x80);
+    n = Math.floor(n / 128);
+  }
+  out.push(n);
+}
+
+function writeRawStr(out: number[], value: string): void {
+  const bytes = TP_TEXT_ENCODER.encode(value);
+  writeVaruint(out, bytes.byteLength);
+  for (let i = 0; i < bytes.byteLength; i++) out.push(bytes[i]!);
+}
+
+function encodeTurbopaseoControlMessage(
+  message:
+    | { type: "sync"; connectionIds: string[] }
+    | { type: "connected"; connectionId: string }
+    | { type: "disconnected"; connectionId: string }
+    | { type: "pong"; ts: number },
+): ArrayBuffer {
+  const out: number[] = [TP_MAGIC];
+  if (message.type === "sync") {
+    out.push(TP_RELAY_SYNC);
+    writeVaruint(out, message.connectionIds.length);
+    for (const id of message.connectionIds) writeRawStr(out, id);
+  } else if (message.type === "connected") {
+    out.push(TP_RELAY_CONNECTED);
+    writeRawStr(out, message.connectionId);
+  } else if (message.type === "disconnected") {
+    out.push(TP_RELAY_DISCONNECTED);
+    writeRawStr(out, message.connectionId);
+  } else {
+    out.push(TP_RELAY_PONG);
+    writeVaruint(out, message.ts);
+  }
+  return new Uint8Array(out).buffer;
+}
 
 function resolveRelayVersion(rawValue: string | null): RelayProtocolVersion | null {
   if (rawValue == null) return LEGACY_RELAY_VERSION;
@@ -80,6 +129,12 @@ function serializeAttachment(ws: WebSocket, value: unknown): void {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function requestOffersTurbopaseo(request: Request): boolean {
+  const header = request.headers.get("Sec-WebSocket-Protocol");
+  if (!header) return false;
+  return header.split(",").some((protocol) => protocol.trim() === TURBOPASEO_WS_PROTOCOL);
 }
 
 function getString(record: Record<string, unknown>, key: string): string | undefined {
@@ -156,10 +211,16 @@ export class RelayDurableObject {
     return null;
   }
 
-  private asSwitchingProtocolsResponse(client: WebSocket): Response {
+  private asSwitchingProtocolsResponse(client: WebSocket, turbopaseo = false): Response {
     return new Response(null, {
       status: 101,
       webSocket: client,
+      ...(turbopaseo && {
+        headers: {
+          "Sec-WebSocket-Protocol": TURBOPASEO_WS_PROTOCOL,
+          "X-Turbopaseo-Protocol": "1",
+        },
+      }),
     } as CFResponseInit);
   }
 
@@ -199,6 +260,23 @@ export class RelayDurableObject {
   // socket and rely on a JSON {type:"pong"} reply to keep controlLastSeenAt fresh. New daemons
   // use WebSocket protocol pings (auto-answered at the edge, DO stays hibernated). Remove this
   // handler once the supported-daemon floor is >= v0.1.76 (target: 2026-11-13).
+  private handleControlMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    if (typeof message === "string") {
+      this.handleControlKeepalive(ws, message);
+      return;
+    }
+    if (message instanceof ArrayBuffer && message.byteLength >= 2) {
+      const view = new Uint8Array(message);
+      if (view[0] === TP_MAGIC && view[1] === TP_RELAY_PING) {
+        try {
+          ws.send(encodeTurbopaseoControlMessage({ type: "pong", ts: Date.now() }));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   private handleControlKeepalive(ws: WebSocket, message: string): void {
     try {
       const parsed: unknown = JSON.parse(message);
@@ -307,11 +385,25 @@ export class RelayDurableObject {
     return Array.from(out);
   }
 
-  private notifyControls(message: unknown): void {
-    const text = JSON.stringify(message);
+  private notifyControls(
+    message:
+      | { type: "sync"; connectionIds: string[] }
+      | { type: "connected"; connectionId: string }
+      | { type: "disconnected"; connectionId: string },
+  ): void {
+    let jsonText: string | null = null;
+    let binaryFrame: ArrayBuffer | null = null;
     for (const ws of this.state.getWebSockets("server-control")) {
       try {
-        ws.send(text);
+        const attachmentRaw = deserializeAttachment(ws);
+        const turbopaseo = isRecord(attachmentRaw) && attachmentRaw.turbopaseo === true;
+        if (turbopaseo) {
+          binaryFrame ??= encodeTurbopaseoControlMessage(message);
+          ws.send(binaryFrame);
+        } else {
+          jsonText ??= JSON.stringify(message);
+          ws.send(jsonText);
+        }
       } catch {
         // If the control socket is dead, close it so the daemon can reconnect.
         try {
@@ -385,11 +477,13 @@ export class RelayDurableObject {
 
     this.state.acceptWebSocket(server, tags);
 
+    const turbopaseo = requestOffersTurbopaseo(request);
     const attachment: RelaySessionAttachment = {
       serverId,
       role,
       version: CURRENT_RELAY_VERSION,
       connectionId: resolvedConnectionId || null,
+      turbopaseo: turbopaseo || undefined,
       createdAt: Date.now(),
     };
     serializeAttachment(server, attachment);
@@ -412,8 +506,9 @@ export class RelayDurableObject {
     if (isServerControl) {
       // Send current connection list so the daemon can attach existing connections.
       try {
+        const syncMsg = { type: "sync" as const, connectionIds: this.listConnectedConnectionIds() };
         server.send(
-          JSON.stringify({ type: "sync", connectionIds: this.listConnectedConnectionIds() }),
+          turbopaseo ? encodeTurbopaseoControlMessage(syncMsg) : JSON.stringify(syncMsg),
         );
       } catch {
         // ignore
@@ -424,7 +519,7 @@ export class RelayDurableObject {
       this.flushFrames(resolvedConnectionId, server);
     }
 
-    return this.asSwitchingProtocolsResponse(client);
+    return this.asSwitchingProtocolsResponse(client, turbopaseo);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -484,10 +579,7 @@ export class RelayDurableObject {
     const role = getString(attachment, "role");
     const connectionId = getString(attachment, "connectionId");
     if (!connectionId) {
-      // Control channel: support simple app-level keepalive.
-      if (typeof message === "string") {
-        this.handleControlKeepalive(ws, message);
-      }
+      this.handleControlMessage(ws, message);
       return;
     }
 

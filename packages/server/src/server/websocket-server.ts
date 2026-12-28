@@ -6,6 +6,30 @@ import {
 } from "@getpaseo/protocol/frame-transport";
 import { createNodeDeflateRawCodec } from "@getpaseo/protocol/node-frame-codec";
 import { getErrorMessage } from "@getpaseo/protocol/error-utils";
+import {
+  negotiateTurbopaseoVersion,
+  TP_MAGIC,
+  TP3_MIN_COMPRESS_BYTES,
+  TURBOPASEO_PROTOCOL_VERSION,
+  TURBOPASEO_WS_PROTOCOL,
+  TurbopaseoBroadcastCache,
+  TurbopaseoOutboundCoalescer,
+  TurbopaseoProtocolError,
+  TurbopaseoResumeJournal,
+  TurbopaseoServerSession,
+  type TpEnqueueAction,
+} from "@getpaseo/protocol/turbopaseo";
+import {
+  createNodeTpDeflateCodec,
+  createTp3UnixServer,
+  loadNativeTp3Addon,
+  loadNativeTp3Codec,
+  Tp3ShmRing,
+  type Tp3UnixSocketAdapter,
+} from "@getpaseo/protocol/turbopaseo-node";
+import { chmodSync, existsSync, lstatSync, unlinkSync } from "node:fs";
+import type { Server as NetServer } from "node:net";
+import { dirname } from "node:path";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import {
   createAgentMessageDelivery,
@@ -1383,6 +1407,7 @@ export class VoiceAssistantWebSocketServer {
     });
 
     this.wss = this.createWebSocketServer(server, wsConfig);
+    this.startTp3UnixListener();
     this.startRuntimeMetricsInterval();
     this.startApplicationSocketLeaseInterval();
 
@@ -1508,6 +1533,11 @@ export class VoiceAssistantWebSocketServer {
           callback,
         );
       },
+    });
+    wss.on("headers", (headers: string[]) => {
+      if (headers.includes(`Sec-WebSocket-Protocol: ${TURBOPASEO_WS_PROTOCOL}`)) {
+        headers.push("X-Turbopaseo-Protocol: 1");
+      }
     });
     wss.on("connection", (ws, request) => {
       const socket = Object.assign(ws, { maxFrameBytes: DIRECT_WEBSOCKET_FRAME_BYTES });
@@ -1916,7 +1946,88 @@ export class VoiceAssistantWebSocketServer {
     this.sessions.clear();
     this.socketIdentities.clear();
     this.externalSessionsByKey.clear();
+    this.stopTp3UnixListener();
     this.wss.close();
+  }
+
+  private startTp3UnixListener(): void {
+    if (process.platform === "win32") return;
+    const envPath = process.env.PASEO_TP3_UNIX_SOCKET;
+    if (envPath === "0" || envPath === "false") return;
+    const socketPath = envPath && envPath.length > 0 ? envPath : join(this.paseoHome, "tp3.sock");
+    if (socketPath.length >= 104 || !existsSync(dirname(socketPath))) return;
+    try {
+      if (existsSync(socketPath)) {
+        const st = lstatSync(socketPath);
+        if (st.isSocket()) {
+          unlinkSync(socketPath);
+        } else {
+          return;
+        }
+      }
+      const srv = createTp3UnixServer(socketPath, (adapter: Tp3UnixSocketAdapter) => {
+        void this.attachLocalTp3Socket(adapter);
+      });
+      srv.on("listening", () => {
+        try {
+          chmodSync(socketPath, 0o600);
+        } catch {
+          // Best-effort owner-only permissions
+        }
+      });
+      srv.on("error", (err: Error) => {
+        this.logger.debug({ err, socketPath }, "tp3_unix_listener_unavailable");
+        if (this.tp3UnixServer === srv) {
+          this.tp3UnixServer = null;
+          this.tp3UnixSocketPath = null;
+        }
+      });
+      srv.unref();
+      this.tp3UnixServer = srv;
+      this.tp3UnixSocketPath = socketPath;
+    } catch (err) {
+      this.logger.debug({ err, socketPath }, "tp3_unix_listener_init_failed");
+    }
+  }
+
+  private stopTp3UnixListener(): void {
+    const srv = this.tp3UnixServer;
+    const socketPath = this.tp3UnixSocketPath;
+    this.tp3UnixServer = null;
+    this.tp3UnixSocketPath = null;
+    if (srv) {
+      try {
+        srv.close();
+      } catch {
+        // Ignore close errors during shutdown
+      }
+    }
+    if (socketPath) {
+      try {
+        if (existsSync(socketPath) && lstatSync(socketPath).isSocket()) {
+          unlinkSync(socketPath);
+        }
+      } catch {
+        // Ignore unlink errors during shutdown
+      }
+    }
+    for (const shmPath of this.activeTp3ShmPaths) {
+      try {
+        if (existsSync(shmPath)) unlinkSync(shmPath);
+        if (existsSync(`${shmPath}.bell`)) unlinkSync(`${shmPath}.bell`);
+      } catch {
+        // Ignore SHM cleanup errors during shutdown
+      }
+    }
+    this.activeTp3ShmPaths.clear();
+  }
+
+  private async attachLocalTp3Socket(adapter: Tp3UnixSocketAdapter): Promise<void> {
+    const ws = adapter as unknown as WebSocketLike;
+    const admission = this.accessService.admitOnOpen({ localIpc: true });
+    this.ownerIpcSockets.add(ws);
+    this.tp3UnixSockets.add(ws);
+    await this.attachSocket(ws, undefined, undefined, false, { admission });
   }
 
   private async closeSocketForShutdown(ws: WebSocketLike): Promise<void> {
@@ -1984,6 +2095,10 @@ export class VoiceAssistantWebSocketServer {
 
   private sendToClient(ws: WebSocketLike, message: WSOutboundMessage): void {
     if (!this.canDeliverJsonToSocket(ws, message, true)) return;
+    if (this.turbopaseoSessions.has(ws)) {
+      this.enqueueTurbopaseoOutbound(ws, message);
+      return;
+    }
     const serialized = this.serializeOutboundJson(message);
     if (!serialized) return;
     this.sendFrameToClient(ws, serialized.payload, serialized.bytes, () => {
@@ -1996,9 +2111,41 @@ export class VoiceAssistantWebSocketServer {
     message: WSOutboundMessage,
     reportRejection = false,
   ): void {
-    const prepared = this.prepareJsonDelivery(sockets, message, reportRejection);
-    if (!prepared) return;
-    this.sendJsonFrames(prepared.sockets, message, prepared.payload, prepared.bytes);
+    const legacySockets: WebSocketLike[] = [];
+    let sharedJournalSeq: number | undefined;
+    for (const ws of sockets) {
+      if (!this.canDeliverJsonToSocket(ws, message, reportRejection)) continue;
+      if (this.turbopaseoSessions.has(ws)) {
+        if (sharedJournalSeq === undefined && this.turbopaseoCoalescers.has(ws)) {
+          sharedJournalSeq = this.shouldJournalOutbound(message)
+            ? this.tpResumeJournal.recordMessage(message)
+            : 0;
+        }
+        this.enqueueTurbopaseoOutbound(ws, message, sharedJournalSeq);
+      } else {
+        legacySockets.push(ws);
+      }
+    }
+    if (legacySockets.length === 0) return;
+    const serialized = this.serializeOutboundJson(message, legacySockets);
+    if (!serialized) return;
+    this.sendJsonFrames(legacySockets, message, serialized.payload, serialized.bytes);
+  }
+
+  /** Stream a native TP3 DIFF_CHUNK (0x27) directly to TP3 sockets without JSON/base64 wrapping. */
+  public sendDiffChunkToSockets(
+    sockets: Iterable<WebSocketLike>,
+    path: string,
+    hunks: Uint8Array,
+    done: boolean,
+  ): void {
+    for (const ws of sockets) {
+      const tp3 = this.turbopaseoCoalescers.get(ws);
+      if (tp3) {
+        const action = tp3.coalescer.enqueueDiffChunk(path, hunks, done);
+        this.scheduleTp3Flush(ws, tp3, action);
+      }
+    }
   }
 
   private sendJsonFrames(
@@ -2014,27 +2161,223 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  private prepareJsonDelivery(
-    sockets: Iterable<WebSocketLike>,
+  private enqueueTurbopaseoOutbound(
+    ws: WebSocketLike,
     message: WSOutboundMessage,
-    reportRejection: boolean,
-  ): { sockets: WebSocketLike[]; payload: string; bytes: number } | null {
-    const writableSockets: WebSocketLike[] = [];
-    for (const ws of sockets) {
-      if (this.canDeliverJsonToSocket(ws, message, reportRejection)) {
-        writableSockets.push(ws);
+    preRecordedJournalSeq?: number,
+  ): void {
+    const tp3 = this.turbopaseoCoalescers.get(ws);
+    if (tp3) {
+      if (preRecordedJournalSeq !== undefined) {
+        if (preRecordedJournalSeq > 0) tp3.lastJournalSeq = preRecordedJournalSeq;
+      } else if (this.shouldJournalOutbound(message)) {
+        tp3.lastJournalSeq = this.tpResumeJournal.recordMessage(message);
+      }
+      const action = this.enqueueTp3FastOrGeneric(tp3.coalescer, message);
+      this.scheduleTp3Flush(ws, tp3, action);
+      return;
+    }
+    let pending = this.turbopaseoPending.get(ws);
+    if (!pending) {
+      pending = [message];
+      this.turbopaseoPending.set(ws, pending);
+      queueMicrotask(() => {
+        this.flushTurbopaseoOutbound(ws);
+      });
+      return;
+    }
+    pending.push(message);
+    if (pending.length >= 64) {
+      this.flushTurbopaseoOutbound(ws);
+    }
+  }
+
+  private enqueueTp3FastOrGeneric(
+    coalescer: TurbopaseoOutboundCoalescer,
+    message: WSOutboundMessage,
+  ): TpEnqueueAction {
+    if (message.type === "session") {
+      const inner = message.message as { type?: string; payload?: Record<string, unknown> };
+      const p = inner.payload;
+      if (p) {
+        if (inner.type === "agent_update" && p.kind === "upsert" && p.agent && typeof p.agent === "object") {
+          const agent = p.agent as Record<string, unknown>;
+          if (typeof agent.__tpDirtyMask === "number") {
+            const project =
+              p.project && typeof p.project === "object"
+                ? (p.project as Record<string, unknown>)
+                : undefined;
+            return coalescer.enqueueAgentUpsert(agent, agent.__tpDirtyMask, project, false);
+          }
+        } else if (inner.type === "agent_status" && p.info && typeof p.info === "object") {
+          const agent = p.info as Record<string, unknown>;
+          if (typeof agent.__tpDirtyMask === "number") {
+            return coalescer.enqueueAgentUpsert(agent, agent.__tpDirtyMask, undefined, true);
+          }
+        } else if (
+          inner.type === "workspace_update" &&
+          p.kind === "upsert" &&
+          p.workspace &&
+          typeof p.workspace === "object"
+        ) {
+          const wsObj = p.workspace as Record<string, unknown>;
+          if (typeof wsObj.__tpDirtyMask === "number") {
+            return coalescer.enqueueWorkspaceUpsert(wsObj, wsObj.__tpDirtyMask);
+          }
+        }
       }
     }
-    if (writableSockets.length === 0) {
-      return null;
+    return coalescer.enqueueMessage(message);
+  }
+
+  private shouldJournalOutbound(message: WSOutboundMessage): boolean {
+    if (message.type !== "session") return false;
+    const t = message.message.type;
+    return (
+      t === "agent_stream" ||
+      t === "agent_update" ||
+      t === "agent_status" ||
+      t === "workspace_update" ||
+      t === "agent.background_work.update" ||
+      t === "agent.queue.update"
+    );
+  }
+
+  private enqueueTurbopaseoBinary(ws: WebSocketLike, frame: Uint8Array): void {
+    const tp3 = this.turbopaseoCoalescers.get(ws);
+    if (!tp3) return;
+    const action = tp3.coalescer.enqueueBinary(frame);
+    this.scheduleTp3Flush(ws, tp3, action);
+  }
+
+  private scheduleTp3Flush(
+    ws: WebSocketLike,
+    state: {
+      coalescer: TurbopaseoOutboundCoalescer;
+      timer: ReturnType<typeof setTimeout> | null;
+      bgTimer: ReturnType<typeof setTimeout> | null;
+      microtaskScheduled: boolean;
+      lastJournalSeq: number;
+    },
+    action: TpEnqueueAction,
+  ): void {
+    if (action === "flush_now") {
+      this.flushTurbopaseoOutbound(ws, false);
+      return;
+    }
+    if (action === "immediate") {
+      if (!state.microtaskScheduled) {
+        state.microtaskScheduled = true;
+        queueMicrotask(() => {
+          state.microtaskScheduled = false;
+          this.flushTurbopaseoOutbound(ws, true);
+        });
+      }
+      return;
+    }
+    if (action === "paced_bg") {
+      if (!state.bgTimer && !state.timer && !state.microtaskScheduled) {
+        const timer = setTimeout(() => {
+          state.bgTimer = null;
+          this.flushTurbopaseoOutbound(ws, false);
+        }, state.coalescer.bgDelayMs());
+        (timer as unknown as { unref?: () => void }).unref?.();
+        state.bgTimer = timer;
+      }
+      return;
+    }
+    if (!state.timer && !state.microtaskScheduled) {
+      const delayMs = state.coalescer.recommendedDelayMs();
+      const timer = setTimeout(() => {
+        state.timer = null;
+        this.flushTurbopaseoOutbound(ws, false);
+      }, delayMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      state.timer = timer;
+    }
+  }
+
+  private flushTurbopaseoOutbound(ws: WebSocketLike, isImmediateFlush = false): void {
+    const tp3 = this.turbopaseoCoalescers.get(ws);
+    if (tp3) {
+      if (!tp3.coalescer.hasPending()) return;
+      if (ws.readyState !== WebSocket.OPEN) {
+        if (tp3.timer) {
+          clearTimeout(tp3.timer);
+          tp3.timer = null;
+        }
+        if (tp3.bgTimer) {
+          clearTimeout(tp3.bgTimer);
+          tp3.bgTimer = null;
+        }
+        tp3.coalescer.clear();
+        return;
+      }
+      const tp = this.turbopaseoSessions.get(ws);
+      if (!tp) {
+        tp3.coalescer.clear();
+        return;
+      }
+      const journalSeq = tp3.lastJournalSeq > 0 ? tp3.lastJournalSeq : undefined;
+      let flushed;
+      try {
+        flushed = tp3.coalescer.flush(tp, isImmediateFlush, journalSeq);
+      } catch (err) {
+        this.logger.warn({ err }, "ws_turbopaseo_encode_failed");
+        return;
+      }
+      if (!flushed) return;
+      if (!flushed.priority) {
+        if (tp3.timer) {
+          clearTimeout(tp3.timer);
+          tp3.timer = null;
+        }
+        if (tp3.bgTimer) {
+          clearTimeout(tp3.bgTimer);
+          tp3.bgTimer = null;
+        }
+        tp3.lastJournalSeq = 0;
+      } else if (tp3.coalescer.hasForegroundPending() && !tp3.timer) {
+        const timer = setTimeout(() => {
+          tp3.timer = null;
+          this.flushTurbopaseoOutbound(ws, false);
+        }, tp3.coalescer.recommendedDelayMs());
+        (timer as unknown as { unref?: () => void }).unref?.();
+        tp3.timer = timer;
+      }
+      this.sendFrameToClient(ws, flushed.frame, flushed.frame.byteLength, () => {
+        const msgs = flushed.messages;
+        for (let i = 0; i < msgs.length; i++) {
+          this.runtimeMetrics.recordOutboundMessage(
+            msgs[i] as WSOutboundMessage,
+            ws.bufferedAmount,
+          );
+        }
+        for (let i = 0; i < flushed.binaryCount; i++) {
+          this.runtimeMetrics.recordOutboundBinaryFrame(ws.bufferedAmount);
+        }
+      });
+      return;
     }
 
-    const serialized = this.serializeOutboundJson(message, writableSockets);
-    if (!serialized) {
-      return null;
+    const pending = this.turbopaseoPending.get(ws);
+    if (!pending || pending.length === 0) return;
+    this.turbopaseoPending.delete(ws);
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const tp = this.turbopaseoSessions.get(ws);
+    if (!tp) return;
+    let frame: Uint8Array;
+    try {
+      frame = pending.length === 1 ? tp.encodeOutbound(pending[0]) : tp.encodeOutboundBatch(pending);
+    } catch (err) {
+      this.logger.warn({ err }, "ws_turbopaseo_encode_failed");
+      return;
     }
-
-    return { sockets: writableSockets, payload: serialized.payload, bytes: serialized.bytes };
+    this.sendFrameToClient(ws, frame, frame.byteLength, () => {
+      for (let i = 0; i < pending.length; i++) {
+        this.runtimeMetrics.recordOutboundMessage(pending[i]!, ws.bufferedAmount);
+      }
+    });
   }
 
   // Dropping a reply leaves its caller waiting for the RPC timeout. These sockets were already
@@ -2069,9 +2412,115 @@ export class VoiceAssistantWebSocketServer {
     // server_info goes out before chunking or a codec applies, as a plain text frame. The client
     // learns our support from it, so it cannot decode an encoded server_info, and the relay E2EE
     // downgrade check reads it as text. frame-compression.e2e.test.ts guards this.
-    this.sendToClient(ws, this.createServerInfoMessage(connection));
+    const negotiatedTp = negotiateTurbopaseoVersion(
+      hello.capabilities?.[CLIENT_CAPS.turbopaseo],
+      hello.capabilities?.[CLIENT_CAPS.turbopaseoVersion],
+    );
+    const replay =
+      negotiatedTp >= 3 && hello.resume
+        ? this.tpResumeJournal.replaySince(hello.resume.epoch, hello.resume.seq)
+        : null;
+    const resumeInfo =
+      negotiatedTp >= 3
+        ? {
+            epoch: this.tpResumeJournal.epoch,
+            seq: this.tpResumeJournal.seq,
+            resumed: replay?.resumed ?? false,
+            ...(replay?.resumed ? { replayed: replay.entries.length } : {}),
+          }
+        : undefined;
+
+    // Auto-negotiate lock-free SPSC SHM ring handoff on local Unix TP3 sockets
+    let pendingShm: { path: string; ring: Tp3ShmRing } | undefined;
+    if (
+      negotiatedTp >= 3 &&
+      process.platform !== "win32" &&
+      process.env.PASEO_TP3_DISABLE_SHM !== "1" &&
+      this.tp3UnixSockets.has(ws) &&
+      hello.capabilities?.[CLIENT_CAPS.tp3Shm] === true &&
+      typeof loadNativeTp3Addon()?.mmapShared === "function"
+    ) {
+      const shmPath = join(this.paseoHome, `tp3-shm-${process.pid}-${randomUUID().slice(0, 8)}.shm`);
+      if (shmPath.length < 96 && existsSync(dirname(shmPath))) {
+        try {
+          const ring = new Tp3ShmRing({
+            path: shmPath,
+            role: "server",
+            create: true,
+            pollIntervalMs: 1,
+            enableDoorbell: true,
+          });
+          try {
+            chmodSync(shmPath, 0o600);
+          } catch {
+            // Best-effort owner-only permissions
+          }
+          pendingShm = { path: shmPath, ring };
+        } catch (err) {
+          this.logger.debug({ err, shmPath }, "tp3_shm_handoff_unavailable");
+        }
+      }
+    }
+
+    this.sendToClient(
+      ws,
+      this.createServerInfoMessage(
+        connection,
+        negotiatedTp > 0 ? negotiatedTp : TURBOPASEO_PROTOCOL_VERSION,
+        resumeInfo,
+        pendingShm ? { path: pendingShm.path } : undefined,
+      ),
+    );
     const transport = this.frameSocket(ws);
     transport.enabled = hello.capabilities?.[CLIENT_CAPS.binaryChunkingV1] === true;
+    if (negotiatedTp !== 0) {
+      const isRelay = this.socketIdentities.get(ws)?.transport === "relay";
+      this.turbopaseoSessions.set(
+        ws,
+        new TurbopaseoServerSession(this.tpDeflateCodec, negotiatedTp, {
+          nativeLz4: this.tpNativeLz4,
+          wanMode: isRelay,
+        }),
+      );
+      if (negotiatedTp >= 3) {
+        const coalescer = new TurbopaseoOutboundCoalescer();
+        if (isRelay) coalescer.setRttMs(60);
+        const state = {
+          coalescer,
+          timer: null as ReturnType<typeof setTimeout> | null,
+          bgTimer: null as ReturnType<typeof setTimeout> | null,
+          microtaskScheduled: false,
+          lastJournalSeq: 0,
+        };
+        this.turbopaseoCoalescers.set(ws, state);
+        if (pendingShm) {
+          const { path: shmPath, ring } = pendingShm;
+          this.tp3ShmRings.set(ws, ring);
+          this.tp3ShmPaths.set(ws, shmPath);
+          this.activeTp3ShmPaths.add(shmPath);
+          ring.on("message", (data: Buffer | string) => {
+            this.handleRawMessage(ws, data);
+          });
+          ring.on("close", () => {
+            this.cleanupTp3Shm(ws);
+          });
+        }
+        if (replay?.resumed && replay.entries.length > 0) {
+          for (let i = 0; i < replay.entries.length; i++) {
+            const entry = replay.entries[i]!;
+            if (entry.kind === "msg" && entry.msg !== undefined) {
+              coalescer.enqueueMessage(entry.msg);
+            } else if (entry.kind === "bin" && entry.bin) {
+              coalescer.enqueueBinary(entry.bin);
+            }
+          }
+          state.lastJournalSeq = replay.latestSeq;
+          this.flushTurbopaseoOutbound(ws, false);
+        }
+      }
+      transport.codec = undefined;
+      return;
+    }
     // COMPAT(frameCodecs): added in v0.20.0; older clients omit frame_codecs and stay uncompressed.
     const clientCodecs = hello.capabilities?.[CLIENT_CAPS.frameCodecs];
     transport.codec = Array.isArray(clientCodecs)
@@ -2079,8 +2528,49 @@ export class VoiceAssistantWebSocketServer {
       : undefined;
   }
 
+  private cleanupTp3Shm(ws: WebSocketLike): void {
+    const ring = this.tp3ShmRings.get(ws);
+    if (ring) {
+      this.tp3ShmRings.delete(ws);
+      ring.terminate();
+    }
+    const shmPath = this.tp3ShmPaths.get(ws);
+    if (shmPath) {
+      this.tp3ShmPaths.delete(ws);
+      this.activeTp3ShmPaths.delete(shmPath);
+      try {
+        if (existsSync(shmPath)) unlinkSync(shmPath);
+        if (existsSync(`${shmPath}.bell`)) unlinkSync(`${shmPath}.bell`);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+
   private readonly frameCodecs: readonly FrameCodec[] = [createNodeDeflateRawCodec()];
+  private readonly tpDeflateCodec = createNodeTpDeflateCodec();
+  private readonly tpNativeLz4 = loadNativeTp3Codec();
+  private readonly tpBroadcastCache = new TurbopaseoBroadcastCache(64);
+  private readonly tpResumeJournal = new TurbopaseoResumeJournal();
+  private tp3UnixServer: NetServer | null = null;
+  private tp3UnixSocketPath: string | null = null;
+  private readonly tp3UnixSockets = new WeakSet<WebSocketLike>();
+  private readonly tp3ShmRings = new WeakMap<WebSocketLike, Tp3ShmRing>();
+  private readonly tp3ShmPaths = new WeakMap<WebSocketLike, string>();
+  private readonly activeTp3ShmPaths = new Set<string>();
   private readonly frameSockets = new WeakMap<WebSocketLike, FrameTransport>();
+  private readonly turbopaseoSessions = new WeakMap<WebSocketLike, TurbopaseoServerSession>();
+  private readonly turbopaseoPending = new WeakMap<WebSocketLike, WSOutboundMessage[]>();
+  private readonly turbopaseoCoalescers = new WeakMap<
+    WebSocketLike,
+    {
+      coalescer: TurbopaseoOutboundCoalescer;
+      timer: ReturnType<typeof setTimeout> | null;
+      bgTimer: ReturnType<typeof setTimeout> | null;
+      microtaskScheduled: boolean;
+      lastJournalSeq: number;
+    }
+  >();
 
   private frameSocket(ws: WebSocketLike): FrameTransport {
     let transport = this.frameSockets.get(ws);
@@ -2131,6 +2621,12 @@ export class VoiceAssistantWebSocketServer {
     bytes: number,
     waitForDrain = false,
   ): Promise<void> {
+    const shm = this.tp3ShmRings.get(ws);
+    if (shm && shm.readyState === 1 && typeof frame !== "string") {
+      if (shm.trySendFrame(0x02, frame)) {
+        return Promise.resolve();
+      }
+    }
     const transport = this.frameSocket(ws);
     const admittedBytes = transport.isWriting
       ? bytes
@@ -2146,6 +2642,25 @@ export class VoiceAssistantWebSocketServer {
   ): Promise<void> {
     if (!this.canDeliverJsonToSocket(ws, message, true)) {
       throw new Error("Source message delivery unavailable");
+    }
+    const tp = this.turbopaseoSessions.get(ws);
+    if (tp) {
+      this.flushTurbopaseoOutbound(ws);
+      let frame: Uint8Array;
+      try {
+        frame = tp.encodeOutbound(message);
+      } catch (err) {
+        this.logger.warn({ err }, "ws_turbopaseo_encode_failed");
+        throw new Error("Source message delivery unavailable", { cause: err });
+      }
+      try {
+        await this.sendSocketFrame(ws, frame, frame.byteLength, true);
+        this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
+      } catch (err) {
+        this.logger.warn({ err }, "ws_send_failed");
+        throw err;
+      }
+      return;
     }
     const serialized = this.serializeOutboundJson(message);
     if (!serialized) {
@@ -2167,6 +2682,10 @@ export class VoiceAssistantWebSocketServer {
         this.logger.warn({ bytes: frame.byteLength }, "ws_application_binary_delivery_denied");
       return;
     }
+    if (this.turbopaseoCoalescers.has(ws)) {
+      this.enqueueTurbopaseoBinary(ws, frame);
+      return;
+    }
     this.sendFrameToClient(ws, frame, outboundFrameByteLength(frame), () => {
       this.runtimeMetrics.recordOutboundBinaryFrame(ws.bufferedAmount);
     });
@@ -2177,6 +2696,9 @@ export class VoiceAssistantWebSocketServer {
       this.incrementRuntimeCounter("applicationBinaryRejected");
       this.logger.warn({ bytes: frame.byteLength }, "ws_application_binary_delivery_denied");
       return;
+    }
+    if (this.turbopaseoCoalescers.has(ws)) {
+      this.flushTurbopaseoOutbound(ws, true);
     }
     try {
       await this.sendSocketFrame(ws, frame, frame.byteLength, true);
@@ -2262,6 +2784,38 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private sendBinaryToConnection(connection: SessionConnection, frame: Uint8Array): void {
+    if (connection.sockets.size >= 2 && frame.byteLength >= TP3_MIN_COMPRESS_BYTES) {
+      const tp3Sockets: WebSocketLike[] = [];
+      for (const ws of connection.sockets) {
+        if (!this.sessions.get(ws)?.session.delivery.permitsBinary(ws, frame)) {
+          this.incrementRuntimeCounter("applicationBinaryRejected");
+          continue;
+        }
+        if (this.turbopaseoCoalescers.has(ws)) {
+          tp3Sockets.push(ws);
+        } else {
+          this.sendFrameToClient(ws, frame, outboundFrameByteLength(frame), () => {
+            this.runtimeMetrics.recordOutboundBinaryFrame(ws.bufferedAmount);
+          });
+        }
+      }
+      if (tp3Sockets.length >= 2) {
+        // Pre-encode & LZ4-compress once for stateless multi-client fan-out
+        const encoded = this.tpBroadcastCache.encodeStatelessBinary(frame, this.tpNativeLz4);
+        for (let i = 0; i < tp3Sockets.length; i++) {
+          const ws = tp3Sockets[i]!;
+          this.flushTurbopaseoOutbound(ws, false);
+          this.sendFrameToClient(ws, encoded, encoded.byteLength, () => {
+            this.runtimeMetrics.recordOutboundBinaryFrame(ws.bufferedAmount);
+          });
+        }
+        return;
+      }
+      if (tp3Sockets.length === 1) {
+        this.enqueueTurbopaseoBinary(tp3Sockets[0]!, frame);
+      }
+      return;
+    }
     for (const ws of connection.sockets) {
       this.sendBinaryToClient(ws, frame, false);
     }
@@ -3648,7 +4202,12 @@ export class VoiceAssistantWebSocketServer {
     );
   }
 
-  private buildServerInfoStatusPayload(connection: SessionConnection): ServerInfoStatusPayload {
+  private buildServerInfoStatusPayload(
+    connection: SessionConnection,
+    turbopaseoVersion: number = TURBOPASEO_PROTOCOL_VERSION,
+    resume?: { epoch: string; seq: number; resumed: boolean; replayed?: number },
+    tp3Shm?: { path: string },
+  ): ServerInfoStatusPayload {
     const machineKind = getCachedHostMachineKind();
     const session = connection.session;
     const passwordStatus = this.passwordStore.getStatus();
@@ -3695,6 +4254,7 @@ export class VoiceAssistantWebSocketServer {
         ...(this.frameCodecs.length > 0
           ? { frameCodecs: this.frameCodecs.map((codec) => codec.id) }
           : {}),
+        turbopaseo: turbopaseoVersion,
         agentRequestReceipts: true,
         workspaceRequestReceipts: true,
         creationLifecycle: true,
@@ -3977,15 +4537,22 @@ export class VoiceAssistantWebSocketServer {
         providerSubagentArchive: true,
         daemonAccounts: true,
       },
+      ...(resume ? { resume } : {}),
+      ...(tp3Shm ? { tp3Shm } : {}),
     };
   }
 
-  private createServerInfoMessage(connection: SessionConnection): WSOutboundMessage {
+  private createServerInfoMessage(
+    connection: SessionConnection,
+    turbopaseoVersion: number = TURBOPASEO_PROTOCOL_VERSION,
+    resume?: { epoch: string; seq: number; resumed: boolean; replayed?: number },
+    tp3Shm?: { path: string },
+  ): WSOutboundMessage {
     return {
       type: "session",
       message: {
         type: "status",
-        payload: this.buildServerInfoStatusPayload(connection),
+        payload: this.buildServerInfoStatusPayload(connection, turbopaseoVersion, resume, tp3Shm),
       },
     };
   }
@@ -4775,6 +5342,22 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private async detachSocket(ws: WebSocketLike, details: SocketDetachDetails): Promise<void> {
+    this.cleanupTp3Shm(ws);
+    const tp3 = this.turbopaseoCoalescers.get(ws);
+    if (tp3) {
+      if (tp3.timer) {
+        clearTimeout(tp3.timer);
+        tp3.timer = null;
+      }
+      if (tp3.bgTimer) {
+        clearTimeout(tp3.bgTimer);
+        tp3.bgTimer = null;
+      }
+      tp3.coalescer.clear();
+      this.turbopaseoCoalescers.delete(ws);
+    }
+    this.turbopaseoPending.delete(ws);
+    this.turbopaseoSessions.delete(ws);
     this.hostLinks.get(ws)?.close();
     this.hostLinks.delete(ws);
 
@@ -5271,6 +5854,70 @@ export class VoiceAssistantWebSocketServer {
 
     try {
       const buffer = bufferFromWsData(data);
+      const tpSession = typeof data !== "string" ? this.turbopaseoSessions.get(ws) : undefined;
+      if (tpSession && buffer.byteLength >= 3 && buffer[0] === TP_MAGIC) {
+        let decodedItems;
+        try {
+          decodedItems = tpSession.decodeInbound(buffer);
+        } catch (err) {
+          if (err instanceof TurbopaseoProtocolError) {
+            ws.close(1002, err.message);
+            return;
+          }
+          throw err;
+        }
+        const tp3 = this.turbopaseoCoalescers.get(ws);
+        for (let i = 0; i < decodedItems.length; i++) {
+          const item = decodedItems[i]!;
+          let message: WSInboundMessage;
+          if (item.validated) {
+            message = item.message as WSInboundMessage;
+          } else {
+            const parsedMessage = safeParseSkippingUnknownVariants(
+              WSInboundMessageSchema,
+              item.message,
+            );
+            if (!parsedMessage.success) {
+              this.handleInvalidInboundMessage({
+                ws,
+                parsed: item.message,
+                parsedMessage,
+                pendingConnection,
+                activeConnection,
+                log,
+              });
+              return;
+            }
+            logSkippedInboundElements(log, parsedMessage.data, parsedMessage.skipped);
+            message = parsedMessage.data;
+          }
+          if (tp3 && message.type === "session") {
+            const inner = message.message as {
+              type?: string;
+              focusedAgentId?: string | null;
+              clientSentAt?: number;
+            };
+            if (inner.type === "heartbeat") {
+              tp3.coalescer.setFocus(inner.focusedAgentId ?? null);
+            } else if (inner.type === "ping" && typeof inner.clientSentAt === "number") {
+              const oneWay = Date.now() - inner.clientSentAt;
+              if (oneWay >= 0 && oneWay < 5000) {
+                tp3.coalescer.setRttMs(oneWay * 2);
+              }
+            }
+          }
+          this.dispatchValidatedInboundMessage({
+            ws,
+            data,
+            message,
+            pendingConnection,
+            activeConnection,
+            log,
+          });
+        }
+        return;
+      }
+
       const binaryHandled = this.maybeHandleBinaryFrame({
         ws,
         buffer,
@@ -5296,60 +5943,80 @@ export class VoiceAssistantWebSocketServer {
       }
 
       const message = parsedMessage.data;
-      this.recordInboundMessageType(message.type);
       logSkippedInboundElements(log, message, parsedMessage.skipped);
-
-      if (message.type === "ping" && activeConnection) {
-        // A plugin socket is IPC to a child this daemon already supervises, not
-        // an abandonable application socket.
-        if (!this.isAnyPluginSocket(ws)) {
-          this.applicationSocketLease.claim(ws);
-        }
-        this.sendToClient(ws, { type: "pong" });
-        return;
-      }
-
-      if (pendingConnection) {
-        this.handlePendingConnectionMessage({
-          ws,
-          message,
-          pendingConnection,
-        });
-        return;
-      }
-
-      if (message.type === "recording_state") {
-        return;
-      }
-
-      if (!activeConnection) {
-        this.incrementRuntimeCounter("missingConnectionForMessage");
-        this.logger.error("No connection found for websocket");
-        return;
-      }
-
-      if (isHandshakeMessage(message)) {
-        this.incrementRuntimeCounter("unexpectedHelloOnActiveConnection");
-        activeConnection.connectionLogger.warn(
-          { messageType: message.type },
-          "Received unexpected handshake on active connection",
-        );
-        try {
-          ws.close(WS_CLOSE_INVALID_HELLO, "Unexpected hello");
-        } catch {
-          // ignore close errors
-        }
-        return;
-      }
-
-      if (message.type === "session") {
-        void this.dispatchSessionMessage(ws, activeConnection, message).catch((error: unknown) => {
-          this.handleRawMessageError({ ws, data, error, log: activeConnection.connectionLogger });
-        });
-      }
+      this.dispatchValidatedInboundMessage({
+        ws,
+        data,
+        message,
+        pendingConnection,
+        activeConnection,
+        log,
+      });
     } catch (error) {
       this.handleRawMessageError({ ws, data, error, log });
     }
+  }
+
+  private dispatchValidatedInboundMessage(params: {
+    ws: WebSocketLike;
+    data: Buffer | ArrayBuffer | Buffer[] | string;
+    message: WSInboundMessage;
+    pendingConnection: PendingConnection | undefined;
+    activeConnection: SessionConnection | undefined;
+    log: pino.Logger;
+  }): void {
+    const { ws, data, message, pendingConnection, activeConnection, log } = params;
+    this.recordInboundMessageType(message.type);
+
+    if (message.type === "ping" && activeConnection) {
+      // A plugin socket is IPC to a child this daemon already supervises, not
+      // an abandonable application socket.
+      if (!this.isAnyPluginSocket(ws)) {
+        this.applicationSocketLease.claim(ws);
+      }
+      this.sendToClient(ws, { type: "pong" });
+      return;
+    }
+
+    if (pendingConnection) {
+      this.handlePendingConnectionMessage({
+        ws,
+        message,
+        pendingConnection,
+      });
+      return;
+    }
+
+    if (message.type === "recording_state") {
+      return;
+    }
+
+    if (!activeConnection) {
+      this.incrementRuntimeCounter("missingConnectionForMessage");
+      this.logger.error("No connection found for websocket");
+      return;
+    }
+
+    if (isHandshakeMessage(message)) {
+      this.incrementRuntimeCounter("unexpectedHelloOnActiveConnection");
+      activeConnection.connectionLogger.warn(
+        { messageType: message.type },
+        "Received unexpected handshake on active connection",
+      );
+      try {
+        ws.close(WS_CLOSE_INVALID_HELLO, "Unexpected hello");
+      } catch {
+        // ignore close errors
+      }
+      return;
+    }
+
+    if (message.type === "session") {
+      void this.dispatchSessionMessage(ws, activeConnection, message).catch((error: unknown) => {
+        this.handleRawMessageError({ ws, data, error, log: activeConnection.connectionLogger });
+      });
+    }
+    void log;
   }
 
   private hostLink(ws: WebSocketLike, connection: SessionConnection): DaemonLinkEndpoint {
@@ -6175,6 +6842,9 @@ function selectWebSocketProtocol(
   hasBearerSupport: boolean,
 ): string | false {
   if (!hasBearerSupport) {
+    if (protocols.has(TURBOPASEO_WS_PROTOCOL)) {
+      return TURBOPASEO_WS_PROTOCOL;
+    }
     return protocols.values().next().value ?? false;
   }
 
@@ -6183,6 +6853,10 @@ function selectWebSocketProtocol(
     if (token !== null) {
       return protocol;
     }
+  }
+
+  if (protocols.has(TURBOPASEO_WS_PROTOCOL)) {
+    return TURBOPASEO_WS_PROTOCOL;
   }
 
   return false;

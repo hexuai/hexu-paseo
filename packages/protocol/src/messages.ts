@@ -5124,6 +5124,15 @@ export const ServerInfoStatusPayloadSchema = z
         binaryChunkingV1: z.boolean().optional(),
         // COMPAT(frameCodecs): added in v0.20.0, keep optional while older daemons omit frame codecs.
         frameCodecs: z.array(z.string().min(1)).optional(),
+        turbopaseo: z.number().int().positive().optional(),
+        resume: z
+          .object({
+            epoch: z.string().min(1),
+            seq: z.number().int().nonnegative(),
+            resumed: z.boolean().optional(),
+            replayed: z.number().int().nonnegative().optional(),
+          })
+          .optional(),
         workspaceSetupObservation: z.boolean().optional(),
         workspaceSortTimes: z.boolean().optional(),
         // COMPAT(canonicalSubmittedPrompts): added in v0.2.6, remove gate after 2027-01-30.
@@ -5192,6 +5201,11 @@ export const ServerInfoStatusPayloadSchema = z
         // The host keeps its password and access control apart, so an owner can turn access
         // control on or off while a password is set. Older hosts hold it on.
         independentHostPassword: z.boolean().optional(),
+      })
+      .optional(),
+    tp3Shm: z
+      .object({
+        path: z.string().min(1),
       })
       .optional(),
   })
@@ -10114,8 +10128,17 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.browserHost]: BrowserAutomationHostCapabilitySchema.optional(),
       // COMPAT(frameCodecs): added in v0.20.0, keep optional while older clients omit frame codecs.
       [CLIENT_CAPS.frameCodecs]: z.array(z.string().min(1)).optional(),
+      [CLIENT_CAPS.turbopaseo]: z.number().int().positive().optional(),
+      [CLIENT_CAPS.turbopaseoVersion]: z.number().int().positive().optional(),
+      [CLIENT_CAPS.tp3Shm]: z.boolean().optional(),
     })
     .passthrough()
+    .optional(),
+  resume: z
+    .object({
+      epoch: z.string().min(1),
+      seq: z.number().int().nonnegative(),
+    })
     .optional(),
 });
 

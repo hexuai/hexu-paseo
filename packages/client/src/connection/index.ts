@@ -182,6 +182,9 @@ export const DEFAULT_CLIENT_CAPABILITIES = {
     ClientCapability,
     | typeof CLIENT_CAPS.browserHost
     | typeof CLIENT_CAPS.frameCodecs
+    | typeof CLIENT_CAPS.turbopaseo
+    | typeof CLIENT_CAPS.turbopaseoVersion
+    | typeof CLIENT_CAPS.tp3Shm
     | typeof CLIENT_CAPS.projectlessWorkspaces
     | typeof CLIENT_CAPS.workspaceArchiveWarnings
     | typeof CLIENT_CAPS.providerSubagentArchive
