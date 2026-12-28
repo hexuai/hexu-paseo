@@ -27,6 +27,8 @@ const MAX_ONE_BYTE_CODE_UNIT = 0xff;
 const MAX_VARINT32_BYTES = 5;
 const DOUBLE_BYTES = 8;
 
+const ONE_BYTE_STRING_TAG = 0x22; // "
+
 const Tag = {
   version: 0xff,
   padding: 0x00,
@@ -36,7 +38,7 @@ const Tag = {
   false: 0x46, // F
   int32: 0x49, // I
   double: 0x4e, // N
-  oneByteString: 0x22, // "
+  oneByteString: ONE_BYTE_STRING_TAG,
   twoByteString: 0x63, // c
   utf8String: 0x53, // S
   objectReference: 0x5e, // ^
@@ -120,6 +122,8 @@ function varintLength(value: number): number {
 }
 
 function isOneByte(value: string): boolean {
+  // ASCII, checked natively
+  if (Buffer.byteLength(value) === value.length) return true;
   for (let i = 0; i < value.length; i++) {
     if (value.charCodeAt(i) > MAX_ONE_BYTE_CODE_UNIT) return false;
   }
@@ -197,23 +201,22 @@ class Writer {
   }
 
   writeString(value: string): void {
+    const units = value.length;
     if (isOneByte(value)) {
-      this.writeByte(Tag.oneByteString);
-      this.writeVarint(value.length);
-      this.reserve(value.length);
-      this.length += this.bytes.write(value, this.length, "latin1");
+      this.reserve(1 + MAX_VARINT32_BYTES + units);
+      this.bytes[this.length++] = ONE_BYTE_STRING_TAG;
+      if (units < 0x80) this.bytes[this.length++] = units;
+      else this.writeVarint(units);
+      if (units > 0) this.length += this.bytes.write(value, this.length, "latin1");
       return;
     }
-    const byteLength = value.length * 2;
+    const byteLength = units * 2;
     // V8 aligns two-byte string data to an even offset with a padding tag before the string.
     if ((this.length + 1 + varintLength(byteLength)) % 2 === 1) this.writeByte(Tag.padding);
     this.writeByte(Tag.twoByteString);
     this.writeVarint(byteLength);
     this.reserve(byteLength);
-    for (let i = 0; i < value.length; i++) {
-      this.bytes.writeUInt16LE(value.charCodeAt(i), this.length);
-      this.length += 2;
-    }
+    this.length += this.bytes.write(value, this.length, "utf16le");
   }
 
   writeValue(value: unknown, depth: number): void {
@@ -360,6 +363,11 @@ class Reader {
   }
 
   readVarint(): number {
+    const first = this.position < this.bytes.length ? this.bytes[this.position]! : 0x80;
+    if (first < 0x80) {
+      this.position++;
+      return first;
+    }
     let result = 0;
     let scale = 1;
     for (let i = 0; i < MAX_VARINT32_BYTES; i++) {
@@ -383,6 +391,14 @@ class Reader {
     return length;
   }
 
+  private readString(encoding: "latin1" | "utf8" | "utf16le"): string {
+    const byteLength = this.readLength(1);
+    if (encoding === "utf16le" && byteLength % 2 !== 0) this.fail("odd two-byte string length");
+    const start = this.position;
+    this.position += byteLength;
+    return this.bytes.toString(encoding, start, this.position);
+  }
+
   private readRaw(byteLength: number): Buffer {
     const start = this.position;
     this.position += byteLength;
@@ -399,8 +415,18 @@ class Reader {
 
   readValue(depth: number): unknown {
     if (depth > MAX_NESTING_DEPTH) this.fail(`values nested deeper than ${MAX_NESTING_DEPTH}`);
-    this.peekTag();
-    const tag = this.readByte();
+    // Most values in a terminal frame are short one-byte strings.
+    const bytes = this.bytes;
+    const start = this.position + 2;
+    if (bytes[start - 2] === ONE_BYTE_STRING_TAG) {
+      const length = bytes[start - 1]!;
+      if (length < 0x80 && start + length <= bytes.length) {
+        this.position = start + length;
+        return bytes.toString("latin1", start, start + length);
+      }
+    }
+    const tag = this.peekTag();
+    this.position++;
     switch (tag) {
       case Tag.objectReference: {
         const id = this.readVarint();
@@ -445,31 +471,14 @@ class Reader {
         return value;
       }
       case Tag.oneByteString:
-        return this.readRaw(this.readLength(1)).toString("latin1");
+        return this.readString("latin1");
       case Tag.twoByteString:
-        return this.readTwoByteString();
+        return this.readString("utf16le");
       case Tag.utf8String:
-        return this.readRaw(this.readLength(1)).toString("utf8");
+        return this.readString("utf8");
       default:
         throw this.codecError(`unsupported tag ${hexTag(tag)}`);
     }
-  }
-
-  private readTwoByteString(): string {
-    const byteLength = this.readLength(1);
-    if (byteLength % 2 !== 0) this.fail("odd two-byte string length");
-    const data = this.readRaw(byteLength);
-    let result = "";
-    // Chunked so the argument list stays small; code units are copied as-is, lone surrogates
-    // included.
-    const chunkUnits = 4096;
-    for (let unit = 0; unit < byteLength / 2; unit += chunkUnits) {
-      const end = Math.min(unit + chunkUnits, byteLength / 2);
-      const codes: number[] = [];
-      for (let i = unit; i < end; i++) codes.push(data.readUInt16LE(i * 2));
-      result += String.fromCharCode(...codes);
-    }
-    return result;
   }
 
   private register(value: unknown): void {

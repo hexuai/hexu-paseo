@@ -375,6 +375,27 @@ describe("resolveGitProcessPolicy", () => {
         },
         persisted: { maxProcessesPerSecond: 5, maxProcessConcurrency: 4 },
       }),
-    ).toEqual({ maxProcessesPerSecond: 12, maxProcessConcurrency: 7 });
+    ).toEqual({ maxProcessesPerSecond: 12, maxProcessConcurrency: 7, useUgit: true });
+  });
+
+  test("resolves useUgit from env over persisted values", () => {
+    expect(
+      resolveGitProcessPolicy({
+        env: { PASEO_GIT_USE_UGIT: "1" },
+        persisted: { useUgit: false },
+      }).useUgit,
+    ).toBe(true);
+    expect(
+      resolveGitProcessPolicy({
+        env: { PASEO_GIT_USE_UGIT: "0" },
+        persisted: { useUgit: true },
+      }).useUgit,
+    ).toBe(false);
+    expect(
+      resolveGitProcessPolicy({
+        env: {},
+        persisted: { useUgit: true },
+      }).useUgit,
+    ).toBe(true);
   });
 });

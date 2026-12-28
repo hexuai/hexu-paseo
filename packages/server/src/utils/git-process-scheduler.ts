@@ -4,12 +4,18 @@ import pThrottle from "p-throttle";
 export interface GitProcessPolicy {
   maxProcessesPerSecond: number;
   maxProcessConcurrency: number;
+  useUgit: boolean;
 }
 
 export const DEFAULT_GIT_PROCESS_POLICY: GitProcessPolicy = {
   maxProcessesPerSecond: 64,
   maxProcessConcurrency: 8,
+  useUgit: true,
 };
+
+export function resolveGitExecutable(policy: Pick<GitProcessPolicy, "useUgit">): "git" | "ugit" {
+  return policy.useUgit ? "ugit" : "git";
+}
 
 export interface ScheduledGitProcess<T> {
   result: Promise<T>;
@@ -29,6 +35,20 @@ function parsePositiveInteger(value: string | undefined): number | undefined {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+function parseBooleanFlag(value: string | undefined): boolean | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "0" || normalized === "false" || normalized === "no") {
+    return false;
+  }
+  return undefined;
+}
+
 export function resolveGitProcessPolicy(input: {
   env: NodeJS.ProcessEnv;
   persisted?: Partial<GitProcessPolicy>;
@@ -44,6 +64,10 @@ export function resolveGitProcessPolicy(input: {
       parsePositiveInteger(input.env.PASEO_GIT_CONCURRENCY) ??
       input.persisted?.maxProcessConcurrency ??
       DEFAULT_GIT_PROCESS_POLICY.maxProcessConcurrency,
+    useUgit:
+      parseBooleanFlag(input.env.PASEO_GIT_USE_UGIT) ??
+      input.persisted?.useUgit ??
+      DEFAULT_GIT_PROCESS_POLICY.useUgit,
   };
 }
 

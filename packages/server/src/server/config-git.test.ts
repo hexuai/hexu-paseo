@@ -25,6 +25,7 @@ describe("daemon Git process config", () => {
     expect(loadConfig(home, { env: {} }).git).toEqual({
       maxProcessesPerSecond: 64,
       maxProcessConcurrency: 8,
+      useUgit: true,
     });
   });
 
@@ -34,6 +35,7 @@ describe("daemon Git process config", () => {
         git: {
           maxProcessesPerSecond: 5,
           maxProcessConcurrency: 4,
+          useUgit: false,
         },
       },
     });
@@ -41,6 +43,7 @@ describe("daemon Git process config", () => {
     expect(loadConfig(home, { env: {} }).git).toEqual({
       maxProcessesPerSecond: 5,
       maxProcessConcurrency: 4,
+      useUgit: false,
     });
   });
 
@@ -50,6 +53,7 @@ describe("daemon Git process config", () => {
         git: {
           maxProcessesPerSecond: 5,
           maxProcessConcurrency: 4,
+          useUgit: false,
         },
       },
     });
@@ -59,11 +63,13 @@ describe("daemon Git process config", () => {
         env: {
           PASEO_GIT_MAX_PROCESSES_PER_SECOND: "12",
           PASEO_GIT_MAX_PROCESS_CONCURRENCY: "6",
+          PASEO_GIT_USE_UGIT: "1",
         },
       }).git,
     ).toEqual({
       maxProcessesPerSecond: 12,
       maxProcessConcurrency: 6,
+      useUgit: true,
     });
   });
 

@@ -7,6 +7,7 @@ import type pino from "pino";
 import type { ManagedAgent, ProviderAvailability } from "../../agent/agent-manager.js";
 import type { WebSocketRuntimeDiagnosticSnapshot } from "../../websocket/runtime-metrics.js";
 import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "../../workspace-registry.js";
+import { getConfiguredGitExecutable } from "../../../utils/run-git-command.js";
 import { execCommand } from "../../../utils/spawn.js";
 import type { DaemonRuntimeConfig } from "./daemon-session.js";
 
@@ -237,12 +238,13 @@ async function collectProviderEntries(
 }
 
 async function collectToolEntries(): Promise<DiagnosticEntry[]> {
+  const gitExe = getConfiguredGitExecutable();
   const [git, gh] = await Promise.all([
-    checkTool("git", ["-c", "core.fsmonitor=false", "--version"]),
+    checkTool(gitExe, ["-c", "core.fsmonitor=false", "--version"]),
     checkTool("gh", ["--version"]),
   ]);
   return [
-    { label: "git", value: git },
+    { label: gitExe, value: git },
     { label: "gh", value: gh },
   ];
 }

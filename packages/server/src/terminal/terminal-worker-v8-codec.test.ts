@@ -51,6 +51,8 @@ const STRINGS = [
   "\ud800 lone high",
   "lone low \udc00",
   "\x00\x1b[31mred\x1b[0m",
+  "a".repeat(127),
+  "a".repeat(128),
   "a".repeat(200),
   "€".repeat(70),
 ];
