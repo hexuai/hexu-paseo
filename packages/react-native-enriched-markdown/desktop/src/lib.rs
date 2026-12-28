@@ -1,384 +1,44 @@
+mod document_cache;
+pub mod image_source;
 pub mod interaction;
 pub mod layout;
 pub mod model;
 pub mod render;
+pub mod selection;
 
-use crate::interaction::InteractionState;
-use crate::layout::{layout_document, LaidOutDocument};
+use crate::document_cache::{width_key, Document, DocumentCache};
+use crate::interaction::{ContextMenuAction, InteractionState};
+use crate::layout::LaidOutDocument;
 use crate::model::MarkdownSnapshot;
+use crate::selection::{Highlights, SelectionState, ShapedText};
 use gpui::{AnyElement, App, Window};
-use react_native_gpui::extensions::input::{InputContext, InputSpec, MouseEvent, Propagation};
+use react_native_gpui::extensions::input::{
+    ContextMenuItem, ContextMenuTrigger, DragPhase, EditCommand, InputContext, InputSpec,
+    MouseEvent, Propagation,
+};
 use react_native_gpui::extensions::{
     register_component_renderer, ComponentNode, ComponentRenderer,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 #[cfg(not(test))]
-use std::ffi::{c_char, CStr};
-use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::ffi::c_char;
+use std::ffi::CStr;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 #[cfg(not(test))]
-type MeasureFn = extern "C" fn(*const c_char, f32, f32, f32, f32, *mut f32, *mut f32);
+type MeasureFn = extern "C" fn(*const c_char, u64, f32, f32, f32, f32, *mut f32, *mut f32);
 
 #[cfg(not(test))]
 extern "C" {
     fn rn_gpui_markdown_set_measure_fn(cb: MeasureFn);
 }
 
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
-const VALUE_HASH_DOMAIN: u64 = 0x5641_4c55_455f_4d44;
-
-struct FnvHasher {
-    state: u64,
-}
-
-impl FnvHasher {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            state: FNV_OFFSET_BASIS,
-        }
-    }
-}
-
-impl Hasher for FnvHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.state
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.state;
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-        self.state = h;
-    }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.state ^= i as u64;
-        self.state = self.state.wrapping_mul(FNV_PRIME);
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.state ^= i as u64;
-        self.state = self.state.wrapping_mul(FNV_PRIME);
-    }
-
-    #[inline]
-    fn write_i32(&mut self, i: i32) {
-        self.write_u32(i as u32);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.state ^= i;
-        self.state = self.state.wrapping_mul(FNV_PRIME);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct FnvBuildHasher;
-
-impl BuildHasher for FnvBuildHasher {
-    type Hasher = FnvHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FnvHasher::new()
-    }
-}
-
-struct LruNode<K, V> {
-    key: K,
-    value: V,
-    prev: Option<usize>,
-    next: Option<usize>,
-}
-
-struct CacheMap<K, V> {
-    max_entries: usize,
-    entries: HashMap<K, usize, FnvBuildHasher>,
-    nodes: Vec<Option<LruNode<K, V>>>,
-    head: Option<usize>,
-    tail: Option<usize>,
-}
-
-impl<K: Clone + Eq + Hash, V: Clone> CacheMap<K, V> {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries,
-            entries: HashMap::with_capacity_and_hasher(max_entries, FnvBuildHasher),
-            nodes: Vec::with_capacity(max_entries),
-            head: None,
-            tail: None,
-        }
-    }
-
-    fn move_to_tail(&mut self, idx: usize) {
-        if self.tail == Some(idx) {
-            return;
-        }
-        let (prev, next) = match self.nodes[idx].as_ref() {
-            Some(node) => (node.prev, node.next),
-            None => return,
-        };
-        if let Some(p) = prev {
-            if let Some(pn) = self.nodes[p].as_mut() {
-                pn.next = next;
-            }
-        } else {
-            self.head = next;
-        }
-        if let Some(n) = next {
-            if let Some(nn) = self.nodes[n].as_mut() {
-                nn.prev = prev;
-            }
-        }
-        let old_tail = self.tail;
-        if let Some(node) = self.nodes[idx].as_mut() {
-            node.prev = old_tail;
-            node.next = None;
-        }
-        if let Some(t) = old_tail {
-            if let Some(tn) = self.nodes[t].as_mut() {
-                tn.next = Some(idx);
-            }
-        } else {
-            self.head = Some(idx);
-        }
-        self.tail = Some(idx);
-    }
-
-    fn get(&mut self, key: &K) -> Option<V> {
-        let idx = *self.entries.get(key)?;
-        self.move_to_tail(idx);
-        self.nodes[idx].as_ref().map(|n| n.value.clone())
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        if self.max_entries == 0 {
-            return;
-        }
-        if let Some(&idx) = self.entries.get(&key) {
-            if let Some(node) = self.nodes[idx].as_mut() {
-                node.value = value;
-            }
-            self.move_to_tail(idx);
-            return;
-        }
-        if self.entries.len() >= self.max_entries {
-            if let Some(lru_idx) = self.head {
-                let evicted_key = if let Some(evicted) = self.nodes[lru_idx].take() {
-                    let next = evicted.next;
-                    self.head = next;
-                    if let Some(n) = next {
-                        if let Some(nn) = self.nodes[n].as_mut() {
-                            nn.prev = None;
-                        }
-                    } else {
-                        self.tail = None;
-                    }
-                    Some(evicted.key)
-                } else {
-                    None
-                };
-                if let Some(k) = evicted_key {
-                    self.entries.remove(&k);
-                }
-                let old_tail = self.tail;
-                self.entries.insert(key.clone(), lru_idx);
-                self.nodes[lru_idx] = Some(LruNode {
-                    key,
-                    value,
-                    prev: old_tail,
-                    next: None,
-                });
-                if let Some(t) = old_tail {
-                    if let Some(tn) = self.nodes[t].as_mut() {
-                        tn.next = Some(lru_idx);
-                    }
-                } else {
-                    self.head = Some(lru_idx);
-                }
-                self.tail = Some(lru_idx);
-                return;
-            }
-        }
-        let idx = self.nodes.len();
-        let old_tail = self.tail;
-        self.entries.insert(key.clone(), idx);
-        self.nodes.push(Some(LruNode {
-            key,
-            value,
-            prev: old_tail,
-            next: None,
-        }));
-        if let Some(t) = old_tail {
-            if let Some(tn) = self.nodes[t].as_mut() {
-                tn.next = Some(idx);
-            }
-        } else {
-            self.head = Some(idx);
-        }
-        self.tail = Some(idx);
-    }
-}
-
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hasher = FnvHasher::new();
-    hasher.write(bytes);
-    hasher.finish()
-}
-
-fn hash_json_value_inner(value: &Value, hasher: &mut FnvHasher, nodes: &mut usize) {
-    *nodes += 1;
-    match value {
-        Value::Null => {
-            hasher.write_u8(0);
-        }
-        Value::Bool(b) => {
-            hasher.write_u8(1);
-            hasher.write_u8(*b as u8);
-        }
-        Value::Number(n) => {
-            hasher.write_u8(2);
-            if let Some(u) = n.as_u64() {
-                hasher.write_u8(0);
-                hasher.write_u64(u);
-            } else if let Some(i) = n.as_i64() {
-                hasher.write_u8(1);
-                hasher.write_u64(i as u64);
-            } else if let Some(f) = n.as_f64() {
-                hasher.write_u8(2);
-                hasher.write_u64(f.to_bits());
-            }
-        }
-        Value::String(s) => {
-            hasher.write_u8(3);
-            hasher.write_usize(s.len());
-            hasher.write(s.as_bytes());
-        }
-        Value::Array(arr) => {
-            hasher.write_u8(4);
-            hasher.write_usize(arr.len());
-            for elem in arr {
-                hash_json_value_inner(elem, hasher, nodes);
-            }
-        }
-        Value::Object(map) => {
-            hasher.write_u8(5);
-            hasher.write_usize(map.len());
-            let mut acc = 0u64;
-            for (k, v) in map {
-                let mut entry_hasher = FnvHasher::new();
-                entry_hasher.write_usize(k.len());
-                entry_hasher.write(k.as_bytes());
-                hash_json_value_inner(v, &mut entry_hasher, nodes);
-                acc = acc.wrapping_add(entry_hasher.finish());
-            }
-            hasher.write_u64(acc);
-        }
-    }
-}
-
-fn hash_json_value(value: &Value) -> (u64, usize) {
-    let mut hasher = FnvHasher::new();
-    let mut nodes = 0usize;
-    hash_json_value_inner(value, &mut hasher, &mut nodes);
-    (hasher.finish(), nodes)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum SnapshotCacheKey {
-    Json { hash: u64, len: usize },
-    Value { hash: u64, nodes: usize },
-}
-
-fn snapshot_cache() -> &'static Mutex<CacheMap<SnapshotCacheKey, Arc<MarkdownSnapshot>>> {
-    static SNAPSHOT_CACHE: OnceLock<Mutex<CacheMap<SnapshotCacheKey, Arc<MarkdownSnapshot>>>> =
-        OnceLock::new();
-    SNAPSHOT_CACHE.get_or_init(|| Mutex::new(CacheMap::new(128)))
-}
-
-fn snapshot_from_str(json: &str) -> Option<Arc<MarkdownSnapshot>> {
-    let cache = snapshot_cache();
-    let hash = hash_bytes(json.as_bytes());
-    let key = SnapshotCacheKey::Json {
-        hash,
-        len: json.len(),
-    };
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Some(hit);
-    }
-    let mut parsed: MarkdownSnapshot = match serde_json::from_str(json) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            log::error!("failed to parse markdown snapshot: {error}");
-            return None;
-        }
-    };
-    parsed.content_hash = hash ^ (json.len() as u64);
-    let arc = Arc::new(parsed);
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, arc.clone());
-    Some(arc)
-}
-
-fn snapshot_from_value(value: &Value) -> Option<Arc<MarkdownSnapshot>> {
-    let cache = snapshot_cache();
-    let (hash, nodes) = hash_json_value(value);
-    let key = SnapshotCacheKey::Value { hash, nodes };
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Some(hit);
-    }
-    let mut parsed = match MarkdownSnapshot::deserialize(value) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            log::error!("failed to deserialize markdown snapshot value: {error}");
-            return None;
-        }
-    };
-    parsed.content_hash = hash ^ (nodes as u64) ^ VALUE_HASH_DOMAIN;
-    let arc = Arc::new(parsed);
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, arc.clone());
-    Some(arc)
-}
-
-fn layout_cached(snapshot: &MarkdownSnapshot, max_width: Option<f32>) -> Arc<LaidOutDocument> {
-    static LAYOUT_CACHE: OnceLock<Mutex<CacheMap<(u64, u64), Arc<LaidOutDocument>>>> =
-        OnceLock::new();
-    let cache = LAYOUT_CACHE.get_or_init(|| Mutex::new(CacheMap::new(128)));
-    let width_key = max_width
-        .map(|w| (w * 10.0).round() as u64)
-        .unwrap_or(u64::MAX);
-    let key = (snapshot.content_hash, width_key);
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return hit;
-    }
-    let laid_out = Arc::new(layout_document(snapshot, max_width));
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, laid_out.clone());
-    laid_out
+/// The one cache measuring and rendering share.
+fn shared_documents() -> &'static Arc<DocumentCache> {
+    static DOCUMENTS: OnceLock<Arc<DocumentCache>> = OnceLock::new();
+    DOCUMENTS.get_or_init(Arc::default)
 }
 
 fn clamp_axis(value: f32, min: f32, max: f32) -> f32 {
@@ -396,8 +56,8 @@ fn clamp_axis(value: f32, min: f32, max: f32) -> f32 {
     capped.max(min_bound)
 }
 
-pub fn measure_snapshot(
-    snapshot: &MarkdownSnapshot,
+fn measure_document(
+    document: &Document,
     min_width: f32,
     min_height: f32,
     max_width: f32,
@@ -408,16 +68,33 @@ pub fn measure_snapshot(
     } else {
         None
     };
-    let doc = layout_cached(snapshot, width_constraint);
+    let doc = document.layout(width_constraint);
     (
         clamp_axis(doc.width, min_width, max_width),
         clamp_axis(doc.height, min_height, max_height),
     )
 }
 
+/// Sizes the encoded snapshot the C++ bridge measures with.
+fn measure_json(
+    documents: &DocumentCache,
+    content_hash: u64,
+    json: &CStr,
+    min_width: f32,
+    min_height: f32,
+    max_width: f32,
+    max_height: f32,
+) -> Option<(f32, f32)> {
+    let document = documents.document(content_hash, || serde_json::from_slice(json.to_bytes()))?;
+    Some(measure_document(
+        &document, min_width, min_height, max_width, max_height,
+    ))
+}
+
 #[cfg(not(test))]
 extern "C" fn markdown_measure_cb(
     snapshot_json: *const c_char,
+    content_hash: u64,
     min_width: f32,
     min_height: f32,
     max_width: f32,
@@ -433,13 +110,17 @@ extern "C" fn markdown_measure_cb(
         if snapshot_json.is_null() {
             return fallback;
         }
-        let json = unsafe { CStr::from_ptr(snapshot_json) }
-            .to_str()
-            .unwrap_or("");
-        let Some(snapshot) = snapshot_from_str(json) else {
-            return fallback;
-        };
-        measure_snapshot(&snapshot, min_width, min_height, max_width, max_height)
+        let json = unsafe { CStr::from_ptr(snapshot_json) };
+        measure_json(
+            shared_documents(),
+            content_hash,
+            json,
+            min_width,
+            min_height,
+            max_width,
+            max_height,
+        )
+        .unwrap_or(fallback)
     })
     .unwrap_or(fallback);
 
@@ -453,48 +134,86 @@ extern "C" fn markdown_measure_cb(
     }
 }
 
-struct NodeLayoutEntry {
-    props: Arc<Value>,
+/// What a mounted view shows.
+struct MountedView {
+    /// Weak, so an unmounted view's props are freed and its entry can be told
+    /// apart from a live one.
+    props: Weak<Value>,
+    document: Arc<Document>,
     width_key: u64,
-    doc: Arc<LaidOutDocument>,
+    layout: Arc<LaidOutDocument>,
 }
 
 struct MarkdownRenderer {
     interaction: InteractionState,
-    node_cache: Mutex<CacheMap<i32, NodeLayoutEntry>>,
+    selection: Arc<SelectionState>,
+    documents: Arc<DocumentCache>,
+    mounted: Mutex<HashMap<i32, MountedView>>,
 }
 
 impl MarkdownRenderer {
+    fn new(documents: Arc<DocumentCache>) -> Self {
+        Self {
+            interaction: InteractionState::default(),
+            selection: Arc::new(SelectionState::default()),
+            documents,
+            mounted: Mutex::default(),
+        }
+    }
+
     fn layout_for_node(&self, node: &ComponentNode) -> Option<Arc<LaidOutDocument>> {
-        if node.props.is_null() || node.props.as_object().is_some_and(|m| m.is_empty()) {
-            return None;
-        }
         let width = (node.frame.w > 0.0).then_some(node.frame.w);
-        let width_key = width.map(|w| (w * 10.0).round() as u64).unwrap_or(u64::MAX);
-        if let Some(entry) = self
-            .node_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let width_key = width_key(width);
+        let shown = self
+            .mounted()
             .get(&node.tag)
-        {
-            if Arc::ptr_eq(&entry.props, &node.props) && entry.width_key == width_key {
-                return Some(entry.doc);
+            // The weak pointer keeps its address from being reused, so an equal
+            // address is the same props.
+            .filter(|view| std::ptr::eq(view.props.as_ptr(), Arc::as_ptr(&node.props)))
+            .map(|view| (view.document.clone(), view.width_key, view.layout.clone()));
+        let document = match shown {
+            Some((_, shown_width, layout)) if shown_width == width_key => return Some(layout),
+            Some((document, ..)) => document,
+            None => {
+                let content_hash = node.props.get("contentHash")?.as_u64()?;
+                self.documents
+                    .document(content_hash, || MarkdownSnapshot::deserialize(&*node.props))?
             }
-        }
-        let snapshot = snapshot_from_value(&node.props)?;
-        let doc = layout_cached(&snapshot, width);
-        self.node_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                node.tag,
-                NodeLayoutEntry {
-                    props: node.props.clone(),
-                    width_key,
-                    doc: doc.clone(),
-                },
-            );
-        Some(doc)
+        };
+        let layout = document.layout(width);
+        self.remember(
+            node.tag,
+            MountedView {
+                props: Arc::downgrade(&node.props),
+                document,
+                width_key,
+                layout: layout.clone(),
+            },
+        );
+        Some(layout)
+    }
+
+    /// Records what `tag` shows and forgets the views that are gone. Renderers
+    /// are not told about unmounts, so their expired props say which those are.
+    /// There is no cap: these are the views on screen.
+    fn remember(&self, tag: i32, view: MountedView) {
+        let mut mounted = self.mounted();
+        mounted.retain(|_, view| view.props.strong_count() > 0);
+        mounted.insert(tag, view);
+    }
+
+    fn mounted(&self) -> MutexGuard<'_, HashMap<i32, MountedView>> {
+        self.mounted.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How far each table and code block of `tag` is scrolled sideways.
+    fn scroll_of(&self, tag: i32) -> impl Fn(usize) -> f32 + '_ {
+        move |item| self.interaction.scroll_x(tag, item)
+    }
+
+    /// The document of a view that can be selected from.
+    fn selectable_layout(&self, node: &ComponentNode) -> Option<Arc<LaidOutDocument>> {
+        self.layout_for_node(node).filter(|doc| doc.selectable)
     }
 }
 
@@ -515,11 +234,21 @@ impl ComponentRenderer for MarkdownRenderer {
         _cx: &mut App,
     ) -> Option<AnyElement> {
         let doc = self.layout_for_node(node)?;
-        Some(render::render_document(&doc, node.tag, &self.interaction))
+        let highlights = if doc.selectable {
+            self.selection.highlights(node.tag, &doc, &ShapedText)
+        } else {
+            Highlights::default()
+        };
+        Some(render::render_document(
+            &doc,
+            node.tag,
+            &self.interaction,
+            &highlights,
+        ))
     }
 
-    fn input(&self, _node: &ComponentNode) -> InputSpec {
-        InteractionState::input_spec()
+    fn input(&self, node: &ComponentNode) -> InputSpec {
+        InteractionState::input_spec(self.layout_for_node(node).as_deref())
     }
 
     fn claims_press(&self, _node: &ComponentNode) -> bool {
@@ -530,11 +259,26 @@ impl ComponentRenderer for MarkdownRenderer {
         &self,
         node: &ComponentNode,
         event: &MouseEvent,
-        _cx: &mut InputContext<'_>,
+        cx: &mut InputContext<'_>,
     ) -> Propagation {
         let Some(doc) = self.layout_for_node(node) else {
             return Propagation::Continue;
         };
+        if doc.selectable && (event.buttons & 1) != 0 {
+            let point = (f32::from(event.local.x), f32::from(event.local.y));
+            self.selection.press(
+                node.tag,
+                &doc,
+                &ShapedText,
+                point,
+                event.click_count,
+                &self.scroll_of(node.tag),
+            );
+            // Holding the selection is what routes Copy and Select All here, and
+            // what drops whatever another view had selected.
+            cx.claim_selection();
+            cx.request_frame();
+        }
         self.interaction.on_mouse_down(node.tag, &doc, event)
     }
 
@@ -544,20 +288,133 @@ impl ComponentRenderer for MarkdownRenderer {
         event: &MouseEvent,
         cx: &mut InputContext<'_>,
     ) -> Propagation {
+        self.selection.finish(node.tag);
         let Some(doc) = self.layout_for_node(node) else {
             return Propagation::Continue;
         };
         self.interaction.on_mouse_up(node.tag, &doc, event, cx)
     }
+
+    fn on_drag(
+        &self,
+        node: &ComponentNode,
+        phase: DragPhase,
+        event: &MouseEvent,
+        cx: &mut InputContext<'_>,
+    ) -> Propagation {
+        let Some(doc) = self.selectable_layout(node) else {
+            return Propagation::Continue;
+        };
+        if phase == DragPhase::Start {
+            self.interaction.cancel_press(node.tag);
+            cx.claim_selection();
+            cx.capture_pointer();
+        }
+        // Start already carries the pointer's position, so it extends too.
+        if phase != DragPhase::Cancel {
+            let point = (f32::from(event.local.x), f32::from(event.local.y));
+            self.selection.extend(
+                node.tag,
+                &doc,
+                &ShapedText,
+                point,
+                &self.scroll_of(node.tag),
+            );
+        }
+        if matches!(phase, DragPhase::End | DragPhase::Cancel) {
+            self.selection.finish(node.tag);
+            cx.release_pointer();
+        }
+        cx.request_frame();
+        Propagation::Stop
+    }
+
+    fn on_context_menu(
+        &self,
+        node: &ComponentNode,
+        trigger: &ContextMenuTrigger,
+        cx: &mut InputContext<'_>,
+    ) -> Propagation {
+        let Some(doc) = self.layout_for_node(node) else {
+            return Propagation::Continue;
+        };
+        match self
+            .interaction
+            .context_menu_action(node.tag, &doc, trigger.local, trigger.position)
+        {
+            ContextMenuAction::Link {
+                url,
+                source_type,
+                page_x,
+                page_y,
+            } => {
+                cx.dispatch_event(
+                    "topLinkContextMenu",
+                    &json!({
+                        "url": url,
+                        "sourceType": source_type,
+                        "pageX": page_x,
+                        "pageY": page_y,
+                    }),
+                );
+                return Propagation::Stop;
+            }
+            ContextMenuAction::Bubble => return Propagation::Continue,
+            ContextMenuAction::Selection => {}
+        }
+        let tag = node.tag;
+        let selection = self.selection.clone();
+        let has_selection = selection.has_selection(tag, &doc);
+        let mut copy = ContextMenuItem::new(MENU_COPY, "Copy");
+        if !has_selection {
+            copy = copy.disabled();
+        }
+        // The menu is about this view's text, so it holds the selection, which is
+        // what Select All leaves painted.
+        cx.claim_selection();
+        cx.show_menu(
+            vec![copy, ContextMenuItem::new(MENU_SELECT_ALL, "Select All")],
+            trigger.position,
+            move |id, cx| match id {
+                MENU_COPY => copy_selection(&selection, tag, &doc, cx),
+                MENU_SELECT_ALL => {
+                    selection.select_all(tag, &doc);
+                    cx.refresh_windows();
+                }
+                _ => {}
+            },
+        );
+        Propagation::Stop
+    }
+
+    fn clear_selection(&self, node: &ComponentNode, _cx: &mut App) {
+        self.selection.clear(node.tag);
+    }
+
+    fn on_edit_command(&self, node: &ComponentNode, command: EditCommand, cx: &mut App) -> bool {
+        let Some(doc) = self.selectable_layout(node) else {
+            return false;
+        };
+        match command {
+            EditCommand::Copy => {
+                copy_selection(&self.selection, node.tag, &doc, cx);
+                false
+            }
+            EditCommand::SelectAll => {
+                self.selection.select_all(node.tag, &doc);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
-impl Clone for NodeLayoutEntry {
-    fn clone(&self) -> Self {
-        Self {
-            props: self.props.clone(),
-            width_key: self.width_key,
-            doc: self.doc.clone(),
-        }
+const MENU_COPY: &str = "copy";
+const MENU_SELECT_ALL: &str = "selectAll";
+
+fn copy_selection(selection: &SelectionState, tag: i32, doc: &LaidOutDocument, cx: &mut App) {
+    if let Some(text) = selection.selected_text(tag, doc) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     }
 }
 
@@ -566,10 +423,7 @@ pub fn rn_gpui_register() {
     unsafe {
         rn_gpui_markdown_set_measure_fn(markdown_measure_cb);
     }
-    let renderer = Arc::new(MarkdownRenderer {
-        interaction: InteractionState::default(),
-        node_cache: Mutex::new(CacheMap::new(128)),
-    });
+    let renderer = Arc::new(MarkdownRenderer::new(shared_documents().clone()));
     register_component_renderer("EnrichedMarkdown", renderer.clone());
     register_component_renderer("EnrichedMarkdownText", renderer);
 }
@@ -577,6 +431,7 @@ pub fn rn_gpui_register() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document_cache::{LAYOUT_PASSES, SNAPSHOT_PARSES};
     use crate::model::{AstNode, BlockStyle, MarkdownStyle};
     use std::collections::HashMap;
 
@@ -618,93 +473,317 @@ mod tests {
         }
     }
 
+    /// A snapshot as the bridge encodes it. `serde_json` does not write every
+    /// float back the way `folly::toJson` wrote it (this font size returns one
+    /// digit off), so nothing may identify a snapshot by re-serializing props.
+    fn bridge_json(content_hash: u64) -> String {
+        bridge_json_with_paragraphs(content_hash, 1)
+    }
+
+    /// A message `paragraphs` paragraphs tall, so its height says which message it is.
+    fn bridge_json_with_paragraphs(content_hash: u64, paragraphs: usize) -> String {
+        bridge_json_styled(content_hash, paragraphs, 15.399999618530273)
+    }
+
+    fn bridge_json_styled(content_hash: u64, paragraphs: usize, font_size: f64) -> String {
+        let paragraph = format!(
+            r#"{{"type":"Paragraph","children":[{{"type":"Text","content":"{}"}}]}}"#,
+            "word ".repeat(40)
+        );
+        let children = vec![paragraph; paragraphs].join(",");
+        format!(
+            r#"{{"style":{{"paragraph":{{"lineHeight":21.0,"fontSize":{font_size}}}}},"selectable":true,"contentHash":{content_hash},"ast":{{"type":"Document","children":[{children}]}}}}"#
+        )
+    }
+
+    fn renderer() -> MarkdownRenderer {
+        MarkdownRenderer::new(Arc::default())
+    }
+
+    fn mounted(tag: i32, json: &str, width: f32) -> ComponentNode {
+        let mut node = ComponentNode {
+            component: "EnrichedMarkdownText".to_string(),
+            tag,
+            frame: Default::default(),
+            scale: (1.0, 1.0),
+            props: Arc::new(serde_json::from_str(json).expect("props")),
+            parent: None,
+            children: Vec::new(),
+        };
+        node.frame.w = width;
+        node
+    }
+
+    fn measure(
+        renderer: &MarkdownRenderer,
+        content_hash: u64,
+        json: &str,
+        width: f32,
+    ) -> (f32, f32) {
+        let json = std::ffi::CString::new(json).expect("no nul bytes");
+        let documents = &renderer.documents;
+        measure_json(
+            documents,
+            content_hash,
+            &json,
+            0.0,
+            0.0,
+            width,
+            f32::INFINITY,
+        )
+        .expect("measured")
+    }
+
     #[test]
-    fn measure_snapshot_clamps_to_minimum_and_maximum_constraints() {
+    fn rendering_reuses_the_layout_and_snapshot_measuring_built() {
+        let json = bridge_json(101);
+        let renderer = renderer();
+        SNAPSHOT_PARSES.set(0);
+        LAYOUT_PASSES.set(0);
+
+        let (_, height) = measure(&renderer, 101, &json, 400.0);
+        let mut node = mounted(1, &json, 400.0);
+        let doc = renderer.layout_for_node(&node).expect("layout");
+
+        assert_eq!((SNAPSHOT_PARSES.get(), LAYOUT_PASSES.get()), (1, 1));
+        assert_eq!(doc.height, height);
+
+        // A sidebar drag: same props, new width.
+        let (_, narrow_height) = measure(&renderer, 101, &json, 300.0);
+        node.frame.w = 300.0;
+        let narrow = renderer.layout_for_node(&node).expect("layout");
+
+        assert_eq!((SNAPSHOT_PARSES.get(), LAYOUT_PASSES.get()), (1, 2));
+        assert_eq!(narrow.height, narrow_height);
+    }
+
+    #[test]
+    fn a_drag_back_and_forth_keeps_every_mounted_message_laid_out() {
+        let renderer = renderer();
+        // More messages than are kept once unmounted. Each is one paragraph taller than the last,
+        // so a layout returned for the wrong message has the wrong height.
+        let messages: Vec<(u64, String)> = (0..100)
+            .map(|i| {
+                (
+                    1000 + i,
+                    bridge_json_with_paragraphs(1000 + i, i as usize + 1),
+                )
+            })
+            .collect();
+        let mut nodes: Vec<ComponentNode> = messages
+            .iter()
+            .enumerate()
+            .map(|(index, (_, json))| mounted(index as i32, json, 500.0))
+            .collect();
+        let widths = [500.0, 499.0];
+        let mut heights = Vec::new();
+        for width in widths {
+            let row: Vec<f32> = messages
+                .iter()
+                .zip(&mut nodes)
+                .map(|((key, json), node)| {
+                    let (_, height) = measure(&renderer, *key, json, width);
+                    node.frame.w = width;
+                    renderer.layout_for_node(node).expect("layout");
+                    height
+                })
+                .collect();
+            assert!(
+                row.windows(2).all(|pair| pair[0] < pair[1]),
+                "every message is a different height at {width}: {row:?}"
+            );
+            heights.push(row);
+        }
+        SNAPSHOT_PARSES.set(0);
+        LAYOUT_PASSES.set(0);
+
+        // Dragging back and forth parses and lays out nothing, and every message gets its own
+        // layout.
+        for (seen, width) in [(0, 500.0), (1, 499.0), (0, 500.0)] {
+            for (index, ((key, json), node)) in messages.iter().zip(&mut nodes).enumerate() {
+                let (_, height) = measure(&renderer, *key, json, width);
+                node.frame.w = width;
+                let doc = renderer.layout_for_node(node).expect("layout");
+                assert_eq!(height, heights[seen][index], "measure of message {index}");
+                assert_eq!(
+                    doc.height, heights[seen][index],
+                    "layout of message {index}"
+                );
+            }
+        }
+        assert_eq!((SNAPSHOT_PARSES.get(), LAYOUT_PASSES.get()), (0, 0));
+    }
+
+    /// A message of one paragraph `bytes` long.
+    fn bridge_json_of_size(content_hash: u64, bytes: usize) -> String {
+        let text = "word ".repeat(bytes / 5);
+        format!(
+            r#"{{"style":{{}},"selectable":true,"contentHash":{content_hash},"ast":{{"type":"Document","children":[{{"type":"Paragraph","children":[{{"type":"Text","content":"{text}"}}]}}]}}}}"#
+        )
+    }
+
+    /// Shows and unmounts `count` other messages, as scrolling through a chat does.
+    fn scroll_past(renderer: &MarkdownRenderer, first_hash: u64, count: u64) {
+        for hash in first_hash..first_hash + count {
+            let json = bridge_json(hash);
+            measure(renderer, hash, &json, 400.0);
+            renderer
+                .layout_for_node(&mounted(hash as i32, &json, 400.0))
+                .expect("layout");
+        }
+    }
+
+    #[test]
+    fn a_mounted_message_is_never_parsed_again() {
+        let renderer = renderer();
+        let json = bridge_json(2000);
+        let node = mounted(1, &json, 400.0);
+        measure(&renderer, 2000, &json, 400.0);
+        renderer.layout_for_node(&node).expect("layout");
+        scroll_past(&renderer, 3000, 300);
+        SNAPSHOT_PARSES.set(0);
+
+        // A resize step measures before it renders.
+        measure(&renderer, 2000, &json, 390.0);
+
+        assert_eq!(SNAPSHOT_PARSES.get(), 0);
+    }
+
+    #[test]
+    fn an_unmounted_message_is_released_once_newer_ones_replace_it() {
+        let renderer = renderer();
+        let node = mounted(1, &bridge_json(4000), 400.0);
+        let released = Arc::downgrade(&renderer.layout_for_node(&node).expect("layout"));
+        drop(node);
+
+        scroll_past(&renderer, 4001, 100);
+
+        assert!(released.upgrade().is_none());
+    }
+
+    #[test]
+    fn large_unmounted_messages_are_released_by_size() {
+        let renderer = renderer();
+        let node = mounted(1, &bridge_json_of_size(5000, 1 << 20), 400.0);
+        let released = Arc::downgrade(&renderer.layout_for_node(&node).expect("layout"));
+        drop(node);
+
+        // Far fewer messages than are kept, but more than the bytes kept.
+        for hash in 5001..5007 {
+            let node = mounted(hash as i32, &bridge_json_of_size(hash, 1 << 20), 400.0);
+            renderer.layout_for_node(&node).expect("layout");
+        }
+
+        assert!(released.upgrade().is_none());
+    }
+
+    #[test]
+    fn unshown_messages_are_reused_and_the_least_recently_used_goes_first() {
+        let renderer = renderer();
+        let measure_hash = |hash| measure(&renderer, hash, &bridge_json(hash), 400.0);
+        // As many messages as are kept, none of them shown.
+        for hash in 8000..8064 {
+            measure_hash(hash);
+        }
+        SNAPSHOT_PARSES.set(0);
+        measure_hash(8000);
+        assert_eq!(SNAPSHOT_PARSES.get(), 0, "the oldest is still kept");
+
+        // One more than are kept pushes out the one used longest ago.
+        measure_hash(8064);
+        SNAPSHOT_PARSES.set(0);
+        measure_hash(8000);
+        assert_eq!(SNAPSHOT_PARSES.get(), 0, "used again, so kept");
+        measure_hash(8001);
+        assert_eq!(SNAPSHOT_PARSES.get(), 1, "untouched, so gone");
+    }
+
+    #[test]
+    fn large_unshown_messages_are_reused_within_the_byte_budget() {
+        let renderer = renderer();
+        let measure_hash =
+            |hash| measure(&renderer, hash, &bridge_json_of_size(hash, 1 << 20), 400.0);
+        // Three of these fit the budget and four do not.
+        for hash in 9000..9003 {
+            measure_hash(hash);
+        }
+        SNAPSHOT_PARSES.set(0);
+        for hash in [9000, 9001, 9002] {
+            measure_hash(hash);
+        }
+        assert_eq!(SNAPSHOT_PARSES.get(), 0, "all three are kept");
+
+        measure_hash(9003);
+        SNAPSHOT_PARSES.set(0);
+        measure_hash(9001);
+        measure_hash(9002);
+        assert_eq!(SNAPSHOT_PARSES.get(), 0, "the newer ones are kept");
+        measure_hash(9000);
+        assert_eq!(SNAPSHOT_PARSES.get(), 1, "the oldest made room");
+    }
+
+    #[test]
+    fn keeps_the_last_two_widths_of_a_message() {
+        let renderer = renderer();
+        let json = bridge_json(6000);
+        for width in [500.0, 499.0, 498.0] {
+            measure(&renderer, 6000, &json, width);
+        }
+        LAYOUT_PASSES.set(0);
+
+        measure(&renderer, 6000, &json, 499.0);
+        measure(&renderer, 6000, &json, 498.0);
+        assert_eq!(LAYOUT_PASSES.get(), 0);
+
+        measure(&renderer, 6000, &json, 500.0);
+        assert_eq!(LAYOUT_PASSES.get(), 1);
+    }
+
+    #[test]
+    fn a_restyled_message_never_shows_the_old_style() {
+        let renderer = renderer();
+        let plain = bridge_json(7000);
+        let large = bridge_json_styled(7001, 1, 30.0);
+        let plain_heights = [
+            measure(&renderer, 7000, &plain, 400.0).1,
+            measure(&renderer, 7000, &plain, 300.0).1,
+        ];
+        let large_heights = [
+            measure(&renderer, 7001, &large, 400.0).1,
+            measure(&renderer, 7001, &large, 300.0).1,
+        ];
+        assert_ne!(plain_heights, large_heights);
+
+        // The same view takes the new style, then the old one again, mid-resize.
+        for (json, heights) in [
+            (&plain, plain_heights),
+            (&large, large_heights),
+            (&plain, plain_heights),
+        ] {
+            for (width, height) in [(400.0, heights[0]), (300.0, heights[1])] {
+                let doc = renderer
+                    .layout_for_node(&mounted(1, json, width))
+                    .expect("layout");
+                assert_eq!(doc.height, height);
+            }
+        }
+    }
+
+    #[test]
+    fn measuring_clamps_to_minimum_and_maximum_constraints() {
         let short = sample_paragraph_snapshot("Short reply");
-        let (w, h) = measure_snapshot(&short, 804.0, 0.0, 804.0, f32::INFINITY);
+        let (w, h) = measure_document(&Document::new(short), 804.0, 0.0, 804.0, f32::INFINITY);
         assert!((w - 804.0).abs() < 0.01, "expected 804.0 width, got {w}");
         assert!(h > 0.0);
 
         let empty = sample_paragraph_snapshot("");
-        let (ew, eh) = measure_snapshot(&empty, 804.0, 22.0, 804.0, f32::INFINITY);
+        let (ew, eh) = measure_document(&Document::new(empty), 804.0, 22.0, 804.0, f32::INFINITY);
         assert!((ew - 804.0).abs() < 0.01);
         assert!((eh - 22.0).abs() < 0.01);
 
         let tall = sample_paragraph_snapshot("Word ".repeat(80).trim());
-        let (cw, ch) = measure_snapshot(&tall, 0.0, 0.0, 120.0, 40.0);
+        let (cw, ch) = measure_document(&Document::new(tall), 0.0, 0.0, 120.0, 40.0);
         assert!(cw <= 120.0);
         assert!(ch <= 40.0);
-    }
-
-    #[test]
-    fn cache_map_promotes_on_get_and_evicts_lru() {
-        let mut cache = CacheMap::new(3);
-        cache.insert(1, "one");
-        cache.insert(2, "two");
-        cache.insert(3, "three");
-
-        // Promote key 1 to MRU; order is now [2, 3, 1].
-        assert_eq!(cache.get(&1), Some("one"));
-
-        // Inserting key 4 must evict LRU key 2, not key 1.
-        cache.insert(4, "four");
-        assert_eq!(cache.get(&2), None);
-        assert_eq!(cache.get(&1), Some("one"));
-        assert_eq!(cache.get(&3), Some("three"));
-        assert_eq!(cache.get(&4), Some("four"));
-
-        // Updating key 1 promotes it; order is now [3, 4, 1].
-        cache.insert(1, "ONE");
-        cache.insert(5, "five");
-        assert_eq!(cache.get(&3), None);
-        assert_eq!(cache.get(&1), Some("ONE"));
-        assert_eq!(cache.get(&4), Some("four"));
-        assert_eq!(cache.get(&5), Some("five"));
-    }
-
-    #[test]
-    fn hash_json_value_is_deterministic_and_order_independent() {
-        let v1 = serde_json::json!({
-            "ast": { "type": "Document", "children": [{ "type": "Text", "content": "hi" }] },
-            "isGFM": true,
-            "numberOfLines": 0
-        });
-        let mut map2 = serde_json::Map::new();
-        map2.insert("numberOfLines".to_string(), serde_json::json!(0));
-        map2.insert("isGFM".to_string(), serde_json::json!(true));
-        map2.insert(
-            "ast".to_string(),
-            serde_json::json!({ "children": [{ "content": "hi", "type": "Text" }], "type": "Document" }),
-        );
-        let v2 = Value::Object(map2);
-
-        assert_eq!(hash_json_value(&v1), hash_json_value(&v2));
-        let v3 = serde_json::json!({
-            "ast": { "type": "Document", "children": [{ "type": "Text", "content": "bye" }] },
-            "isGFM": true,
-            "numberOfLines": 0
-        });
-        assert_ne!(hash_json_value(&v1), hash_json_value(&v3));
-    }
-
-    #[test]
-    fn snapshot_from_value_caches_and_matches_fields() {
-        let v = serde_json::json!({
-            "ast": {
-                "type": "Document",
-                "children": [{
-                    "type": "Paragraph",
-                    "children": [{ "type": "Text", "content": "Direct value" }]
-                }]
-            },
-            "isGFM": true,
-            "style": { "paragraph": { "fontSize": 15, "lineHeight": 21 } }
-        });
-        let s1 = snapshot_from_value(&v).expect("valid snapshot value");
-        let s2 = snapshot_from_value(&v).expect("cached snapshot value");
-        assert!(Arc::ptr_eq(&s1, &s2));
-        assert!(s1.is_gfm);
-        assert_eq!(s1.ast.node_type, "Document");
-        assert_ne!(s1.content_hash, 0);
     }
 }

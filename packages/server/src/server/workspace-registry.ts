@@ -10,8 +10,9 @@ import { writeJsonArrayFileAtomic } from "./atomic-file.js";
 import { readJsonRecordArray } from "./json-record-array.js";
 import type { DaemonDatabase } from "./database/index.js";
 import {
-  existsWorkspaceRegistryOnDisk,
+  existsLegacyWorkspaceRegistry,
   loadWorkspaceRecords,
+  readRegistryRecordsFile,
   SqliteWorkspaceRegistryStorage,
   WorkspaceRegistryStorageError,
 } from "./workspace-registry-storage.js";
@@ -23,6 +24,7 @@ import {
   type PersistedWorkspaceKind,
 } from "./workspace-registry-model.js";
 import type { UntrustedWorkspaceSource } from "./workspace-automation-gate.js";
+import type { DaemonCaller } from "./authorization/index.js";
 
 const UntrustedWorkspaceSourceSchema = z.object({
   kind: z.literal("change_request"),
@@ -60,7 +62,7 @@ const PersistedProjectRecordSchema = z.object({
   archivedAt: z.string().nullable(),
 });
 
-const PersistedWorkspaceRecordSchema = z.object({
+export const PersistedWorkspaceRecordSchema = z.object({
   parentWorkspaceId: z.string().optional(),
   workspaceId: z.string(),
   projectId: z.string().nullable(),
@@ -375,6 +377,7 @@ export interface WorkspaceMutation {
   workspaceId: string;
   workspace: PersistedWorkspaceRecord | null;
   expectsInitialAgent?: boolean;
+  caller?: DaemonCaller;
 }
 
 export interface WorkspaceMutationContext {
@@ -386,6 +389,57 @@ export interface WorkspaceMutationContext {
 export interface WorkspaceArchiveContext {
   autoArchivedChangeRequestUrl?: string;
   head?: string;
+  caller?: DaemonCaller;
+}
+
+/** What an archive listing shows and searches, read without the rest of the record. */
+export type ArchivedWorkspaceRecord = Pick<
+  PersistedWorkspaceRecord,
+  "workspaceId" | "projectId" | "displayName" | "title" | "branch" | "background"
+> & { archivedAt: string };
+
+export interface ArchivedWorkspaceQuery {
+  /** Omit to include both kinds. */
+  background?: boolean;
+  /** Only this workspace, if it meets the other conditions. */
+  workspaceId?: string;
+  /** Only workspaces that come after this one. */
+  before?: { archivedAt: string; workspaceId: string };
+  limit: number;
+}
+
+/** The records a label change can touch. */
+export interface WorkspaceLabelRecords {
+  get(workspaceId: string): PersistedWorkspaceRecord | undefined;
+  /** Every record that carries a label, archived ones included. */
+  labeled(): readonly PersistedWorkspaceRecord[];
+}
+
+/** All a label change may alter. The registry builds the record from the one it holds. */
+export interface WorkspaceLabelUpdate {
+  workspaceId: string;
+  /** Undefined removes every label. */
+  labels: PersistedWorkspaceRecord["labels"];
+  updatedAt: string;
+}
+
+/** A label change: the records it rewrites and the catalog steps that surround the write. */
+export interface WorkspaceLabelCommit<TResult> {
+  stage: (records: WorkspaceLabelRecords) => {
+    updates: readonly WorkspaceLabelUpdate[];
+    result: TResult;
+    forcePersist: boolean;
+  };
+  beforeWorkspaceWrite: () => Promise<void>;
+  afterWorkspaceWrite: () => Promise<void>;
+  afterCommit: () => void;
+  publish?: boolean;
+}
+
+/** A registry that can commit a label change across workspaces as one step. */
+export interface WorkspaceLabelRegistry {
+  blockAllMutationsUntilRestart(): void;
+  commitWorkspaceLabelMutation<TResult>(input: WorkspaceLabelCommit<TResult>): Promise<TResult>;
 }
 
 export interface ProjectMutation {
@@ -438,9 +492,30 @@ export async function resolveActiveProjectWorkspaces(
   return active;
 }
 
+/**
+ * Oldest first. Workspaces created at the same instant are ordered by ID, and one with no readable
+ * creation time comes after every dated one.
+ */
+export function compareWorkspaceAge(
+  left: Pick<PersistedWorkspaceRecord, "createdAt" | "workspaceId">,
+  right: Pick<PersistedWorkspaceRecord, "createdAt" | "workspaceId">,
+): number {
+  const leftTime = createdTime(left.createdAt);
+  const rightTime = createdTime(right.createdAt);
+  if (leftTime !== rightTime) return leftTime < rightTime ? -1 : 1;
+  return left.workspaceId.localeCompare(right.workspaceId);
+}
+
+function createdTime(createdAt: string): number {
+  const time = Date.parse(createdAt);
+  return Number.isNaN(time) ? Infinity : time;
+}
+
 export interface WorkspaceRegistry {
   initialize(): Promise<void>;
-  existsOnDisk(): Promise<boolean>;
+  /** Whether this home has stored workspaces before. Loads and imports nothing. */
+  hasPersistedState(): Promise<boolean>;
+  /** Every record. Reads the whole history, so prefer a narrower query where one fits. */
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
   hasVisibleWorkspaceForProject?(projectId: string): Promise<boolean>;
@@ -451,9 +526,33 @@ export interface WorkspaceRegistry {
     pageLimit: number,
   ): Promise<WorkspaceActivityRecord[] | null>;
   listAtPath?(cwd: string): Promise<PersistedWorkspaceRecord[]>;
+  countAll(): Promise<number>;
+  /** Archived records, latest archive first, then by workspace ID. */
+  listArchived(query: ArchivedWorkspaceQuery): Promise<ArchivedWorkspaceRecord[]>;
+  /**
+   * Records whose `cwd` or `worktreeRoot` spells the same path as one of `directories`. Symlinks
+   * are not resolved, so pass the resolved spelling too.
+   */
+  listByDirectories(directories: readonly string[]): Promise<PersistedWorkspaceRecord[]>;
+  /**
+   * Every record that may be at one of `directories`: also through a link, or differing in case.
+   * The caller compares the paths. `oldestPerPlace` keeps only the oldest of the records sharing a
+   * `cwd` and `worktreeRoot`, which is enough to find the owner of a path.
+   */
+  listNearDirectories(
+    directories: readonly string[],
+    options?: { oldestPerPlace?: boolean },
+  ): Promise<PersistedWorkspaceRecord[]>;
+  /** Records from a change request whose automation is still blocked. */
+  listUntrusted(): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
   peekSync?(workspaceId: string): PersistedWorkspaceRecord | null | undefined;
   getMany?(workspaceIds: readonly string[]): Promise<PersistedWorkspaceRecord[]>;
+  /**
+   * `listNearDirectories` with `oldestPerPlace`, for synchronous scope checks. Undefined before the
+   * registry loads.
+   */
+  peekNearDirectories(directories: readonly string[]): PersistedWorkspaceRecord[] | undefined;
   update(
     workspaceId: string,
     updater: (record: PersistedWorkspaceRecord) => PersistedWorkspaceRecord,
@@ -622,7 +721,6 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       ? storage.readProjectActivity(projectId)
       : null;
   }
-
   async get(id: string): Promise<TRecord | null> {
     const storage = this.coldStorage();
     if (storage) return this.readStoredRecord(storage, id);
@@ -632,6 +730,10 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
 
   peekSync(id: string): TRecord | null | undefined {
     return this.loaded ? (this.cache.get(id) ?? null) : undefined;
+  }
+
+  protected peekAllCached(): TRecord[] | undefined {
+    return this.loaded ? Array.from(this.cache.values()) : undefined;
   }
 
   async getMany(ids: readonly string[]): Promise<TRecord[]> {
@@ -688,7 +790,6 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
     const record = storage.readRecord(id);
     return record === undefined ? null : this.parseRecord(record);
   }
-
   async upsert(record: TRecord): Promise<void> {
     const parsed = this.parseRecord(record);
     await this.mutateRecord(this.getId(parsed), () => ({ next: parsed, result: undefined }));
@@ -791,7 +892,6 @@ class FileBackedRegistry<TRecord extends RegistryRecord> {
       return [];
     }
   }
-
   private async load(): Promise<void> {
     if (this.loaded) {
       return;
@@ -1060,6 +1160,101 @@ export class FileBackedWorkspaceRegistry
   extends FileBackedRegistry<PersistedWorkspaceRecord>
   implements WorkspaceRegistry
 {
+  async hasPersistedState(): Promise<boolean> {
+    return this.existsOnDisk();
+  }
+
+  async countAll(): Promise<number> {
+    return (await this.listAll()).length;
+  }
+
+  async listArchived(query: ArchivedWorkspaceQuery): Promise<ArchivedWorkspaceRecord[]> {
+    const archived = (await this.listAll())
+      .filter((record): record is PersistedWorkspaceRecord & { archivedAt: string } => {
+        if (record.archivedAt === null) return false;
+        if (query.background !== undefined && Boolean(record.background) !== query.background) {
+          return false;
+        }
+        if (query.workspaceId !== undefined && record.workspaceId !== query.workspaceId) {
+          return false;
+        }
+        return true;
+      })
+      .sort((left, right) => {
+        if (left.archivedAt !== right.archivedAt) {
+          return left.archivedAt < right.archivedAt ? 1 : -1;
+        }
+        return left.workspaceId < right.workspaceId
+          ? -1
+          : left.workspaceId > right.workspaceId
+            ? 1
+            : 0;
+      });
+    const filtered = query.before
+      ? archived.filter(
+          (record) =>
+            record.archivedAt < query.before!.archivedAt ||
+            (record.archivedAt === query.before!.archivedAt &&
+              record.workspaceId > query.before!.workspaceId),
+        )
+      : archived;
+    return filtered.slice(0, query.limit);
+  }
+
+  async listByDirectories(directories: readonly string[]): Promise<PersistedWorkspaceRecord[]> {
+    if (directories.length === 0) return [];
+    const wanted = new Set(directories.map((dir) => resolvePath(dir)));
+    return (await this.listAll()).filter(
+      (record) =>
+        wanted.has(resolvePath(record.cwd)) ||
+        (record.worktreeRoot !== null && wanted.has(resolvePath(record.worktreeRoot))),
+    );
+  }
+
+  async listNearDirectories(
+    directories: readonly string[],
+    options?: { oldestPerPlace?: boolean },
+  ): Promise<PersistedWorkspaceRecord[]> {
+    if (directories.length === 0) return [];
+    const matched = (await this.listAll()).filter((record) =>
+      directories.some(
+        (dir) =>
+          areEquivalentPaths(record.cwd, dir) ||
+          (record.worktreeRoot !== null && areEquivalentPaths(record.worktreeRoot, dir)),
+      ),
+    );
+    if (!options?.oldestPerPlace) return matched;
+    const oldest = new Map<string, PersistedWorkspaceRecord>();
+    for (const record of matched.sort(compareWorkspaceAge)) {
+      const place = `${record.cwd}\0${record.worktreeRoot ?? ""}`;
+      if (!oldest.has(place)) oldest.set(place, record);
+    }
+    return Array.from(oldest.values());
+  }
+
+  async listUntrusted(): Promise<PersistedWorkspaceRecord[]> {
+    return (await this.listAll()).filter((record) => record.untrustedSource !== undefined);
+  }
+
+  peekNearDirectories(directories: readonly string[]): PersistedWorkspaceRecord[] | undefined {
+    const cached = this.peekAllCached();
+    if (!cached) return undefined;
+    if (directories.length === 0) return [];
+    const matched = cached.filter((record) =>
+      directories.some(
+        (dir) =>
+          areEquivalentPaths(record.cwd, dir) ||
+          (record.worktreeRoot !== null && areEquivalentPaths(record.worktreeRoot, dir)),
+      ),
+    );
+    const oldest = new Map<string, PersistedWorkspaceRecord>();
+    for (const record of matched.sort(compareWorkspaceAge)) {
+      const place = `${record.cwd}\0${record.worktreeRoot ?? ""}`;
+      if (!oldest.has(place)) oldest.set(place, record);
+    }
+    return Array.from(oldest.values());
+  }
+
   async hasVisibleWorkspaceForProject(projectId: string): Promise<boolean> {
     if (this.storage?.exists()) {
       return this.storage.hasVisibleWorkspaceForProject(projectId, (id) =>
@@ -1135,20 +1330,22 @@ export class FileBackedWorkspaceRegistry
   }
 
   protected override existsFileOnDisk(): Promise<boolean> {
-    return existsWorkspaceRegistryOnDisk({
+    if (!this.legacyFilePath) return super.existsFileOnDisk();
+    return existsLegacyWorkspaceRegistry({
       filePath: this.filePath,
       legacyFilePath: this.legacyFilePath,
     });
   }
 
-  protected override readStoredRecords(): Promise<PersistedWorkspaceRecord[]> {
-    return loadWorkspaceRecords({
-      filePath: this.filePath,
-      legacyFilePath: this.legacyFilePath,
-      schema: PersistedWorkspaceRecordSchema,
-      writeRecords: this.writeRecords,
-      logger: this.logger,
-    });
+  protected override async readStoredRecords(): Promise<PersistedWorkspaceRecord[]> {
+    const stored = this.legacyFilePath
+      ? await loadWorkspaceRecords({
+          filePath: this.filePath,
+          legacyFilePath: this.legacyFilePath,
+          schema: PersistedWorkspaceRecordSchema,
+        })
+      : await readRegistryRecordsFile(this.filePath, PersistedWorkspaceRecordSchema);
+    return stored.found ? stored.records : [];
   }
 
   countLabelAssignments(key: string): Promise<number> {
@@ -1513,7 +1710,6 @@ export class FileBackedWorkspaceRegistry
     );
   }
 }
-
 export function createPersistedProjectRecord(input: {
   projectId: string;
   rootPath: string;
@@ -1595,6 +1791,8 @@ export function resolveWorkspaceName(input: {
   return input.title ?? input.derivedDisplayName;
 }
 
-export function resolveWorkspaceDisplayName(record: PersistedWorkspaceRecord): string {
+export function resolveWorkspaceDisplayName(
+  record: Pick<PersistedWorkspaceRecord, "title" | "displayName">,
+): string {
   return resolveWorkspaceName({ title: record.title, derivedDisplayName: record.displayName });
 }

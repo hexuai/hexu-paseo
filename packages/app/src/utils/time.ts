@@ -119,7 +119,7 @@ export function localCalendarDaysBetween(earlier: Date, later: Date): number {
   return (calendarDay(later) - calendarDay(earlier)) / DAY_MS;
 }
 
-// Cached Intl formatter. Explicitly carrying `hourCycle` from the resolved
+// Cached Intl formatters. Explicitly carrying `hourCycle` from the resolved
 // options is what makes the runtime respect the user's OS-level 12h/24h
 // preference rather than the locale's default cycle.
 let cachedTimeFormatter: Intl.DateTimeFormat | null = null;
@@ -139,20 +139,18 @@ function getTimeFormatter(): Intl.DateTimeFormat {
 
 let cachedWeekdayFormatter: Intl.DateTimeFormat | null = null;
 function getWeekdayFormatter(): Intl.DateTimeFormat {
-  if (cachedWeekdayFormatter) return cachedWeekdayFormatter;
-  cachedWeekdayFormatter = new Intl.DateTimeFormat(undefined, { weekday: "long" });
+  cachedWeekdayFormatter ??= new Intl.DateTimeFormat(undefined, { weekday: "long" });
   return cachedWeekdayFormatter;
 }
 
-let cachedDateLabelFormatter: Intl.DateTimeFormat | null = null;
-function getDateLabelFormatter(): Intl.DateTimeFormat {
-  if (cachedDateLabelFormatter) return cachedDateLabelFormatter;
-  cachedDateLabelFormatter = new Intl.DateTimeFormat(undefined, {
+let cachedDateFormatter: Intl.DateTimeFormat | null = null;
+function getDateFormatter(): Intl.DateTimeFormat {
+  cachedDateFormatter ??= new Intl.DateTimeFormat(undefined, {
     day: "numeric",
     month: "short",
     year: "numeric",
   });
-  return cachedDateLabelFormatter;
+  return cachedDateFormatter;
 }
 
 /** A clock time in the device's 12h/24h preference: "3:00 PM" or "15:00". */
@@ -179,7 +177,7 @@ export function formatMessageTimestamp(date: Date, now: Date = new Date()): stri
     return `${weekday} ${time}`;
   }
 
-  const dateLabel = getDateLabelFormatter().format(date);
+  const dateLabel = getDateFormatter().format(date);
   return `${dateLabel}, ${time}`;
 }
 

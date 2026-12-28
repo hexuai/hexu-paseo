@@ -268,7 +268,6 @@ export class VersionedCollection<T> {
       }
       upserts.push({ seq, value });
     }
-
     if (retainedCount < this.valuesById.size) {
       for (const node of this.valuesById.values()) {
         if (node.seen === mark) continue;

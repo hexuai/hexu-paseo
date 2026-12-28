@@ -508,6 +508,7 @@ function insertRankedEntry(
   compare: typeof compareRank,
 ): void {
   if (ranked.length === limit && compare(candidate, ranked[limit - 1]!) >= 0) return;
+  if (ranked.some((entry) => sameEntry(entry, candidate))) return;
   let low = 0;
   let high = ranked.length;
   while (low < high) {
@@ -546,28 +547,28 @@ async function searchTree(
   const ranked = input.found;
   let scanned = 0;
   const threshold = input.confidentResultScanThreshold;
-  const maxFuzzyScore =
+  // A nested suffix can start in any directory. Wide sibling folders should not
+  // exhaust the search budget before we reach that directory.
+  const countDirectoriesOnly =
+    input.matchMode === "suffix" && input.plan.parentPart && !resolvesTypedPath(input);
+  const maxConfidentFuzzyScore =
     (input.plan.normalizedQuery || input.plan.searchTerm).length *
     MAX_CONFIDENT_FUZZY_SKIPS_PER_CHARACTER;
-  let hasConfidentMatch = false;
+  let foundConfidentMatch = false;
   for await (const entry of entries) {
-    scanned += 1;
-    const candidate = rankSuggestion(entry, input);
-    if (candidate) {
-      // Every visited child has a unique visible path, including symlink aliases.
-      insertRankedEntry(ranked, candidate, input.limit, compareRank);
-      if (
-        threshold &&
-        (candidate.matchTier < 4 ||
-          (candidate.matchTier === 4 && candidate.fuzzyScore <= maxFuzzyScore))
-      ) {
-        hasConfidentMatch = true;
-      }
+    if (!countDirectoriesOnly || entry.kind === "directory") scanned += 1;
+    const scored = rankSuggestion(entry, input);
+    if (scored) {
+      // A match can meet the scan threshold even if it misses the ranked result limit.
+      foundConfidentMatch ||=
+        scored.matchTier < 4 ||
+        (scored.matchTier === 4 && scored.fuzzyScore <= maxConfidentFuzzyScore);
+      insertRankedEntry(ranked, scored, input.limit, compareRank);
     }
     if (
       input.signal.aborted ||
       scanned >= input.maxEntriesScanned ||
-      (threshold && scanned >= threshold && hasConfidentMatch)
+      (threshold && scanned >= threshold && foundConfidentMatch)
     )
       break;
   }
@@ -581,7 +582,12 @@ async function* walkBranch(
 ): AsyncGenerator<TraversedEntry> {
   if (visited.has(entry.resolvedPath)) return;
   visited.add(entry.resolvedPath);
-  yield* walkChildren({ parent: entry, depth: entry.depth + 1, input, visited });
+  yield* walkChildren({
+    parent: entry,
+    depth: entry.depth + 1,
+    input,
+    visited,
+  });
 }
 
 async function* walkChildren({
@@ -590,26 +596,31 @@ async function* walkChildren({
   input,
   visited,
 }: WalkChildrenOptions): AsyncGenerator<TraversedEntry> {
-  let branches: AsyncGenerator<TraversedEntry>[] = [];
+  // Visit siblings first. Only directories can contribute another turn.
+  let active: AsyncGenerator<TraversedEntry>[] = [];
   for await (const child of readChildren(parent.resolvedPath, input)) {
     if (!staysInsideRoot(child, input.root) || !shouldDiscover(child, input)) continue;
-    const entry = { ...child, visiblePath: path.join(parent.visiblePath, child.name), depth };
+    const entry = {
+      ...child,
+      visiblePath: path.join(parent.visiblePath, child.name),
+      depth,
+    };
     yield entry;
     if (entry.kind === "directory" && depth < input.maxDepth) {
-      branches.push(walkBranch(entry, input, visited));
+      active.push(walkBranch(entry, input, visited));
     }
   }
 
-  while (branches.length) {
+  while (active.length) {
     const nextRound: AsyncGenerator<TraversedEntry>[] = [];
-    for (const branch of branches) {
+    for (const branch of active) {
       const next = await branch.next();
       if (!next.done) {
         nextRound.push(branch);
         yield next.value;
       }
     }
-    branches = nextRound;
+    active = nextRound;
   }
 }
 
@@ -822,7 +833,6 @@ function sortAndFormat(
     .slice(0, limit)
     .map((entry) => formatEntry(entry, root, format));
 }
-
 function formatEntry(
   entry: DirectorySuggestionEntry,
   root: string,
@@ -972,6 +982,26 @@ async function resolveDirectory(inputPath: string): Promise<string | null> {
   return info?.kind === "directory" ? resolved : null;
 }
 
+const sortedListings = new WeakMap<Promise<FilesystemEntry[]>, Promise<RawChildEntry[] | null>>();
+
+function sortSharedListing(listing: Promise<FilesystemEntry[]>): Promise<RawChildEntry[] | null> {
+  let sorted = sortedListings.get(listing);
+  if (!sorted) {
+    sorted = listing.then(
+      (entries) =>
+        sortRawChildEntries(
+          entries.filter((entry): entry is RawChildEntry => entry.kind !== "other"),
+        ),
+      (error: unknown) =>
+        error instanceof StalledFilesystemCallError || error instanceof FilesystemWorkerError
+          ? null
+          : [],
+    );
+    sortedListings.set(listing, sorted);
+  }
+  return sorted;
+}
+
 async function* readChildren(directory: string, input: SearchInput): AsyncGenerator<ChildEntry> {
   if (input.signal.aborted) return;
   const directoryInfo = await stat(directory).catch(() => null);
@@ -990,18 +1020,14 @@ async function* readChildren(directory: string, input: SearchInput): AsyncGenera
   } else {
     // A listing with no answer is unknown, not empty, so it is not cached and the folder is read
     // again next time.
-    const listing = await readdir(directory, {
-      read: input.readDirectory,
-      timeoutMs: input.readTimeoutMs,
-    }).catch((error: unknown) =>
-      error instanceof StalledFilesystemCallError || error instanceof FilesystemWorkerError
-        ? null
-        : ([] as FilesystemEntry[]),
+    const listing = await sortSharedListing(
+      readdir(directory, {
+        read: input.readDirectory,
+        timeoutMs: input.readTimeoutMs,
+      }),
     );
     if (!listing) return;
-    rawEntries = sortRawChildEntries(
-      listing.filter((entry): entry is RawChildEntry => entry.kind !== "other"),
-    );
+    rawEntries = listing;
     if (CAN_VALIDATE_DIRECTORY_CACHE_FROM_METADATA) {
       directoryListCache.set(directory, {
         modifiedAtMs: directoryInfo.mtimeMs,

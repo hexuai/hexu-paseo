@@ -1,8 +1,25 @@
+import type { ProviderSubagentDescriptorPayload } from "@getpaseo/protocol/messages";
+
 type ParentBucket<T> = ReadonlyMap<string, T>;
 type ParentShard<T> = ReadonlyMap<string, ParentBucket<T>>;
 type ParentBranch<T> = readonly (ParentShard<T> | undefined)[];
+type DescriptorBucket = ParentBucket<ProviderSubagentDescriptorPayload>;
 
-function prefixForKey(key: string): string {
+export type ProviderDescriptors = ProviderChildIndex<ProviderSubagentDescriptorPayload>;
+
+export function parentPrefix(serverId: string, parentAgentId: string): string {
+  return `${serverId}\0${parentAgentId}\0`;
+}
+
+export function providerSubagentKey(
+  serverId: string,
+  parentAgentId: string,
+  subagentId: string,
+): string {
+  return `${parentPrefix(serverId, parentAgentId)}${subagentId}`;
+}
+
+function parentPrefixFromKey(key: string): string {
   const separator = key.indexOf("\0", key.indexOf("\0") + 1);
   return key.slice(0, separator + 1);
 }
@@ -42,11 +59,11 @@ export class ProviderChildIndex<T> {
   }
 
   getItem(key: string): T | undefined {
-    return this.get(prefixForKey(key))?.get(key);
+    return this.get(parentPrefixFromKey(key))?.get(key);
   }
 
   withItem(key: string, item?: T): ProviderChildIndex<T> {
-    const prefix = prefixForKey(key);
+    const prefix = parentPrefixFromKey(key);
     const previous = this.get(prefix);
     if (previous?.get(key) === item) return this;
     const bucket = new Map(previous);
@@ -54,4 +71,34 @@ export class ProviderChildIndex<T> {
     else bucket.set(key, item);
     return this.withBucket(prefix, bucket);
   }
+}
+
+export function getProviderSubagentDescriptor(
+  descriptors: ProviderDescriptors,
+  key: string,
+): ProviderSubagentDescriptorPayload | undefined {
+  return descriptors.getItem(key);
+}
+
+export function replaceProviderDescriptorBucket(
+  descriptors: ProviderDescriptors,
+  prefix: string,
+  bucket: DescriptorBucket,
+): ProviderDescriptors {
+  return descriptors.withBucket(prefix, bucket);
+}
+
+export function updateProviderDescriptor(
+  descriptors: ProviderDescriptors,
+  key: string,
+  descriptor: ProviderSubagentDescriptorPayload,
+): ProviderDescriptors {
+  return descriptors.withItem(key, descriptor);
+}
+
+export function removeProviderDescriptor(
+  descriptors: ProviderDescriptors,
+  key: string,
+): ProviderDescriptors {
+  return descriptors.withItem(key);
 }

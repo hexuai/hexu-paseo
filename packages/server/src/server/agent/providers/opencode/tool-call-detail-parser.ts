@@ -4,6 +4,7 @@ import {
   type ParsedToolEditInput,
   type ParsedToolEditOutput,
   type ParsedToolGrepOutput,
+  type ParsedToolSearchInput,
   parseToolEditInput,
   parseToolEditOutput,
   parseToolGlobOutput,
@@ -155,6 +156,16 @@ function parseOpencodeGrepOutput(value: unknown): ParsedToolGrepOutput | undefin
     return { numFiles: 0, filenames: [], content: value };
   }
   return parseToolGrepOutput(value);
+}
+
+// OpenCode clients get only the text the model reads, and its layout differs by OpenCode version and
+// search service. Page text in it can contain linked headings of its own, so it is kept as printed
+// instead of being read back into `webResults`.
+function toOpencodeWebSearchDetail(
+  input: ParsedToolSearchInput | null,
+  output: unknown,
+): ToolCallDetail | undefined {
+  return toSearchToolDetail({ input, output: readOutputText(output), toolName: "web_search" });
 }
 
 function extractOpenCodeTaskSessionId(value: unknown): string | undefined {
@@ -404,6 +415,19 @@ function deriveOpencodeGlobDetail(input: unknown, output: unknown): ToolCallDeta
     : undefined;
 }
 
+function deriveOpencodeWebSearchDetail(input: unknown, output: unknown): ToolCallDetail | undefined {
+  const parsedInput = input === null ? null : parseToolSearchInput(input);
+  if (parsedInput !== undefined) {
+    const detail = toOpencodeWebSearchDetail(parsedInput, output);
+    if (detail) {
+      return detail;
+    }
+  }
+  return output === null || output === undefined
+    ? { type: "search", query: "", toolName: "web_search" }
+    : undefined;
+}
+
 function deriveOpencodeSkillDetail(input: unknown, output: unknown): ToolCallDetail | undefined {
   if (!isRecord(input) || typeof input.name !== "string") {
     return undefined;
@@ -464,8 +488,9 @@ function deriveKnownOpencodeToolDetail(
       return deriveOpencodeGrepDetail(input, output);
     case "glob":
       return deriveOpencodeGlobDetail(input, output);
+    case "websearch":
     case "web_search":
-      return deriveOpencodeSearchDetail(input, output, "web_search");
+      return deriveOpencodeWebSearchDetail(input, output);
     case "skill":
       return deriveOpencodeSkillDetail(input, output);
     default:

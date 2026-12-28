@@ -8,21 +8,19 @@ export function commitFileDiffQueryOptions(input: {
   sha: string;
   path: string;
   renameHint?: boolean;
-  client: Pick<DaemonClient, "getCommitFileDiff"> | null;
   enabled: boolean;
 }) {
   return {
+    serverId: input.serverId,
     queryKey: checkoutCommitFileDiffQueryKey(input.serverId, input.cwd, input.sha, input.path),
-    queryFn: () => {
-      if (!input.client) throw new Error("Host disconnected");
-      return input.client.getCommitFileDiff(
+    read: (client: Pick<DaemonClient, "getCommitFileDiff">) =>
+      client.getCommitFileDiff(
         input.cwd,
         input.sha,
         input.path,
         undefined,
         input.renameHint ? { renameHint: true } : undefined,
-      );
-    },
+      ),
     enabled: input.enabled,
     gcTime: COMMIT_FILE_DIFF_STALE_TIME,
     // Only successful file bodies are immutable. Null/error results can recover.

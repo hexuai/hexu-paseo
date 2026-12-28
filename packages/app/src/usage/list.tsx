@@ -1,9 +1,8 @@
 import { useCallback, useLayoutEffect, useMemo, useState } from "react";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
-import { DraggableList } from "@/components/draggable-list";
-import type { DraggableRenderItemInfo } from "@/components/draggable-list.types";
 import { isWeb } from "@/constants/platform";
+import { SortableList, type SortableListRenderItemInfo } from "@/dnd";
 import { useRevealsWithoutHover } from "@/hooks/hover-reveal";
 import { settingsStyles } from "@/styles/settings";
 import { UsageCard } from "./card";
@@ -13,7 +12,7 @@ import type { UsageReportEntry } from "./types";
 
 const HOVER_TARGET = { usageHoverTarget: "true" };
 const REVEAL_HANDLE = `
-  [data-usage-hover-target]:is(:hover, :focus-within) [data-usage-drag-handle] {
+  [data-usage-hover-target]:is(:hover, :focus-within) [data-testid="usage-card-drag-handle"] {
     opacity: 1;
   }
 `;
@@ -44,35 +43,32 @@ export function UsageList({
     return () => style.remove();
   }, []);
   const { arrangeCards } = display;
-  const handleDragEnd = useCallback(
+  const handleReorder = useCallback(
     (next: UsageReportEntry[], moved: string) =>
       arrangeCards({ moved, after: next.map(reportKey) }),
     [arrangeCards],
   );
   const renderItem = useCallback(
-    ({ item, isActive }: DraggableRenderItemInfo<UsageReportEntry>) => (
-      <View style={styles.item}>
-        <UsageListCard
-          serverId={serverId}
-          entry={item}
-          display={display}
-          pinnable={inSidebar}
-          dragging={isActive}
-        />
-      </View>
+    ({ item, isDragging }: SortableListRenderItemInfo<UsageReportEntry>) => (
+      <UsageListCard
+        serverId={serverId}
+        entry={item}
+        display={display}
+        pinnable={inSidebar}
+        dragging={isDragging}
+      />
     ),
     [display, inSidebar, serverId],
   );
   return (
-    <DraggableList
+    <SortableList
       data={reports}
       keyExtractor={reportKey}
       renderItem={renderItem}
-      onDragEnd={handleDragEnd}
-      extraData={display}
-      scrollEnabled={false}
-      useDragHandle
-      containerStyle={styles.list}
+      onReorder={handleReorder}
+      handleOnly
+      style={styles.list}
+      itemStyle={styles.item}
       testID="usage-list"
     />
   );

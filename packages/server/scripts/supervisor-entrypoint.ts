@@ -10,6 +10,7 @@ import {
 } from "../src/server/pid-lock.js";
 import { resolvePaseoHome } from "../src/server/paseo-home.js";
 import { daemonLogPath } from "../src/server/daemon-instance.js";
+import { withDefaultThreadpoolSize } from "../src/server/daemon-threadpool.js";
 import { PRIVATE_FILE_MODE } from "../src/server/private-files.js";
 import { loadPersistedConfig } from "../src/server/persisted-config.js";
 import { terminateAgentProcesses } from "../src/server/agent/agent-process/leftover-processes.js";
@@ -115,7 +116,7 @@ async function main(): Promise<void> {
   const workerEntry =
     nativeWorker ?? (config.devMode ? resolveDevWorkerEntry() : resolveWorkerEntry());
   const workerExecArgv = nativeWorker ? [] : resolveWorkerExecArgv(workerEntry, config.devMode);
-  const workerEnv: NodeJS.ProcessEnv = { ...process.env };
+  const workerEnv = withDefaultThreadpoolSize({ env: process.env });
   const packagedNodeEntrypointRunner =
     process.env.ELECTRON_RUN_AS_NODE === "1"
       ? resolvePackagedNodeEntrypointRunnerPath(fileURLToPath(import.meta.url))

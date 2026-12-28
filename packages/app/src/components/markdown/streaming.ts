@@ -10,14 +10,25 @@ export {
   stabilizeStreamingMarkdown,
 } from "./streaming-stabilize";
 
+export interface StreamingMarkdownPart {
+  /**
+   * Identifies the part among its siblings. A part with a fence is counted by the fences before
+   * it, so it keeps its key when text around it arrives or changes.
+   */
+  key: string;
+  text: string;
+  /** Whether it has a fence a renderer may draw, which then has state to keep. */
+  holdsFence: boolean;
+}
+
 export interface StreamingMarkdownSplit {
   /**
    * Closed blocks, which render the same whatever arrives later. Only the last part grows; a part
-   * that reached `HEAD_PART_LENGTH` never changes again.
+   * that holds a fence or reached `HEAD_PART_LENGTH` never changes again.
    */
-  head: string[];
-  /** The last block and the unfinished line. */
-  tail: string;
+  head: StreamingMarkdownPart[];
+  /** The last block and the unfinished line, or `null` once the message is complete. */
+  tail: StreamingMarkdownPart | null;
 }
 
 // Each completed block re-renders the head part it lands in. Sealing parts at this length keeps
@@ -302,8 +313,8 @@ function scanFastBlockEnd(open: string, i: number, lineEnd: number, spaces: numb
 
 /**
  * Conservative fast-path block boundary scanner for common CommonMark/GFM constructs when using
- * the default parser. Returns the exact `settled` offset (>= 0) when provably identical to
- * `fromMarkdown`, or `-1` to fall back to `fromMarkdown`.
+ * the default parser and no interactive fences can be present. Returns the exact `settled` offset
+ * (>= 0) when provably identical to `fromMarkdown`, or `-1` to fall back to `fromMarkdown`.
  */
 function tryFastSettle(open: string): number {
   const len = open.length;
@@ -340,129 +351,280 @@ function tryFastSettle(open: string): number {
   return blockCount > 1 ? lastBlockStart : 0;
 }
 
-function settleFromTree(open: string, tree: Root): { settled: number; hitHtml: boolean } {
-  if (tree.children.length <= 1) return { settled: 0, hitHtml: false };
-  const mathSpans = findBlockMathSpans(open);
-  let settled = 0;
-  let hitHtml = false;
-  for (let index = 0; index < tree.children.length - 1; index++) {
-    if (needsDocumentContext(tree.children[index])) {
-      hitHtml = true;
-      break;
-    }
-    // mdast starts some nodes after their indentation; the next parser needs it too.
-    const nextStart = tree.children[index + 1].position!.start.offset!;
-    const splitAt = open.lastIndexOf("\n", nextStart - 1) + 1;
-    const crossing = mathSpans.find((span) => splitAt > span.start && splitAt < span.end);
-    if (crossing?.end === Number.POSITIVE_INFINITY) break;
-    if (!crossing) settled = splitAt;
+function hasFenceIn(node: Nodes, languages: readonly string[]): boolean {
+  if (node.type === "code") return languages.includes((node.lang ?? "").toLowerCase());
+  return "children" in node && node.children.some((child) => hasFenceIn(child, languages));
+}
+
+function sameLanguages(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
   }
-  return { settled, hitHtml };
+  return true;
+}
+
+interface PartRange {
+  start: number;
+  end: number;
+  holdsFence: boolean;
+}
+
+const FIRST_PROSE_KEY = "prose:0.0";
+// Prose moves into the head block by block, under one tail view.
+const PROSE_TAIL_KEY = "tail";
+
+function toPartsWithState(
+  text: string,
+  ranges: readonly PartRange[],
+): { parts: StreamingMarkdownPart[]; fences: number; proseSinceFence: number } {
+  let fences = 0;
+  let proseSinceFence = 0;
+  const parts = ranges.map(({ start, end, holdsFence }) => {
+    const key = holdsFence ? `fence:${fences++}` : `prose:${fences}.${proseSinceFence++}`;
+    if (holdsFence) proseSinceFence = 0;
+    return { key, text: text.slice(start, end), holdsFence };
+  });
+  return { parts, fences, proseSinceFence };
+}
+
+function toParts(text: string, ranges: readonly PartRange[]): StreamingMarkdownPart[] {
+  return toPartsWithState(text, ranges).parts;
+}
+
+function joinProse(ranges: readonly PartRange[]): PartRange[] {
+  const joined: PartRange[] = [];
+  for (const range of ranges) {
+    const previous = joined.at(-1);
+    if (previous && !previous.holdsFence && !range.holdsFence) {
+      joined[joined.length - 1] = { ...previous, end: range.end };
+    } else {
+      joined.push(range);
+    }
+  }
+  return joined;
+}
+
+/** A message that never streamed: one document, whose key is that of a streaming message's prose. */
+export function unsplitMarkdown(text: string): StreamingMarkdownSplit {
+  return { head: [{ key: FIRST_PROSE_KEY, text, holdsFence: false }], tail: null };
 }
 
 /**
  * Splits one growing message into head parts that stay fixed and a tail that changes with each
- * reveal frame. Create one per streaming message.
+ * reveal frame. Create one per streaming message, and keep it for the completed message.
  *
  * Only completed lines can close a block, so the boundary moves when a line completes. Blocks
  * before the boundary are closed and need no document context, so each line parses only the
  * source after the boundary, and the work per line stays bounded by the last block. A message with
  * a link definition renders as one document, the way it will when it completes.
+ *
+ * A closed block with a fence in one of `fenceLanguages` is a part of its own, with the key of the
+ * tail that first showed the fence. Completion keeps it, so what the reader did in the fence
+ * survives, and joins everything else. Only the language counts: whether a renderer draws or
+ * declines the fence is decided once, where the part is drawn.
  */
 export function createStreamingMarkdownSplitter(
   parse?: StreamingMarkdownParser,
-): (text: string) => StreamingMarkdownSplit {
+): (
+  text: string,
+  options: { fenceLanguages: readonly string[]; streaming: boolean },
+) => StreamingMarkdownSplit {
   const isDefaultParser = parse === undefined;
   const activeParse = parse ?? parseBlocks;
-  const emptyHead: string[] = [];
-  let completeEnd = 0;
-  let boundary = 0;
-  let activePartStart = 0;
-  let head: string[] = emptyHead;
+  const emptyHead: StreamingMarkdownPart[] = [];
+  let completeLines = "";
+  let closedParts: PartRange[] = [];
+  let cachedHead: StreamingMarkdownPart[] = emptyHead;
+  let cachedHeadDirty = false;
+  let cachedHeadFences = 0;
+  let cachedHeadProseSinceFence = 0;
+  let open: PartRange = { start: 0, end: 0, holdsFence: false };
   let hasDefinitions = false;
   let stuckAtHtml = false;
   let htmlScanEnd = 0;
-  let lastText = "";
-  let lastResult: StreamingMarkdownSplit = { head: emptyHead, tail: "" };
+  let firstKey = FIRST_PROSE_KEY;
+  let lastText: string | null = null;
+  let lastStreaming = false;
+  let lastFenceLanguages: readonly string[] = [];
+  let lastResult: StreamingMarkdownSplit | null = null;
 
   function reset() {
-    boundary = 0;
-    activePartStart = 0;
-    head = emptyHead;
-    hasDefinitions = false;
+    closedParts = [];
+    cachedHead = emptyHead;
+    cachedHeadDirty = false;
+    cachedHeadFences = 0;
+    cachedHeadProseSinceFence = 0;
+    open = { start: 0, end: 0, holdsFence: false };
     stuckAtHtml = false;
     htmlScanEnd = 0;
   }
 
-  function commitSettled(text: string, settled: number) {
-    const previousBoundary = boundary;
-    boundary += settled;
-    if (previousBoundary - activePartStart >= HEAD_PART_LENGTH) {
-      activePartStart = previousBoundary;
-      head = [...head, text.slice(activePartStart, boundary)];
-    } else if (head.length === 0) {
-      head = [text.slice(0, boundary)];
-    } else {
-      const nextHead = head.slice();
-      nextHead[nextHead.length - 1] = text.slice(activePartStart, boundary);
-      head = nextHead;
-    }
-  }
-
-  function advance(text: string, nextCompleteEnd: number) {
-    if (completeEnd === 0) {
-      if (nextCompleteEnd === 0) return;
-      completeEnd = nextCompleteEnd;
-    } else if (
-      nextCompleteEnd >= completeEnd &&
-      ((text.length >= lastText.length && text.slice(0, lastText.length) === lastText) ||
-        text.slice(0, completeEnd) === lastText.slice(0, completeEnd))
-    ) {
-      if (nextCompleteEnd === completeEnd) return;
-      completeEnd = nextCompleteEnd;
-      if (hasDefinitions) return;
-      if (stuckAtHtml) {
-        const defIdx = text.indexOf("]:", htmlScanEnd);
-        if (defIdx === -1 || defIdx >= nextCompleteEnd) {
-          htmlScanEnd = nextCompleteEnd;
-          return;
-        }
-      }
-    } else {
+  function advance(lines: string, languages: readonly string[]) {
+    if (lines === completeLines && sameLanguages(languages, lastFenceLanguages)) return;
+    if (!lines.startsWith(completeLines) || !sameLanguages(languages, lastFenceLanguages)) {
       // Not an append: nothing settled so far is known to hold.
       reset();
-      completeEnd = nextCompleteEnd;
-      if (nextCompleteEnd === 0) return;
+      hasDefinitions = false;
     }
-
-    const open = text.slice(boundary, nextCompleteEnd);
-    let settled = isDefaultParser && !stuckAtHtml ? tryFastSettle(open) : -1;
-    let hitHtml = stuckAtHtml;
-    if (settled === -1) {
-      const tree = activeParse(open);
-      if (tree.children.some(hasDefinition)) {
-        reset();
-        hasDefinitions = true;
+    completeLines = lines;
+    if (hasDefinitions) return;
+    if (isDefaultParser && stuckAtHtml && !open.holdsFence) {
+      const mayDefine = lines.indexOf("]:", htmlScanEnd) !== -1;
+      const mayAddFence =
+        languages.length > 0 &&
+        (lines.indexOf("```", htmlScanEnd) !== -1 || lines.indexOf("~~~", htmlScanEnd) !== -1);
+      if (!mayDefine && !mayAddFence) {
+        htmlScanEnd = lines.length;
+        open = { start: open.start, end: lines.length, holdsFence: false };
         return;
       }
-      const res = settleFromTree(open, tree);
-      settled = res.settled;
-      hitHtml = res.hitHtml;
     }
-    if (settled > 0) commitSettled(text, settled);
+    const boundary = open.start;
+    const source = lines.slice(boundary);
+    const lastPart = closedParts.at(-1);
+    let isSealed = lastPart !== undefined && boundary - lastPart.start >= HEAD_PART_LENGTH;
+
+    if (
+      isDefaultParser &&
+      !stuckAtHtml &&
+      (languages.length === 0 || (!source.includes("```") && !source.includes("~~~")))
+    ) {
+      const fastSettled = tryFastSettle(source);
+      if (fastSettled >= 0) {
+        if (fastSettled > 0) {
+          const range: PartRange = {
+            start: boundary,
+            end: boundary + fastSettled,
+            holdsFence: false,
+          };
+          const previous = closedParts.at(-1);
+          if (!previous || previous.holdsFence || isSealed) {
+            closedParts.push(range);
+          } else {
+            previous.end = range.end;
+          }
+          cachedHeadDirty = true;
+        }
+        open = { start: boundary + fastSettled, end: boundary + source.length, holdsFence: false };
+        return;
+      }
+    }
+
+    const tree = activeParse(source);
+    if (tree.children.some(hasDefinition)) {
+      hasDefinitions = true;
+      reset();
+      return;
+    }
+    const mathSpans = findBlockMathSpans(source);
+    let settled = 0;
+    let firstOpenBlock = 0;
+    let hitHtml = false;
+
+    function rangeTo(end: number, nextBlock: number): PartRange {
+      const blocks = tree.children.slice(firstOpenBlock, nextBlock);
+      const holdsFence = blocks.some((block) => hasFenceIn(block, languages));
+      // Blank lines after a fence would be drawn as an empty text view below it.
+      const contentEnd = holdsFence ? blocks.at(-1)!.position!.end.offset! : end;
+      return { start: boundary + settled, end: boundary + contentEnd, holdsFence };
+    }
+
+    function close(end: number, nextBlock: number) {
+      const range = rangeTo(end, nextBlock);
+      const previous = closedParts.at(-1);
+      if (!previous || previous.holdsFence || range.holdsFence || isSealed) {
+        closedParts.push(range);
+        isSealed = false;
+      } else {
+        previous.end = range.end;
+      }
+      cachedHeadDirty = true;
+      settled = end;
+      firstOpenBlock = nextBlock;
+    }
+
+    for (let index = 0; index < tree.children.length - 1; index++) {
+      if (needsDocumentContext(tree.children[index])) {
+        hitHtml = true;
+        break;
+      }
+      // mdast starts some nodes after their indentation; the next parser needs it too.
+      const nextStart = tree.children[index + 1].position!.start.offset!;
+      const splitAt = source.lastIndexOf("\n", nextStart - 1) + 1;
+      let crossesMath = false;
+      let insideUnclosedMath = false;
+      for (const span of mathSpans) {
+        if (splitAt > span.start && splitAt < span.end) {
+          crossesMath = true;
+          if (span.end === Number.POSITIVE_INFINITY) insideUnclosedMath = true;
+          break;
+        }
+      }
+      if (insideUnclosedMath) break;
+      if (!crossesMath) close(splitAt, index + 1);
+    }
+    open = rangeTo(source.length, tree.children.length);
     if (isDefaultParser && hitHtml) {
       stuckAtHtml = true;
-      htmlScanEnd = nextCompleteEnd;
+      htmlScanEnd = lines.length;
     }
   }
 
-  return (text) => {
-    if (text === lastText) return lastResult;
-    const nextCompleteEnd = text.lastIndexOf("\n") + 1;
-    advance(text, nextCompleteEnd);
-    const result =
-      boundary === 0 ? { head: emptyHead, tail: text } : { head, tail: text.slice(boundary) };
+  function split(text: string, streaming: boolean): StreamingMarkdownSplit {
+    if (hasDefinitions) {
+      // One document is not parsed for its fences, so it may hold one.
+      const whole = { key: firstKey, text, holdsFence: true };
+      return streaming ? { head: emptyHead, tail: whole } : { head: [whole], tail: null };
+    }
+    if (!streaming) {
+      return { head: toParts(text, joinProse([...closedParts, open])), tail: null };
+    }
+    if (cachedHeadDirty) {
+      if (closedParts.length === 0) {
+        cachedHead = emptyHead;
+        cachedHeadFences = 0;
+        cachedHeadProseSinceFence = 0;
+      } else {
+        const built = toPartsWithState(text, closedParts);
+        cachedHead = built.parts;
+        cachedHeadFences = built.fences;
+        cachedHeadProseSinceFence = built.proseSinceFence;
+      }
+      cachedHeadDirty = false;
+    }
+    const tailKey =
+      cachedHead.length > 0 && !open.holdsFence
+        ? PROSE_TAIL_KEY
+        : open.holdsFence
+          ? `fence:${cachedHeadFences}`
+          : `prose:${cachedHeadFences}.${cachedHeadProseSinceFence}`;
+    const tail: StreamingMarkdownPart = {
+      key: tailKey,
+      text: text.slice(open.start, text.length),
+      holdsFence: open.holdsFence,
+    };
+    return { head: cachedHead, tail };
+  }
+
+  return (text, { fenceLanguages, streaming }) => {
+    if (
+      lastResult !== null &&
+      text === lastText &&
+      streaming === lastStreaming &&
+      sameLanguages(fenceLanguages, lastFenceLanguages)
+    ) {
+      return lastResult;
+    }
+    // The last line of a completed message is complete without a line ending.
+    advance(streaming ? text.slice(0, text.lastIndexOf("\n") + 1) : `${text}\n`, fenceLanguages);
+    const result = split(text, streaming);
+    // A definition that arrives later leaves the first part mounted.
+    firstKey = (result.head[0] ?? result.tail)?.key ?? FIRST_PROSE_KEY;
     lastText = text;
+    lastStreaming = streaming;
+    lastFenceLanguages = fenceLanguages;
     lastResult = result;
     return result;
   };

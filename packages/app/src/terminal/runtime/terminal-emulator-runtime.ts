@@ -9,6 +9,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { LigaturesAddon } from "@xterm/addon-ligatures/lib/addon-ligatures.mjs";
 import { Terminal, type ITheme, type IMarker } from "@xterm/xterm";
+import type { TerminalReplayEvent } from "@getpaseo/client";
 import type { TerminalCharacterWidths } from "../character-widths";
 import {
   type TerminalInputModeState,
@@ -26,30 +27,21 @@ import {
   resolveMacTerminalEditingShortcut,
   shouldInterceptDomTerminalKey,
 } from "@/utils/terminal-keys";
-import {
-  createTerminalLocalFileLinkProvider,
-  type TerminalLocalFileLinkSource,
-  type TerminalLocalFileLinkTarget,
-} from "../local-links/terminal-local-link-provider";
+import { createTerminalLocalFileLinkProvider } from "../local-links/terminal-local-link-provider";
+import type {
+  TerminalFindHandle,
+  TerminalFindResult,
+  TerminalKeyEvent,
+  TerminalLocalFileLinkSource,
+  TerminalLocalFileLinkTarget,
+  TerminalOutputData,
+  TerminalReplayCommitResult,
+  TerminalResizeEvent,
+} from "@/components/terminal-emulator-contract";
 import { isFindShortcut, type FindShortcutPlatform } from "@/pane-find/find-shortcut";
 import { isMacUserAgent } from "@/utils/mac-user-agent";
 import { resolveTerminalFontFamily, resolveTerminalFontSize } from "./terminal-font";
 import { imageExtension, readTerminalFile, type TerminalFile } from "../file-paste";
-
-export type TerminalOutputData = Uint8Array;
-
-export interface TerminalFindHandle {
-  setWidgetSize(size: { width: number; height: number }): void;
-  search(query: string, direction?: "next" | "previous"): void;
-  clear(): void;
-}
-
-export interface TerminalFindResult {
-  resultIndex: number;
-  resultCount: number;
-  limited: boolean;
-  placement: "top" | "bottom";
-}
 
 const FIND_HIGHLIGHT_LIMIT = 20_000;
 
@@ -67,13 +59,7 @@ export interface TerminalEmulatorRuntimeCallbacks {
   onFindResult?: (result: TerminalFindResult) => void;
   onInput?: (data: string) => Promise<void> | void;
   onResize?: (input: TerminalResizeEvent) => Promise<void> | void;
-  onTerminalKey?: (input: {
-    key: string;
-    ctrl: boolean;
-    shift: boolean;
-    alt: boolean;
-    meta: boolean;
-  }) => Promise<void> | void;
+  onTerminalKey?: (input: TerminalKeyEvent) => Promise<void> | void;
   onPendingModifiersConsumed?: () => Promise<void> | void;
   onOpenExternalUrl?: (url: string) => Promise<void> | void;
   onResolveLocalFileLink?: (
@@ -86,13 +72,6 @@ export interface TerminalEmulatorRuntimeCallbacks {
   onInputModeChange?: (state: TerminalInputModeState) => Promise<void> | void;
   /** A paste gesture that can carry a file; resolves to null when it carried none. */
   onFilePaste?: (file: Promise<TerminalFile | null>) => void;
-}
-
-export interface TerminalResizeEvent {
-  rows: number;
-  cols: number;
-  shouldClaim: boolean;
-  forceClaim?: boolean;
 }
 
 export interface TerminalResizeRequest {
@@ -141,6 +120,7 @@ interface TerminalOutputOperation {
   cols?: number;
   suppressInput?: boolean;
   onCommitted?: () => void;
+  onDiscarded?: () => void;
 }
 
 declare global {
@@ -288,7 +268,7 @@ function findFileOnlyPaste(transfer: DataTransfer | null): File | null {
 }
 
 // Grapheme widths match the daemon and native buffers. Legacy hosts keep the
-// Unicode 11 table web used before. See docs/terminal-rendering.md.
+// Unicode 11 table web used before. See docs/terminal.md.
 function applyCharacterWidths(terminal: Terminal, widths: TerminalCharacterWidths): void {
   terminal.unicode.activeVersion = widths === "graphemes" ? "15-graphemes" : "11";
 }
@@ -306,6 +286,7 @@ export class TerminalEmulatorRuntime {
     alt: false,
   };
   private characterWidths: TerminalCharacterWidths = "graphemes";
+  private allowPaste = true;
   private terminal: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
   private searchAddon: SearchAddon | null = null;
@@ -352,6 +333,9 @@ export class TerminalEmulatorRuntime {
   };
 
   private replayResize: TerminalResizeRequest | null = null;
+  // Begin erases the screen, and a frame can be painted between two writes. The erase waits
+  // here to go out in the same write as the first chunk, so the terminal is never blank.
+  private replayBegin: Extract<TerminalReplayEvent, { type: "begin" }> | null = null;
   private fitAndEmitResize: ((input?: TerminalResizeRequest) => void) | null = null;
   private lastSize: { rows: number; cols: number } | null = null;
   private cleanup: (() => void) | null = null;
@@ -556,6 +540,10 @@ export class TerminalEmulatorRuntime {
 
     // Ctrl+V / Ctrl+Shift+V: paste clipboard text, or the clipboard image when there is no text
     if (key === "v") {
+      if (!this.allowPaste) {
+        event.preventDefault();
+        return true;
+      }
       if (clipboardAvailable) {
         event.preventDefault();
         this.lastProgrammaticPasteAt = Date.now();
@@ -873,10 +861,11 @@ export class TerminalEmulatorRuntime {
     };
     input.host.addEventListener("copy", copyHandler, true);
 
-    // Cmd+V and context-menu paste arrive as DOM paste events. Take file-only
-    // pastes before xterm's own listener consumes them as empty text.
+    // Cmd+V and context-menu paste arrive as DOM paste events. Suppress all pastes
+    // while not live (before bracketed paste mode is known), and take file-only pastes
+    // before xterm's own listener consumes them as empty text.
     const filePasteHandler = (event: ClipboardEvent): void => {
-      if (Date.now() - this.lastProgrammaticPasteAt < 50) {
+      if (!this.allowPaste || Date.now() - this.lastProgrammaticPasteAt < 50) {
         event.preventDefault();
         event.stopPropagation();
         return;
@@ -1067,6 +1056,7 @@ export class TerminalEmulatorRuntime {
   }
 
   clear(input?: { onCommitted?: () => void }): void {
+    this.replayBegin = null;
     this.outputOperations.push({
       type: "clear",
       data: EMPTY_TERMINAL_OUTPUT,
@@ -1076,7 +1066,14 @@ export class TerminalEmulatorRuntime {
     this.processOutputQueue();
   }
 
+  setAllowPaste(allowPaste: boolean): void {
+    this.allowPaste = allowPaste;
+  }
+
   paste(text: string): void {
+    if (!this.allowPaste) {
+      return;
+    }
     this.terminal?.paste(text);
   }
 
@@ -1098,15 +1095,31 @@ export class TerminalEmulatorRuntime {
     onFilePaste?.(file);
   }
 
-  replay(event: import("@getpaseo/client").TerminalReplayEvent): void {
+  replay(event: TerminalReplayEvent): Promise<TerminalReplayCommitResult> | void {
     if (event.type === "begin") {
       this.replayResize ??= { shouldClaim: false };
-      this.restoreOutput({ data: EMPTY_TERMINAL_OUTPUT, rows: event.rows, cols: event.cols });
+      this.replayBegin = event;
+      return;
+    }
+    const begin = this.replayBegin;
+    this.replayBegin = null;
+    const data = event.type === "data" ? event.data : EMPTY_TERMINAL_OUTPUT;
+    if (begin) {
+      this.restoreOutput({ data, rows: begin.rows, cols: begin.cols });
     } else if (event.type === "data") {
-      this.write({ data: event.data, suppressInput: true });
-    } else {
-      this.outputOperations.push({ type: "fit", data: EMPTY_TERMINAL_OUTPUT });
-      this.processOutputQueue();
+      this.write({ data, suppressInput: true });
+    }
+    if (event.type === "end") {
+      if (!this.terminal) return Promise.resolve("discarded");
+      return new Promise<TerminalReplayCommitResult>((resolve) => {
+        this.outputOperations.push({
+          type: "fit",
+          data: EMPTY_TERMINAL_OUTPUT,
+          onCommitted: () => resolve("committed"),
+          onDiscarded: () => resolve("discarded"),
+        });
+        this.processOutputQueue();
+      });
     }
   }
 
@@ -1252,21 +1265,24 @@ export class TerminalEmulatorRuntime {
     this.clearInFlightOutputTimeout();
     const inFlightOperation = this.inFlightOutputOperation;
     this.inFlightOutputOperation = null;
-    if (inFlightOperation?.onCommitted) {
-      inFlightOperation.onCommitted();
+    if (inFlightOperation) {
+      if (inFlightOperation.onDiscarded) inFlightOperation.onDiscarded();
+      else inFlightOperation.onCommitted?.();
     }
     // Consumed ops sit before outputOperationHead; only the queued tail is pending.
     const pendingOperations = this.outputOperations.slice(this.outputOperationHead);
     this.outputOperations = [];
     this.outputOperationHead = 0;
     for (const operation of pendingOperations) {
-      operation.onCommitted?.();
+      if (operation.onDiscarded) operation.onDiscarded();
+      else operation.onCommitted?.();
     }
     for (const commit of Array.from(this.pendingWriteCommits)) {
       commit();
     }
     this.hasUngatedWrites = false;
     this.replayResize = null;
+    this.replayBegin = null;
 
     this.cleanup?.();
     this.cleanup = null;
@@ -1453,7 +1469,6 @@ export class TerminalEmulatorRuntime {
       this.replayResize ??= { shouldClaim: false };
       this.inputModeDecoder.decode();
       this.inputModeTracker.reset();
-      this.emitInputModeChange();
       try {
         if (
           typeof operation.cols === "number" &&
@@ -1463,19 +1478,13 @@ export class TerminalEmulatorRuntime {
           terminal.resize(operation.cols, operation.rows);
         }
       } catch {
-        finalizeOperation(operation);
-        return;
+        // Draw the restored output at the current size.
       }
     }
 
     const data = operation.data;
-    if (operation.type === "write") {
-      const text = this.inputModeDecoder.decode(data, { stream: true });
-      const result = this.inputModeTracker.feed(text);
-      if (result.changed) {
-        this.emitInputModeChange();
-      }
-    }
+    this.inputModeTracker.feed(this.inputModeDecoder.decode(data, { stream: true }));
+    this.emitInputModeChange();
     this.inFlightOutputOperationTimeout = setTimeout(() => {
       finalizeOperation(operation);
     }, OUTPUT_OPERATION_TIMEOUT_MS);

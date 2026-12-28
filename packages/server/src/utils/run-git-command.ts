@@ -22,7 +22,7 @@ import {
   readSafeBareRepositorySupport,
   resolveGitDiscovery,
 } from "./git-repository-discovery.js";
-import { spawnProcess, waitForSpawnedPid } from "./spawn.js";
+import { spawnProcess } from "./spawn.js";
 import { terminateWithTreeKill, type ProcessTerminator } from "./tree-kill.js";
 import {
   GitProcessScheduler,
@@ -42,10 +42,14 @@ const resolvedGitPathCache = new Map<string, string>();
 const inFlightGitPathLookups = new Map<string, Promise<string>>();
 let gitPathCacheGeneration = 0;
 
-export function __resetGitExecutableCacheForTests(): void {
+function resetResolvedGitPathCache(): void {
   gitPathCacheGeneration++;
   resolvedGitPathCache.clear();
   inFlightGitPathLookups.clear();
+}
+
+export function __resetGitExecutableCacheForTests(): void {
+  resetResolvedGitPathCache();
 }
 
 async function findBinaryInPosixPath(pathEnv: string, binary: string): Promise<string | null> {
@@ -177,6 +181,8 @@ export interface GitCommandOptions {
   /** Consume stdout chunks instead of collecting and returning stdout. */
   onStdout?: (chunk: Buffer) => void;
   acceptExitCodes?: number[];
+  /** Aborting it before the process spawns rejects the command. A running process is left alone. */
+  signal?: AbortSignal;
 }
 
 export interface GitCommandResult<Output = string> {
@@ -185,6 +191,19 @@ export interface GitCommandResult<Output = string> {
   truncated: boolean;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
+}
+
+/** Git ran and exited with a code the caller did not accept. */
+export class GitCommandError extends Error {
+  readonly stdout: string;
+  readonly stderr: string;
+
+  constructor(message: string, printed: { stdout: string; stderr: string }) {
+    super(message);
+    this.name = "GitCommandError";
+    this.stdout = printed.stdout;
+    this.stderr = printed.stderr;
+  }
 }
 
 export type RunGitCommand = (
@@ -575,6 +594,11 @@ function executeGitCommand<Output>(
         settle(() => reject(processError));
       };
 
+      if (options.signal?.aborted) {
+        rejectSpawnFailure(options.signal.reason);
+        return;
+      }
+
       const gitExecutable = launch.gitExecutable;
       let child: ReturnType<typeof spawnProcess>;
       try {
@@ -587,12 +611,8 @@ function executeGitCommand<Output>(
         });
         spawnGitCommandTrace(commandTrace, child.pid);
         if (commandTrace && child.pid === undefined) {
-          void waitForSpawnedPid(child).then((pid) => {
-            if (pid !== null) {
-              spawnGitCommandTrace(commandTrace, pid);
-            }
-            return undefined;
-          });
+          // A proxied child can close before a promise continuation runs, so listen for spawn.
+          child.once("spawn", () => spawnGitCommandTrace(commandTrace, child.pid));
         }
       } catch (error) {
         if (gitExecutable !== "git" && isExecutableLaunchFailure(error)) {
@@ -767,13 +787,15 @@ function executeGitCommand<Output>(
         });
 
         if (!truncated && !acceptExitCodes.includes(exitCode ?? -1)) {
-          const stderrPreview = result.stderr.trim() || "(no stderr)";
+          const stderrPreview =
+            result.stderr.slice(0, DEFAULT_STDERR_LIMIT).trim() || "(no stderr)";
           const truncationNote = result.truncated ? " (stdout truncated)" : "";
 
           settle(() =>
             reject(
-              new Error(
+              new GitCommandError(
                 `Git command failed: ${command}${truncationNote} (exit code: ${String(exitCode)}, signal: ${signal ?? "none"})\n${stderrPreview}`,
+                { stdout: String(result.stdout), stderr: result.stderr },
               ),
             ),
           );

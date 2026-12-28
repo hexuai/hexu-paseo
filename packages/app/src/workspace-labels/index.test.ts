@@ -1,3 +1,4 @@
+import { DaemonRpcError } from "@getpaseo/client";
 import { describe, expect, test } from "vitest";
 import {
   buildWorkspaceLabelPickerRows,
@@ -41,6 +42,28 @@ describe("workspace label projection", () => {
     expect(labels).toEqual([{ name: "Urgent", color: "red" }]);
   });
 
+  test("publishes a live rename and removal after the catalog has been read", () => {
+    const replica = new HostWorkspaceLabelReplica();
+    const generation = "generation";
+    const original = { name: "Urgent", color: "red" } as const;
+    const renamed = { ...original, name: "Today" };
+    replica.applyList({
+      requestId: "initial",
+      labels: [original],
+      sync: { generation, mode: "snapshot", headSeq: 1, removals: [] },
+    });
+    expect(replica.readLabels()).toEqual([original]);
+    replica.applyUpdate({
+      type: "workspace.label.update",
+      payload: { generation, seq: 2, kind: "upsert", previousName: original.name, label: renamed },
+    });
+    expect(replica.readLabels()).toEqual([renamed]);
+    replica.applyUpdate({
+      type: "workspace.label.update",
+      payload: { generation, seq: 3, kind: "remove", name: renamed.name },
+    });
+    expect(replica.readLabels()).toEqual([]);
+  });
   test("publishes host status changes while suppressing identical replica publications", () => {
     const state = useWorkspaceLabels.getState();
     try {
@@ -50,7 +73,9 @@ describe("workspace label projection", () => {
         labels: [],
         error: null,
       } as const;
+      state.setHost({ ...host, error: "Refresh failed" });
       state.setHost(host);
+      expect(useWorkspaceLabels.getState().hosts[host.serverId]?.error).toBeNull();
       const online = useWorkspaceLabels.getState();
       state.setHost({ ...host });
       expect(useWorkspaceLabels.getState()).toBe(online);
@@ -72,7 +97,7 @@ describe("workspace label projection", () => {
     ]);
   });
 
-  test("owns online filtering and target precedence in one public projection", () => {
+  test("keeps cached labels from offline hosts while honoring target precedence and excluding unsupported hosts", () => {
     const projection = projectWorkspaceLabels(
       {
         online: {
@@ -87,14 +112,23 @@ describe("workspace label projection", () => {
           error: null,
           labels: [
             { name: "urgent", color: "sky" },
-            { name: "Hidden", color: "emerald" },
+            { name: "Cached", color: "emerald" },
           ],
+        },
+        unsupported: {
+          serverId: "unsupported",
+          status: "unsupported",
+          error: null,
+          labels: [{ name: "Ignored", color: "amber" }],
         },
       },
       "offline",
     );
 
-    expect(projection.labels).toEqual([{ name: "Urgent", color: "red" }]);
+    expect(projection.labels).toEqual([
+      { name: "Cached", color: "emerald" },
+      { name: "urgent", color: "sky" },
+    ]);
     expect(projection.targetHost?.status).toBe("offline");
   });
 
@@ -186,6 +220,16 @@ describe("workspace label projection", () => {
     expect(
       selectWorkspaceLabelDefinitions({ hostsById: { host: updated }, serverId: "host", names }),
     ).toEqual([{ name: "Urgent", color: "sky" }]);
+  });
+
+  test("picker shows a catalog color change with unchanged assignments", () => {
+    const model = createWorkspaceLabelPickerModel({ mutate: async () => {} });
+    const assigned = ["urgent"];
+    model.sync({ labels: [{ name: "Urgent", color: "red" }], assigned, online: true });
+    expect(model.snapshot().rows[0]?.color).toBe("red");
+
+    model.sync({ labels: [{ name: "Urgent", color: "sky" }], assigned, online: true });
+    expect(model.snapshot().rows).toEqual([{ name: "Urgent", color: "sky", assigned: true }]);
   });
 
   test("picker holds one mutation per label and keeps the failure on the page", async () => {
@@ -319,13 +363,12 @@ describe("workspace label projection", () => {
     let deleteCalls = 0;
     const model = createWorkspaceLabelManagerModel({
       update: async () => {
-        // The daemon client appends the correlation it failed on to every RPC error.
-        throw Object.assign(
-          new Error(
-            "A label with that name already exists requestType=workspace.label.update.request code=label_name_taken",
-          ),
-          { requestType: "workspace.label.update.request", code: "label_name_taken" },
-        );
+        throw new DaemonRpcError({
+          requestId: "update",
+          requestType: "workspace.label.update.request",
+          code: "label_name_taken",
+          error: "A label with that name already exists",
+        });
       },
       inspectDelete: async () => ({ affectedWorkspaceCount: 7 }),
       delete: async () => {

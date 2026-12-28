@@ -4,6 +4,7 @@ import path from "node:path";
 import { stat, rm } from "node:fs/promises";
 import type pino from "pino";
 import type { ProviderInstallation, ProviderRegistration } from "@getpaseo/plugin/server/provider";
+import type { HostedProviderRegistration } from "../agent/plugin-provider.js";
 import {
   PluginIdSchema,
   type PluginLogEntry,
@@ -25,9 +26,16 @@ import { readPluginManifest } from "./manifest.js";
 import { isNativeBuild } from "./native-sidecar.js";
 import { expandTilde } from "../../utils/path.js";
 import { runPluginBuild } from "./preparation.js";
-import { PluginRuntime, type PluginWorktreeManagerRuntime } from "./runtime.js";
+import {
+  PluginRuntime,
+  type AccessAuthenticators,
+  type PluginRpcCaller,
+  type PluginWorktreeManagerRuntime,
+} from "./runtime.js";
+export type { PluginRpcCaller };
 import type { PluginRuntimeSubscription } from "./runtime-subscription.js";
 import { BuiltinPluginLoader, type BuiltinPlugin } from "./builtin/index.js";
+import { startInPublishOrder } from "./publish-order.js";
 import type {
   PluginProviderInstallationMetadata,
   PluginProviderMetadata,
@@ -41,6 +49,7 @@ import {
   type ListUsageReportsOptions,
   type UsageObservation,
   UsageSourceRegistry,
+  withoutLaunch,
 } from "./usage-sources/index.js";
 import type { UsageReportEntry } from "@getpaseo/protocol/messages";
 
@@ -50,8 +59,15 @@ interface PluginRuntimePort {
   sessionAttachments?: PluginRuntime["sessionAttachments"];
   isToolPluginAvailable?: PluginRuntime["isToolPluginAvailable"];
   callTool?: PluginRuntime["callTool"];
+  authentication?: PluginRuntime["authentication"];
   emit?: PluginLifecycle["emit"];
-  hasHook?(name: Parameters<PluginLifecycle["emit"]>[0]): boolean;
+  hasHook?: (name: string) => boolean;
+  accessAuthenticators?: AccessAuthenticators;
+  checkAccessAdmitBefore?: PluginLifecycle["checkAccessAdmitBefore"];
+  checkAccessPolicyBefore?: PluginLifecycle["checkAccessPolicyBefore"];
+  checkAccessInvitationBefore?: PluginLifecycle["checkAccessInvitationBefore"];
+  evaluatePermissionBefore?: PluginLifecycle["evaluatePermissionBefore"];
+  checkAgentMessageBefore?: PluginLifecycle["checkAgentMessageBefore"];
   drainEvents?: PluginRuntime["drainEvents"];
   before?: PluginLifecycle["before"];
   wait?: PluginLifecycle["wait"];
@@ -61,7 +77,7 @@ interface PluginRuntimePort {
   removeWorktree?: PluginWorktreeManagerRuntime["removeWorktree"];
   restoreWorktree?: PluginWorktreeManagerRuntime["restoreWorktree"];
   catalog: PluginRuntime["catalog"];
-  invoke(pluginId: string, method: string, input: unknown): Promise<unknown>;
+  invokeWithPermissions: PluginRuntime["invokeWithPermissions"];
   startSubscription: PluginRuntime["startSubscription"];
   getLogs(pluginId: string): PluginLogEntry[];
   clearLogs(pluginId: string): void;
@@ -75,12 +91,19 @@ interface PluginRuntimePort {
   connectProvider: PluginRuntime["connectProvider"];
   getProviderCatalogCacheKey?: PluginRuntime["getProviderCatalogCacheKey"];
   getProviderStatus?: PluginRuntime["getProviderStatus"];
+  callProviderInstance?: PluginRuntime["callProviderInstance"];
   inspectProviderInstallation?: PluginRuntime["inspectProviderInstallation"];
   checkProviderUpdates?: PluginRuntime["checkProviderUpdates"];
   updateProvider?: PluginRuntime["updateProvider"];
   validatePlugin?(path: string): Promise<void>;
-  startPlugin(pluginId: string, path: string, canPublish: () => boolean): Promise<void>;
-  startBuiltinPlugin?(plugin: BuiltinPlugin, publishTurn?: Promise<unknown>): Promise<void>;
+  /** Publishes once `publishTurn` settles, or as soon as the plugin is ready without one. */
+  startPlugin(
+    pluginId: string,
+    path: string,
+    canPublish: () => boolean,
+    publishTurn?: Promise<unknown>,
+  ): Promise<void>;
+  startBuiltinPlugin?(plugin: BuiltinPlugin, publishTurn: Promise<unknown>): Promise<void>;
   stopPluginById(pluginId: string): Promise<boolean>;
   stopAll(): Promise<void>;
   subscribe(listener: (pluginId: string, error?: string) => void): () => void;
@@ -88,10 +111,20 @@ interface PluginRuntimePort {
   bindPaseoSessionHost(sessionHost: Parameters<PluginRuntime["bindPaseoSessionHost"]>[0]): void;
 }
 
+/** How a plugin that starts as part of a group publishes. */
+interface GroupStart {
+  publishTurn: Promise<unknown>;
+  announceProviders: () => void;
+}
+
 interface PluginServiceDependencies {
+  authenticationOptions?: ConstructorParameters<
+    typeof import("../authentication/index.js").AuthenticationService
+  >[0];
   usageAgents?: AgentUsageLookup;
   tunnelManager?: TunnelManager;
   settingsDirectory?: string;
+  dataDirectory: string;
   runtime?: PluginRuntimePort;
   managedSources?: ManagedPluginSources;
   builtinPlugins?: BuiltinPluginLoader;
@@ -129,7 +162,7 @@ export class PluginService {
   /** Restarts of required plugins in progress; pre-launch hooks wait so launches never skip a required plugin. */
   private readonly requiredRestarts = new Set<Promise<void>>();
   private readonly listeners = new Set<(pluginId: string) => void>();
-  private readonly providers = new Map<string, ProviderRegistration>();
+  private readonly providers = new Map<string, HostedProviderRegistration>();
   private readonly usageSources: UsageSourceRegistry;
   private readonly usageSourceIdsByPlugin = new Map<string, string[]>();
   private readonly tunnelManager: TunnelManager | null;
@@ -159,7 +192,7 @@ export class PluginService {
     logger: pino.Logger,
     private readonly configStore: DaemonConfigStore,
     private readonly daemonVersion: string,
-    private readonly dependencies: PluginServiceDependencies = {},
+    private readonly dependencies: PluginServiceDependencies,
   ) {
     this.logger = logger.child({ module: "plugin-service" });
     this.usageSources = new UsageSourceRegistry(
@@ -174,7 +207,11 @@ export class PluginService {
     this.runtime =
       dependencies.runtime ??
       new PluginRuntime(logger, daemonVersion, {
+        authenticationOptions: dependencies.authenticationOptions,
         settingsDirectory: dependencies.settingsDirectory,
+        dataDirectory: dependencies.dataDirectory,
+        isPluginRequired: (pluginId) => this.isEnabledRequired(pluginId),
+        // Do not reload the plugin catalog on settings save; reloading destroys open drafts.
         onSettingsChanged: (pluginId, settingsId) => {
           this.usageSources.invalidateDiscovery();
           for (const listener of this.settingsListeners) listener(pluginId, settingsId);
@@ -205,17 +242,89 @@ export class PluginService {
     });
   }
 
-  hasHook(name: Parameters<PluginLifecycle["emit"]>[0]): boolean {
+  hasHook(name: string): boolean {
     return this.runtime.hasHook?.(name) ?? false;
   }
 
-  readonly emit: PluginLifecycle["emit"] = (name, event) => {
-    this.runtime.emit?.(name, event);
+  needsAdmissionCheck(): boolean {
+    return (
+      this.hasHook("access.admit.before") ||
+      this.requiredRestarts.size > 0 ||
+      this.requiredFailureReported
+    );
+  }
+
+  readonly accessAuthenticators: AccessAuthenticators = {
+    areInstalled: async () => {
+      await this.waitForRequiredPluginsReady();
+      return (await this.runtime.accessAuthenticators?.areInstalled()) ?? false;
+    },
+    authenticate: async (connection) => {
+      await this.waitForRequiredPluginsReady();
+      const authenticators = this.runtime.accessAuthenticators;
+      if (!authenticators) return { type: "abstain" };
+      return authenticators.authenticate(connection);
+    },
   };
 
-  readonly openSession: PluginSessionsRuntime["openSession"] = async (request) => {
+  readonly checkAccessAdmitBefore: NonNullable<PluginLifecycle["checkAccessAdmitBefore"]> = async (
+    request,
+    context,
+  ) => {
     await this.waitForRequiredPluginsReady();
-    if (this.runtime.sessionAttachments) return this.runtime.sessionAttachments.open(request);
+    if (this.runtime.checkAccessAdmitBefore) {
+      return this.runtime.checkAccessAdmitBefore(request, context);
+    }
+    const expiresAt = request.expiresAt ? Date.parse(request.expiresAt) : undefined;
+    return {
+      kind: "allow",
+      permissions: request.permissions,
+      ...(expiresAt !== undefined && Number.isFinite(expiresAt) ? { expiresAt } : {}),
+      ...(request.sessionMetadata !== undefined
+        ? { sessionMetadata: { ...request.sessionMetadata } }
+        : {}),
+    };
+  };
+
+  readonly checkAccessPolicyBefore: NonNullable<PluginLifecycle["checkAccessPolicyBefore"]> =
+    async (request, context) => {
+      await this.waitForRequiredPluginsReady();
+      return (await this.runtime.checkAccessPolicyBefore?.(request, context)) ?? { allowed: true };
+    };
+
+  readonly checkAccessInvitationBefore: NonNullable<
+    PluginLifecycle["checkAccessInvitationBefore"]
+  > = async (request, context) => {
+    await this.waitForRequiredPluginsReady();
+    return (
+      (await this.runtime.checkAccessInvitationBefore?.(request, context)) ?? { allowed: true }
+    );
+  };
+
+  readonly evaluatePermissionBefore: NonNullable<PluginLifecycle["evaluatePermissionBefore"]> =
+    async (payload, context) => {
+      await this.waitForRequiredPluginsReady();
+      return (
+        (await this.runtime.evaluatePermissionBefore?.(payload, context)) ?? {
+          type: "passthrough",
+        }
+      );
+    };
+
+  readonly checkAgentMessageBefore: NonNullable<PluginLifecycle["checkAgentMessageBefore"]> =
+    async (request, context) => {
+      await this.waitForRequiredPluginsReady();
+      return (await this.runtime.checkAgentMessageBefore?.(request, context)) ?? { allowed: true };
+    };
+
+  readonly emit: PluginLifecycle["emit"] = (name, event, context) => {
+    this.runtime.emit?.(name, event, context);
+  };
+
+  readonly openSession: PluginSessionsRuntime["openSession"] = async (request, caller) => {
+    await this.waitForRequiredPluginsReady();
+    if (this.runtime.sessionAttachments)
+      return this.runtime.sessionAttachments.open(request, caller);
     return { ...request, tools: [], mcpServers: {}, mcpServerOwners: {} };
   };
 
@@ -254,18 +363,18 @@ export class PluginService {
     return this.runtime.callTool(pluginId, pluginInstanceId, agent, name, input, signal);
   };
 
-  readonly wait: PluginLifecycle["wait"] = async (name, payload) => {
-    await this.runtime.wait?.(name, payload);
+  readonly wait: PluginLifecycle["wait"] = async (name, payload, context) => {
+    await this.runtime.wait?.(name, payload, context);
   };
 
   async drainEvents(): Promise<void> {
     await this.runtime.drainEvents?.();
   }
 
-  readonly before: PluginLifecycle["before"] = async (name, request) => {
+  readonly before: PluginLifecycle["before"] = async (name, request, context) => {
     await this.waitForRequiredPluginsReady();
     if (this.runtime.before) {
-      return this.runtime.before(name, request);
+      return this.runtime.before(name, request, context);
     }
     return request;
   };
@@ -303,6 +412,15 @@ export class PluginService {
     return (await this.runtime.restoreWorktree?.(request, options)) ?? null;
   };
 
+  /** Forgets cached usage for sources tied to these providers; others keep their last reports. */
+  invalidateUsageForProviders(providers: readonly string[]): void {
+    this.usageSources.invalidateProviders(providers);
+  }
+
+  get authentication(): PluginRuntime["authentication"] | undefined {
+    return this.runtime.authentication;
+  }
+
   subscribeSettings(listener: (pluginId: string, settingsId: string) => void): () => void {
     this.settingsListeners.add(listener);
     return () => this.settingsListeners.delete(listener);
@@ -317,7 +435,7 @@ export class PluginService {
     this.runtime.bindPaseoSessionHost(sessionHost);
   }
 
-  getProviderRegistrations(): readonly ProviderRegistration[] {
+  getProviderRegistrations(): readonly HostedProviderRegistration[] {
     return [...this.providers.values()].sort((left, right) => left.id.localeCompare(right.id));
   }
 
@@ -377,40 +495,14 @@ export class PluginService {
       this.logger.fatal({ requiredPlugins: enabledRequired }, message);
       throw new Error(message);
     }
-    let earlierBuiltinPublished: Promise<unknown> = Promise.resolve();
-    await this.builtinPlugins.load(async (plugin) => {
-      const publishTurn = earlierBuiltinPublished;
-      const starting = (async () => {
-        try {
-          await this.runtime.startBuiltinPlugin?.(plugin, publishTurn);
-          await publishTurn.catch(() => undefined);
-          await this.publishProviderRegistrations(plugin.id, plugin.directory);
-          this.publishUsageSources(plugin.id);
-          this.publishTunnelProviders(plugin.id);
-        } catch (error) {
-          this.logger.error({ err: error, pluginId: plugin.id }, "Failed to start built-in plugin");
-        }
-      })();
-      earlierBuiltinPublished = Promise.all([publishTurn, starting]);
-      await starting;
-    });
+    const enabledIds = Object.entries(config.plugins ?? {})
+      .filter(([, source]) => source.enabled !== false)
+      .map(([pluginId]) => pluginId);
+    await this.startBootPlugins(
+      config.pluginsEnabled === true ? enabledIds : [],
+      new Set(enabledRequired),
+    );
     if (config.pluginsEnabled === true) {
-      let earlierPublished: Promise<unknown> = Promise.resolve();
-      const required: Promise<void>[] = [];
-      const starts = Object.entries(config.plugins ?? {})
-        .filter(([, source]) => source.enabled !== false)
-        .map(async ([pluginId, source]) => {
-          const publishTurn = earlierPublished;
-          this.startingPlugins.add(pluginId);
-          const starting = this.startConfigured(pluginId, publishTurn).finally(() =>
-            this.startingPlugins.delete(pluginId),
-          );
-          earlierPublished = Promise.all([publishTurn, starting]);
-          if (source.required === true) required.push(starting);
-          await starting;
-          this.notify(pluginId);
-        });
-      await this.waitForStarts(Promise.all(starts), required);
       if (enabledRequired.length > 0) {
         const running = new Set(this.runtime.catalog().map((plugin) => plugin.id));
         const failed = enabledRequired.filter((pluginId) => !running.has(pluginId));
@@ -865,12 +957,22 @@ export class PluginService {
     });
   }
 
-  invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown> {
-    return this.runtime.invoke(pluginId, method, input);
+  invokePluginRpc(
+    pluginId: string,
+    method: string,
+    input: unknown,
+    caller: PluginRpcCaller,
+  ): ReturnType<PluginRuntime["invokeWithPermissions"]> {
+    return this.runtime.invokeWithPermissions(pluginId, method, input, caller);
   }
 
-  subscribePluginRpc(pluginId: string, method: string, input: unknown): PluginRuntimeSubscription {
-    return this.runtime.startSubscription(pluginId, method, input);
+  subscribePluginRpc(
+    pluginId: string,
+    method: string,
+    input: unknown,
+    caller: PluginRpcCaller,
+  ): PluginRuntimeSubscription {
+    return this.runtime.startSubscription(pluginId, method, input, caller);
   }
 
   async stopAllPlugins(): Promise<void> {
@@ -882,6 +984,68 @@ export class PluginService {
       await stopping;
       await this.stopAll();
     });
+  }
+
+  /**
+   * Starts built-ins and configured plugins together. Built-ins publish first, in loader order, then
+   * configured plugins in config order.
+   */
+  private async startBootPlugins(
+    configuredIds: readonly string[],
+    requiredIds: ReadonlySet<string> = new Set(),
+  ): Promise<void> {
+    const required: Promise<void>[] = [];
+    const all = this.announceTogether(configuredIds, async (announceProviders) => {
+      // The compiler takes work in call order. Configured plugins go first because they also have a
+      // process to launch, so built-ins start one tick later.
+      const builtins = Promise.resolve().then(() => this.startBuiltinPlugins(announceProviders));
+      const configured = startInPublishOrder({
+        items: configuredIds,
+        after: builtins,
+        start: async (pluginId, publishTurn) => {
+          this.startingPlugins.add(pluginId);
+          const starting = (async () => {
+            // A built-in owns its ID: a configured plugin of that ID starts only if it failed.
+            if (this.builtinPluginIds.has(pluginId)) await publishTurn;
+            await this.startConfigured(pluginId, { publishTurn, announceProviders });
+          })().finally(() => this.startingPlugins.delete(pluginId));
+          if (requiredIds.has(pluginId)) required.push(starting);
+          await starting;
+        },
+      });
+      await Promise.all([builtins, configured]);
+    });
+    await this.waitForStarts(all, required);
+  }
+
+  private async startBuiltinPlugins(announceProviders: () => void): Promise<void> {
+    await this.builtinPlugins.load(async (plugin, publishTurn) => {
+      try {
+        await this.runtime.startBuiltinPlugin?.(plugin, publishTurn);
+        await this.publishContributions(plugin.id, plugin.directory, announceProviders);
+      } catch (error) {
+        this.logger.error({ err: error, pluginId: plugin.id }, "Failed to start built-in plugin");
+      }
+    });
+  }
+
+  /**
+   * Holds the announcements of a group start until all of it has settled, so provider and catalog
+   * listeners rebuild once. Changes to single plugins made meanwhile still announce at once.
+   */
+  private async announceTogether(
+    pluginIds: readonly string[],
+    start: (announceProviders: () => void) => Promise<unknown>,
+  ): Promise<void> {
+    let providersChanged = false;
+    try {
+      await start(() => {
+        providersChanged = true;
+      });
+    } finally {
+      if (providersChanged) this.notifyProviderRegistrations();
+      for (const pluginId of pluginIds) this.notify(pluginId);
+    }
   }
 
   private handleGlobalSwitch(enabled: boolean): void {
@@ -896,14 +1060,18 @@ export class PluginService {
     }
     void this.enqueue(async () => {
       this.globalStartsBlocked = false;
-      for (const [pluginId, source] of Object.entries(this.configStore.get().plugins ?? {})) {
-        if (source.enabled !== false) await this.startConfigured(pluginId);
-        this.notify(pluginId);
-      }
+      const sources = this.configStore.get().plugins ?? {};
+      await this.announceTogether(Object.keys(sources), (announceProviders) =>
+        startInPublishOrder({
+          items: Object.keys(sources).filter((pluginId) => sources[pluginId]?.enabled !== false),
+          start: (pluginId, publishTurn) =>
+            this.startConfigured(pluginId, { publishTurn, announceProviders }),
+        }),
+      );
     }).catch((error) => this.logger.error({ err: error }, "Failed to enable plugins"));
   }
 
-  private async startConfigured(pluginId: string, publishTurn?: Promise<unknown>): Promise<void> {
+  private async startConfigured(pluginId: string, group?: GroupStart): Promise<void> {
     const source = this.configStore.get().plugins?.[pluginId];
     if (
       !source ||
@@ -914,7 +1082,7 @@ export class PluginService {
       return;
     this.errors.delete(pluginId);
     try {
-      await this.startPlugin(pluginId, source.path, publishTurn);
+      await this.startPlugin(pluginId, source.path, group);
     } catch (error) {
       if (this.canPublish(pluginId)) this.recordFailure(pluginId, error);
     }
@@ -946,17 +1114,33 @@ export class PluginService {
   private async startPlugin(
     pluginId: string,
     sourcePath: string,
-    publishTurn?: Promise<unknown>,
+    group?: GroupStart,
   ): Promise<void> {
-    await this.runtime.startPlugin(pluginId, sourcePath, () => this.canPublish(pluginId));
-    await publishTurn;
+    await this.runtime.startPlugin(
+      pluginId,
+      sourcePath,
+      () => this.canPublish(pluginId),
+      group?.publishTurn,
+    );
+    await this.publishContributions(pluginId, sourcePath, group?.announceProviders);
+  }
+
+  /**
+   * Publishes what a started plugin contributes, all of it or none: a failure withdraws the rest and
+   * stops the plugin. A group start passes `announceProviders`, so listeners never see the half of it.
+   */
+  private async publishContributions(
+    pluginId: string,
+    pluginDirectory: string,
+    announceProviders?: () => void,
+  ): Promise<void> {
     try {
-      await this.publishProviderRegistrations(pluginId, sourcePath);
+      await this.publishProviderRegistrations(pluginId, pluginDirectory, announceProviders);
       this.publishUsageSources(pluginId);
       this.publishTunnelProviders(pluginId);
     } catch (error) {
       try {
-        this.removeProviderRegistrations(pluginId);
+        this.removeProviderRegistrations(pluginId, announceProviders);
         this.removeUsageSources(pluginId);
         await this.removeTunnelProviders(pluginId);
       } finally {
@@ -1105,13 +1289,7 @@ export class PluginService {
             const scoped =
               scope.kind === "session" &&
               (!ownsProviderLaunch || source.provider !== scope.provider)
-                ? {
-                    kind: "session" as const,
-                    provider: scope.provider,
-                    model: scope.model,
-                    env: scope.env,
-                    ...(scope.offline ? { offline: true } : {}),
-                  }
+                ? withoutLaunch(scope)
                 : scope;
             const result = await this.runtime.discoverUsage(
               pluginId,
@@ -1144,6 +1322,7 @@ export class PluginService {
   private async publishProviderRegistrations(
     pluginId: string,
     pluginDirectory: string,
+    announce: () => void = () => this.notifyProviderRegistrations(),
   ): Promise<void> {
     const metadata = this.runtime.getProviderRegistrations?.(pluginId) ?? [];
     for (const provider of metadata) {
@@ -1155,38 +1334,8 @@ export class PluginService {
       }
     }
     const registrations = await Promise.all(
-      metadata.map(
-        async (provider): Promise<ProviderRegistration> => ({
-          id: provider.id,
-          label: provider.label,
-          description: provider.description,
-          docsUrl: provider.docsUrl,
-          command: provider.command,
-          launchWrap: provider.launchWrap,
-          requiresConfiguration: provider.requiresConfiguration,
-          catalogRefresh: provider.catalogRefresh,
-          status: provider.hasStatus
-            ? (request) => {
-                if (!this.runtime.getProviderStatus)
-                  throw new Error("Plugin runtime cannot resolve provider status");
-                return this.runtime.getProviderStatus(pluginId, provider.id, request);
-              }
-            : undefined,
-          getCatalogCacheKey: provider.hasCatalogCacheKey
-            ? (options) => {
-                if (!this.runtime.getProviderCatalogCacheKey)
-                  throw new Error("Plugin runtime cannot resolve catalogue keys");
-                return this.runtime.getProviderCatalogCacheKey(pluginId, provider.id, options);
-              }
-            : undefined,
-          installation: provider.installation
-            ? this.providerInstallation(pluginId, provider.id, provider.installation)
-            : undefined,
-          icon: provider.iconPath
-            ? await readPluginProviderIcon(pluginDirectory, provider.iconPath)
-            : undefined,
-          connect: (request) => this.runtime.connectProvider(pluginId, provider.id, request),
-        }),
+      metadata.map((provider) =>
+        this.workerProviderRegistration(pluginId, pluginDirectory, provider),
       ),
     );
     const ids = registrations.map((provider) => provider.id);
@@ -1197,8 +1346,59 @@ export class PluginService {
     }
     if (ids.length > 0) {
       this.providerIdsByPlugin.set(pluginId, ids);
-      this.notifyProviderRegistrations();
+      announce();
     }
+  }
+
+  private async workerProviderRegistration(
+    pluginId: string,
+    pluginDirectory: string,
+    provider: PluginProviderMetadata,
+  ): Promise<HostedProviderRegistration> {
+    const registration: Omit<ProviderRegistration, "command" | "instance"> = {
+      id: provider.id,
+      label: provider.label,
+      description: provider.description,
+      docsUrl: provider.docsUrl,
+      launchWrap: provider.launchWrap,
+      requiresConfiguration: provider.requiresConfiguration,
+      catalogRefresh: provider.catalogRefresh,
+      authentication: provider.authentication,
+      status: provider.hasStatus
+        ? (request) => {
+            if (!this.runtime.getProviderStatus)
+              throw new Error("Plugin runtime cannot resolve provider status");
+            return this.runtime.getProviderStatus(pluginId, provider.id, request);
+          }
+        : undefined,
+      getCatalogCacheKey: provider.hasCatalogCacheKey
+        ? (options) => {
+            if (!this.runtime.getProviderCatalogCacheKey)
+              throw new Error("Plugin runtime cannot resolve catalogue keys");
+            return this.runtime.getProviderCatalogCacheKey(pluginId, provider.id, options);
+          }
+        : undefined,
+      installation: provider.installation
+        ? this.providerInstallation(pluginId, provider.id, provider.installation)
+        : undefined,
+      icon: provider.iconPath
+        ? await readPluginProviderIcon(pluginDirectory, provider.iconPath)
+        : undefined,
+      connect: (request) => this.runtime.connectProvider(pluginId, provider.id, request),
+    };
+    if (!provider.instance) return { ...registration, command: provider.command };
+    return {
+      ...registration,
+      command: provider.command,
+      workerInstance: {
+        metadata: provider.instance,
+        call: (request) => {
+          if (!this.runtime.callProviderInstance)
+            throw new Error("Plugin runtime cannot run provider instance hooks");
+          return this.runtime.callProviderInstance(pluginId, provider.id, request);
+        },
+      },
+    };
   }
 
   private providerInstallation(
@@ -1233,12 +1433,15 @@ export class PluginService {
     };
   }
 
-  private removeProviderRegistrations(pluginId: string): void {
+  private removeProviderRegistrations(
+    pluginId: string,
+    announce: () => void = () => this.notifyProviderRegistrations(),
+  ): void {
     const ids = this.providerIdsByPlugin.get(pluginId);
     if (!ids) return;
     this.providerIdsByPlugin.delete(pluginId);
     for (const id of ids) this.providers.delete(id);
-    this.notifyProviderRegistrations();
+    announce();
   }
 
   private notifyProviderRegistrations(): void {

@@ -63,9 +63,19 @@ async function fetchWorkspaceDirectory(tree: WorkspaceFileTree, path: string) {
   const client = useSessionStore.getState().sessions[tree.workspace.serverId]?.client;
   if (!client) throw new Error(i18n.t("workspace.terminal.hostDisconnected"));
   const by = usePanelStore.getState().explorerSortOption;
-  return client.listDirectory(workspaceRoot, path, undefined, {
+  const directory = await client.listDirectory(workspaceRoot, path, undefined, {
     sort: { by, ...(by === "name" ? { locale: EXPLORER_NAME_SORT_LOCALE } : {}) },
   });
+  // COMPAT(explorerTrimmedNames): added in v0.22.5, remove after 2027-06-25 once daemon floor >= v0.22.2.
+  // Older daemons trim names, so "\r" is listed as its parent and "..\r" as its grandparent. Such an
+  // entry loops the tree, and deleting it deletes that folder.
+  const childPrefix = directory.path === "." ? "" : `${directory.path}/`;
+  return {
+    ...directory,
+    entries: directory.entries.filter(
+      (entry) => entry.path !== "." && entry.path.startsWith(childPrefix),
+    ),
+  };
 }
 
 export function reloadWorkspaceExplorerDirectoryBatch(

@@ -59,8 +59,7 @@ export function shouldShowCustomComboboxOption(input: {
   // An exact label or ID necessarily matched every search token.
   const candidates = previous?.query === normalizedSearch ? previous.ranked : input.options;
   return !candidates.some(
-    (opt) =>
-      opt.id.toLowerCase() === normalizedSearch || opt.label.toLowerCase() === normalizedSearch,
+    (opt) => opt.id === sanitizedSearchValue || opt.label === sanitizedSearchValue,
   );
 }
 

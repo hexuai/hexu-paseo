@@ -13,6 +13,7 @@ import { z } from "zod";
 import {
   VIBE_DOCS_URL,
   VIBE_INSTALL_URL,
+  VIBE_STARTUP_TIMEOUT_MS,
   checkVibeStatus,
   inspectVibeInstallation,
   mapVibeProviderError,
@@ -140,6 +141,7 @@ export function createMistralVibeProvider(
     icon: "icon.svg",
     command: ["vibe-acp"],
     acpOptions: {
+      startupTimeoutMs: VIBE_STARTUP_TIMEOUT_MS,
       waitForInitialCommands: true,
       initialCommandsTimeoutMs: options?.initialCommandsTimeoutMs,
       modeMetadata,

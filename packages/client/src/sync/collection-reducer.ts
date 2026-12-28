@@ -520,5 +520,15 @@ export function createCollectionReducer<TItem, TMeta>(
     },
     applyDelta: (state, delta) => applyChanges(state, delta),
     applyLive: (state, event) => applyChanges(state, event),
+    toSnapshot: (state) => {
+      const table = versions.get(state);
+      return {
+        items: state.items.map((value) => ({
+          seq: readVersion(table, resource.itemId(value)),
+          value,
+        })),
+        meta: state.meta,
+      };
+    },
   };
 }

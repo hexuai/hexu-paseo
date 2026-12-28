@@ -36,6 +36,15 @@ interface ApplySlashCommandReplacementInput {
   commandName: string;
 }
 
+// The list renders reversed above the input with the first entry selected. Paseo's own actions
+// run at once (`/exit` archives), so an empty query never selects one: they sort farthest from
+// the input, and with nothing else to list the menu waits for a search.
+const EMPTY_QUERY_SOURCE_ORDER: Record<CommandAutocompleteSource, number> = {
+  provider: 0,
+  plugin: 1,
+  client: 2,
+};
+
 interface ScoredCommandAutocompleteEntry<TEntry> {
   entry: TEntry;
   tier: number;
@@ -168,7 +177,6 @@ export function filterInlineSkillCommandEntries<TEntry extends CommandAutocomple
 ): TEntry[] {
   return entries.filter((entry) => entry.source === "provider" && entry.command.kind === "skill");
 }
-
 export function findActiveSlashCommand(
   input: FindActiveSlashCommandInput,
 ): SlashCommandRange | null {

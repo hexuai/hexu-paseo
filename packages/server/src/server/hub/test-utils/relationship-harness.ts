@@ -39,8 +39,8 @@ import type {
 import { createTestAgentClients } from "../../test-utils/fake-agent-client.js";
 import { DaemonClient } from "../../test-utils/daemon-client.js";
 import type { AgentStorage } from "../../agent/agent-storage.js";
-import { withPersistedAgentStorage } from "../../test-utils/persisted-agent-storage.js";
 import { AgentManager } from "../../agent/agent-manager.js";
+import { AgentProjector } from "../../agent/agent-projections.js";
 import { DaemonExecutions } from "../daemon-executions.js";
 import {
   createAgentCommand,
@@ -63,6 +63,9 @@ import type {
 } from "../relationship-remote.js";
 import type { DaemonPermission } from "../../authorization/index.js";
 import { HubEnrollmentRejectedError } from "../relationship-remote.js";
+import { readStoredWorkspaces } from "../../test-utils/workspace-registry.js";
+import { withHomeAgentStorage } from "../../test-utils/agent-storage.js";
+import { readAllAgentTimelineItems } from "../../agent/timeline/testing.js";
 
 const execFileAsync = promisify(execFile);
 const HUB_ORIGIN = "https://hub.test";
@@ -951,11 +954,8 @@ export class HubRelationshipHarness {
   }
 
   async durableOwnedAgentIdsOnDisk(): Promise<string[]> {
-    return withPersistedAgentStorage(this.paseoHome, async (storage) =>
-      (await storage.listAll())
-        .filter((record) => record.owner?.kind === "daemon")
-        .map((record) => record.id),
-    );
+    const records = await withHomeAgentStorage(this.paseoHome, (storage) => storage.listAll());
+    return records.filter((record) => record.owner?.kind === "daemon").map((record) => record.id);
   }
 
   activeOwnedAgentIds(): string[] {
@@ -1072,8 +1072,9 @@ export class HubRelationshipHarness {
     return existsSync(this.root);
   }
 
-  private async workspaceArchivedAt(workspaceId: string): Promise<string | null> {
-    return (await this.daemon!.workspaceRegistry.get(workspaceId))?.archivedAt ?? null;
+  private workspaceArchivedAt(workspaceId: string): string | null {
+    const records = readStoredWorkspaces(this.paseoHome);
+    return records.find((workspace) => workspace.workspaceId === workspaceId)?.archivedAt ?? null;
   }
 
   async worktreeState(worktreePath: string): Promise<{ exists: boolean; listed: boolean }> {
@@ -1144,7 +1145,7 @@ export class HubRelationshipHarness {
   }> {
     const agent = this.daemon!.agentManager.getAgent(agentId);
     if (!agent) throw new Error(`Owned agent ${agentId} does not exist`);
-    const timeline = await this.daemon!.agentManager.getTimeline(agentId);
+    const timeline = await readAllAgentTimelineItems(this.daemon!.agentManager, agentId);
     const assistantText = timeline
       .flatMap((item) => (item.type === "assistant_message" ? [item.text] : []))
       .join("");
@@ -1361,7 +1362,7 @@ export class HubRelationshipHarness {
   }
 
   async reconstructAndReplay(executionId = "execution-1") {
-    return withPersistedAgentStorage(this.paseoHome, async (storage) => {
+    return await withHomeAgentStorage(this.paseoHome, async (storage) => {
       const manager = new AgentManager({
         clients: createTestAgentClients(),
         registry: storage,
@@ -1378,11 +1379,10 @@ export class HubRelationshipHarness {
 
   async removeOwnedAgent(agentId: string) {
     await this.daemon!.agentStorage.remove(agentId);
-    return withPersistedAgentStorage(this.paseoHome, async (storage) => ({
-      durableAgentCount: (await storage.listAll()).filter(
-        (record) => record.owner?.kind === "daemon",
-      ).length,
-    }));
+    const records = await withHomeAgentStorage(this.paseoHome, (storage) => storage.listAll());
+    return {
+      durableAgentCount: records.filter((record) => record.owner?.kind === "daemon").length,
+    };
   }
 
   socketAttempts(): number {
@@ -1735,6 +1735,13 @@ export class HubRelationshipHarness {
       daemonId: this.relationshipFile()!.relationship.daemonId,
       agentManager: manager,
       agentStorage: storage,
+      agentProjector: new AgentProjector({
+        agentManager: manager,
+        providerSnapshotManager: {
+          listRegisteredProviderIds: () => manager.getRegisteredProviderIds(),
+          peek: () => ({ modes: [] }),
+        },
+      }),
       createAgent: (input) =>
         createAgentCommand(
           {

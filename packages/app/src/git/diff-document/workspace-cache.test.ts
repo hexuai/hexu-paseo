@@ -3,6 +3,7 @@ import type { InlineReviewActions, ReviewDraftComment } from "@/review";
 import type { ReviewableDiffTarget } from "@/utils/diff-layout";
 import { describe, expect, it } from "vitest";
 import { reviewGeometryKey } from "./model";
+import { createTestDiffFile, createTestDiffModelInput, testDiffPalette } from "./testing";
 import { createDiffDocumentWorkspaceCache } from "./workspace-cache";
 import type {
   BuildDiffDocumentModelInput,
@@ -10,45 +11,6 @@ import type {
   DiffPalette,
   TextMeasurer,
 } from "./types";
-
-const palette: DiffPalette = {
-  surface: "#000",
-  headerSurface: "#111",
-  border: "#222",
-  foreground: "#fff",
-  foregroundMuted: "#aaa",
-  addition: "green",
-  deletion: "red",
-  additionBackground: "#010",
-  deletionBackground: "#100",
-  emptyBackground: "#111",
-  selection: "blue",
-  headerActiveSurface: "#222",
-  headerBorder: "#333",
-  statusSuccess: "green",
-  statusDanger: "red",
-  statusWarning: "orange",
-  syntax: { keyword: "purple" },
-};
-
-function diffFile(): ParsedDiffFile {
-  return {
-    path: "src/a.ts",
-    isNew: false,
-    isDeleted: false,
-    additions: 1,
-    deletions: 0,
-    hunks: [
-      {
-        oldStart: 1,
-        oldCount: 0,
-        newStart: 1,
-        newCount: 1,
-        lines: [{ type: "add", content: "const answer = 42;" }],
-      },
-    ],
-  };
-}
 
 function countingMeasurer() {
   const stats = { calls: 0 };
@@ -61,35 +23,16 @@ function countingMeasurer() {
   return { measureText, stats };
 }
 
-function modelInput(
-  files: readonly ParsedDiffFile[],
-  measureText: TextMeasurer,
-  overrides: Partial<BuildDiffDocumentModelInput> = {},
-): BuildDiffDocumentModelInput {
-  return {
-    files,
-    collapsedFilePaths: new Set(),
-    layout: "unified",
-    wrapLines: false,
-    viewportWidth: 800,
-    typography: { family: "monospace", size: 12, lineHeight: 18 },
-    measureText,
-    palette,
-    labels: { binary: "Binary", tooLarge: "Too large" },
-    ...overrides,
-  };
-}
-
 describe("diff document workspace cache", () => {
   it("keeps text prepared in each visited window of the same file", () => {
     const cache = createDiffDocumentWorkspaceCache();
-    const source = diffFile();
+    const source = createTestDiffFile();
     source.hunks[0]!.lines = Array.from({ length: 100 }, (_, index) => ({
       type: "add",
       content: `const value${index} = ${index};`,
     }));
     const { measureText, stats } = countingMeasurer();
-    const input = modelInput([source], measureText);
+    const input = createTestDiffModelInput([source], measureText);
     for (const top of [30, 300, 600]) {
       cache.buildModel({ ...input, materializationWindow: { top, height: 54 } });
     }
@@ -100,13 +43,13 @@ describe("diff document workspace cache", () => {
 
   it("materializes a new anchor when the viewport window is unchanged", () => {
     const cache = createDiffDocumentWorkspaceCache();
-    const source = diffFile();
+    const source = createTestDiffFile();
     source.hunks[0]!.lines = Array.from({ length: 100 }, () => ({
       type: "add" as const,
       content: "x".repeat(200),
     }));
     const { measureText } = countingMeasurer();
-    const input = modelInput([source], measureText, {
+    const input = createTestDiffModelInput([source], measureText, {
       wrapLines: true,
       materializationWindow: { top: 30, height: 54 },
     });
@@ -132,11 +75,11 @@ describe("diff document workspace cache", () => {
   it("retains text cells for unchanged files when another file changes", () => {
     const cache = createDiffDocumentWorkspaceCache();
     const { measureText } = countingMeasurer();
-    const files = [diffFile(), { ...diffFile(), path: "b.ts" }];
-    const first = cache.buildModel(modelInput(files, measureText));
+    const files = [createTestDiffFile(), { ...createTestDiffFile(), path: "b.ts" }];
+    const first = cache.buildModel(createTestDiffModelInput(files, measureText));
     const replacement = structuredClone(files[0]!);
     replacement.hunks[0]!.lines[0]!.content = "changed text";
-    const next = cache.buildModel(modelInput([replacement, files[1]!], measureText));
+    const next = cache.buildModel(createTestDiffModelInput([replacement, files[1]!], measureText));
     const oldRow = first.rows[first.files[1]!.rowStart]!;
     const nextRow = next.rows[next.files[1]!.rowStart]!;
     expect(oldRow.kind).toBe("line");
@@ -148,9 +91,9 @@ describe("diff document workspace cache", () => {
 
   it("reuses measured rows until a model-building input changes", () => {
     const cache = createDiffDocumentWorkspaceCache();
-    const files = [diffFile()];
+    const files = [createTestDiffFile()];
     const { measureText, stats } = countingMeasurer();
-    const input = modelInput(files, measureText);
+    const input = createTestDiffModelInput(files, measureText);
 
     const first = cache.buildModel(input);
     expect(stats.calls).toBeGreaterThan(0);
@@ -178,7 +121,7 @@ describe("diff document workspace cache", () => {
     expect(stats.calls).toBeGreaterThan(0);
 
     stats.calls = 0;
-    cache.buildModel({ ...input, palette: { ...palette, foreground: "#eee" } });
+    cache.buildModel({ ...input, palette: { ...testDiffPalette, foreground: "#eee" } });
     expect(stats.calls).toBeGreaterThan(0);
 
     stats.calls = 0;
@@ -195,7 +138,7 @@ describe("diff document workspace cache", () => {
     const { measureText } = countingMeasurer();
     const cache = createDiffDocumentWorkspaceCache();
     const paths = new CollapsePaths(["src/a.ts", "src/b.ts"]);
-    const input = modelInput([diffFile()], measureText, { collapsedFilePaths: paths });
+    const input = createTestDiffModelInput([createTestDiffFile()], measureText, { collapsedFilePaths: paths });
     const first = cache.buildModel(input);
     expect(cache.buildModel(input)).toBe(first);
     expect(cache.buildModel({ ...input, materializationWindow: { top: 100, height: 100 } })).toBe(
@@ -220,8 +163,8 @@ describe("diff document workspace cache", () => {
   it("reuses collapsed header geometry until a file opens or changes", () => {
     const { measureText } = countingMeasurer();
     const cache = createDiffDocumentWorkspaceCache();
-    const files = [diffFile()];
-    const input = modelInput(files, measureText, {
+    const files = [createTestDiffFile()];
+    const input = createTestDiffModelInput(files, measureText, {
       collapsedFilePaths: new Set([files[0]!.path]),
       materializationWindow: { top: 0, height: 100 },
     });
@@ -241,25 +184,25 @@ describe("diff document workspace cache", () => {
 
   it("bounds retained geometry variants for one diff payload", () => {
     const cache = createDiffDocumentWorkspaceCache();
-    const files = [diffFile()];
+    const files = [createTestDiffFile()];
     const { measureText, stats } = countingMeasurer();
 
     for (const viewportWidth of [600, 700, 800, 900, 1000]) {
-      cache.buildModel(modelInput(files, measureText, { viewportWidth }));
+      cache.buildModel(createTestDiffModelInput(files, measureText, { viewportWidth }));
     }
 
     stats.calls = 0;
-    cache.buildModel(modelInput(files, measureText, { viewportWidth: 600 }));
+    cache.buildModel(createTestDiffModelInput(files, measureText, { viewportWidth: 600 }));
     expect(stats.calls).toBeGreaterThan(0);
   });
 
   it("invalidates status rows when their translated labels change", () => {
     const cache = createDiffDocumentWorkspaceCache();
     const { measureText } = countingMeasurer();
-    const files: ParsedDiffFile[] = [{ ...diffFile(), status: "binary", hunks: [] }];
-    const first = cache.buildModel(modelInput(files, measureText));
+    const files: ParsedDiffFile[] = [{ ...createTestDiffFile(), status: "binary", hunks: [] }];
+    const first = cache.buildModel(createTestDiffModelInput(files, measureText));
     const second = cache.buildModel(
-      modelInput(files, measureText, {
+      createTestDiffModelInput(files, measureText, {
         labels: { binary: "Binary blob", tooLarge: "Too large" },
       }),
     );
@@ -270,16 +213,18 @@ describe("diff document workspace cache", () => {
 
   it("materializes successive unwrapped windows without remeasuring retained files", () => {
     const cache = createDiffDocumentWorkspaceCache();
-    const files = [diffFile(), { ...diffFile(), path: "src/b.ts" }];
+    const files = [createTestDiffFile(), { ...createTestDiffFile(), path: "src/b.ts" }];
     const { measureText, stats } = countingMeasurer();
     const first = cache.buildModel(
-      modelInput(files, measureText, { materializationWindow: { top: 30, height: 20 } }),
+      createTestDiffModelInput(files, measureText, {
+        materializationWindow: { top: 30, height: 20 },
+      }),
     );
     const firstCalls = stats.calls;
     const secondFile = first.files[1]!;
 
     const second = cache.buildModel(
-      modelInput(files, measureText, {
+      createTestDiffModelInput(files, measureText, {
         materializationWindow: {
           top: secondFile.top,
           height: secondFile.bottom - secondFile.top,
@@ -331,39 +276,39 @@ describe("diff document workspace cache", () => {
 
   it("caches palette keys across equal palettes with reordered syntax keys and invalidates on palette or syntax changes", () => {
     const cache = createDiffDocumentWorkspaceCache();
-    const files = [diffFile()];
+    const files = [createTestDiffFile()];
     const { measureText, stats } = countingMeasurer();
 
     const paletteA: DiffPalette = {
-      ...palette,
+      ...testDiffPalette,
       syntax: { keyword: "purple", string: "green", comment: "gray" },
     };
     const paletteB: DiffPalette = {
-      ...palette,
+      ...testDiffPalette,
       syntax: { comment: "gray", keyword: "purple", string: "green" },
     };
 
-    const first = cache.buildModel(modelInput(files, measureText, { palette: paletteA }));
+    const first = cache.buildModel(createTestDiffModelInput(files, measureText, { palette: paletteA }));
     stats.calls = 0;
 
     // Same palette reference hits cache.
-    expect(cache.buildModel(modelInput(files, measureText, { palette: paletteA }))).toBe(first);
+    expect(cache.buildModel(createTestDiffModelInput(files, measureText, { palette: paletteA }))).toBe(first);
     expect(stats.calls).toBe(0);
 
     // Distinct palette object with reordered identical syntax keys hits cache.
-    expect(cache.buildModel(modelInput(files, measureText, { palette: paletteB }))).toBe(first);
+    expect(cache.buildModel(createTestDiffModelInput(files, measureText, { palette: paletteB }))).toBe(first);
     expect(stats.calls).toBe(0);
 
     // Replacing syntax object on the same palette reference invalidates cache.
     paletteA.syntax = { keyword: "cyan", string: "green", comment: "gray" };
-    const afterSyntaxSwap = cache.buildModel(modelInput(files, measureText, { palette: paletteA }));
+    const afterSyntaxSwap = cache.buildModel(createTestDiffModelInput(files, measureText, { palette: paletteA }));
     expect(afterSyntaxSwap).not.toBe(first);
     expect(stats.calls).toBeGreaterThan(0);
 
     // Changing a top-level palette color while keeping the same syntax reference invalidates cache.
     stats.calls = 0;
     const afterColorChange = cache.buildModel(
-      modelInput(files, measureText, { palette: { ...paletteB, border: "#999" } }),
+      createTestDiffModelInput(files, measureText, { palette: { ...paletteB, border: "#999" } }),
     );
     expect(afterColorChange).not.toBe(first);
     expect(stats.calls).toBeGreaterThan(0);
@@ -371,13 +316,13 @@ describe("diff document workspace cache", () => {
 
   it("invalidates cached typography keys when a typography object is mutated in place", () => {
     const cache = createDiffDocumentWorkspaceCache();
-    const files = [diffFile()];
+    const files = [createTestDiffFile()];
     const { measureText, stats } = countingMeasurer();
     const typography = { family: "monospace", size: 12, lineHeight: 18 };
 
-    const first = cache.buildModel(modelInput(files, measureText, { typography }));
+    const first = cache.buildModel(createTestDiffModelInput(files, measureText, { typography }));
     stats.calls = 0;
-    expect(cache.buildModel(modelInput(files, measureText, { typography }))).toBe(first);
+    expect(cache.buildModel(createTestDiffModelInput(files, measureText, { typography }))).toBe(first);
     expect(stats.calls).toBe(0);
 
     const resourceA = cache.typography({
@@ -387,7 +332,7 @@ describe("diff document workspace cache", () => {
     });
 
     typography.size = 14;
-    const resized = cache.buildModel(modelInput(files, measureText, { typography }));
+    const resized = cache.buildModel(createTestDiffModelInput(files, measureText, { typography }));
     expect(resized).not.toBe(first);
     expect(stats.calls).toBeGreaterThan(0);
 
@@ -402,15 +347,15 @@ describe("diff document workspace cache", () => {
   it("avoids delimiter collisions in modelVariantKey and materializationKey", () => {
     const cache = createDiffDocumentWorkspaceCache();
     const { measureText } = countingMeasurer();
-    const files: ParsedDiffFile[] = [{ ...diffFile(), status: "binary", hunks: [] }];
+    const files: ParsedDiffFile[] = [{ ...createTestDiffFile(), status: "binary", hunks: [] }];
 
     const first = cache.buildModel(
-      modelInput(files, measureText, {
+      createTestDiffModelInput(files, measureText, {
         labels: { binary: "a|b", tooLarge: "c" },
       }),
     );
     const second = cache.buildModel(
-      modelInput(files, measureText, {
+      createTestDiffModelInput(files, measureText, {
         labels: { binary: "a", tooLarge: "b|c" },
       }),
     );
@@ -418,9 +363,9 @@ describe("diff document workspace cache", () => {
     expect(first.rows[0]).toMatchObject({ kind: "status", label: "a|b" });
     expect(second.rows[0]).toMatchObject({ kind: "status", label: "a" });
 
-    const textFile = { ...diffFile(), path: "src/a|b,1.ts" };
+    const textFile = { ...createTestDiffFile(), path: "src/a|b,1.ts" };
     const anchorCache = createDiffDocumentWorkspaceCache();
-    const baseInput = modelInput([textFile], measureText, {
+    const baseInput = createTestDiffModelInput([textFile], measureText, {
       materializationWindow: { top: 0, height: 10 },
     });
     const anchoredA = anchorCache.buildModel({
@@ -448,18 +393,18 @@ describe("diff document workspace cache", () => {
 
   it("caches reviewGeometryKey across frames and invalidates on comment or editor changes", () => {
     const cache = createDiffDocumentWorkspaceCache();
-    const files = [diffFile()];
+    const files = [createTestDiffFile()];
     const { measureText, stats } = countingMeasurer();
     const targetKey = "src/a.ts:new:1";
     const comment = makeReviewComment("c1", "src/a.ts", "new", 1);
     const commentsByTarget = new Map<string, ReviewDraftComment[]>([[targetKey, [comment]]]);
     const reviewActions = makeReviewActions(commentsByTarget, null);
 
-    const first = cache.buildModel(modelInput(files, measureText, { reviewActions }));
+    const first = cache.buildModel(createTestDiffModelInput(files, measureText, { reviewActions }));
     stats.calls = 0;
 
     // Identical reviewActions hits cache without rebuilding.
-    expect(cache.buildModel(modelInput(files, measureText, { reviewActions }))).toBe(first);
+    expect(cache.buildModel(createTestDiffModelInput(files, measureText, { reviewActions }))).toBe(first);
     expect(stats.calls).toBe(0);
 
     // Opening the editor on the same commentsByTarget invalidates the model.
@@ -468,7 +413,7 @@ describe("diff document workspace cache", () => {
       commentId: null,
       body: "draft",
     });
-    const second = cache.buildModel(modelInput(files, measureText, { reviewActions: withEditor }));
+    const second = cache.buildModel(createTestDiffModelInput(files, measureText, { reviewActions: withEditor }));
     expect(second).not.toBe(first);
     expect(second.height).toBeGreaterThan(first.height);
 
@@ -479,7 +424,7 @@ describe("diff document workspace cache", () => {
       body: "draft updated text",
     });
     expect(
-      cache.buildModel(modelInput(files, measureText, { reviewActions: withEditedBody })),
+      cache.buildModel(createTestDiffModelInput(files, measureText, { reviewActions: withEditedBody })),
     ).toBe(second);
 
     // Adding a new comment in a new Map invalidates the model.
@@ -487,7 +432,7 @@ describe("diff document workspace cache", () => {
       [targetKey, [comment, makeReviewComment("c2", "src/a.ts", "new", 1)]],
     ]);
     const third = cache.buildModel(
-      modelInput(files, measureText, {
+      createTestDiffModelInput(files, measureText, {
         reviewActions: makeReviewActions(nextComments, null),
       }),
     );

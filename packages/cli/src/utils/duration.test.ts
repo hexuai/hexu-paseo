@@ -13,6 +13,11 @@ describe("parseDuration", () => {
     expect(parseDuration(input)).toBe(expected);
   });
 
+  it("accepts adjacent duration parts but rejects spaces between them", () => {
+    expect(parseDuration(" 1d12h ")).toBe(129_600_000);
+    expect(() => parseDuration("1h 30m")).toThrow("Invalid duration format");
+  });
+
   it.each(["5m garbage", "5x", ""])("rejects invalid duration %s", (input) => {
     expect(() => parseDuration(input)).toThrow(/Invalid duration format/);
   });

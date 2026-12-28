@@ -113,7 +113,7 @@ export async function bootstrapWorkspaceRegistries(options: {
 }): Promise<void> {
   const [projectsExists, workspacesExists] = await Promise.all([
     options.projectRegistry.existsOnDisk(),
-    options.workspaceRegistry.existsOnDisk(),
+    options.workspaceRegistry.hasPersistedState(),
   ]);
 
   await Promise.all([options.projectRegistry.initialize(), options.workspaceRegistry.initialize()]);
@@ -159,7 +159,6 @@ export async function bootstrapWorkspaceRegistries(options: {
   // missing directory as absent rather than asking Git about it; bootstrap must
   // do the same before materializing its first workspace record.
   const activeRecords = records.filter((record) => {
-    if (record.archivedAt) return false;
     const normalizedCwd = path.resolve(record.cwd);
     if (resolveManagedWorkspaceScope(normalizedCwd, options.paseoHome)) {
       return false;

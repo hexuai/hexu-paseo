@@ -10,7 +10,11 @@ import {
   type WorkspaceLabelCursor,
   type WorkspaceLabelSync,
 } from "./sequence.js";
-import type { PersistedWorkspaceRecord } from "../../workspace-registry.js";
+import type {
+  PersistedWorkspaceRecord,
+  WorkspaceLabelRecords,
+  WorkspaceLabelUpdate,
+} from "../../workspace-registry.js";
 
 interface AssignmentCommit {
   definition: WorkspaceLabelDefinition;
@@ -114,7 +118,7 @@ export class WorkspaceLabelService {
           workspaceUpdates: workspaceChanged
             ? [
                 {
-                  ...workspace,
+                  workspaceId: workspace.workspaceId,
                   labels: workspaceLabels.length > 0 ? workspaceLabels : undefined,
                   updatedAt: new Date().toISOString(),
                 },
@@ -149,53 +153,50 @@ export class WorkspaceLabelService {
     return this.exclusive(async () => {
       const fromKey = workspaceLabelKey(requireName(input.name));
       const newName = input.newName === undefined ? null : requireName(input.newName);
-      const committed = await this.catalog.commit<UpdateCommit>(
-        (catalog, workspaces) => {
-          const existing = this.findLabel(catalog, fromKey);
-          if (!existing) throw new WorkspaceLabelError("label_not_found", "Label not found");
-          // A label keeping its own key is not colliding with itself, so case-only edits pass.
-          if (newName !== null && workspaceLabelKey(newName) !== fromKey) {
-            const toKey = workspaceLabelKey(newName);
-            if (this.findLabel(catalog, toKey)) {
-              throw new WorkspaceLabelError(
-                "label_name_taken",
-                "A label with that name already exists",
-              );
-            }
+      const committed = await this.catalog.commit<UpdateCommit>((catalog, workspaces) => {
+        const existing = this.findLabel(catalog, fromKey);
+        if (!existing) throw new WorkspaceLabelError("label_not_found", "Label not found");
+        // A label keeping its own key is not colliding with itself, so case-only edits pass.
+        if (newName !== null && workspaceLabelKey(newName) !== fromKey) {
+          const toKey = workspaceLabelKey(newName);
+          if (this.findLabel(catalog, toKey)) {
+            throw new WorkspaceLabelError(
+              "label_name_taken",
+              "A label with that name already exists",
+            );
           }
-          const nameChanged = newName !== null && newName !== existing.name;
-          const colorChanged = input.color !== undefined && input.color !== existing.color;
-          if (!nameChanged && !colorChanged) {
-            return {
-              labels: catalog,
-              workspaceUpdates: [],
-              result: { label: existing, affectedWorkspaceCount: 0, changed: false },
-            };
-          }
-          const label = {
-            name: nameChanged && newName !== null ? newName : existing.name,
-            color: input.color ?? existing.color,
-          };
-          // Workspaces store names, so only a rename rewrites assignments; a recolour is catalog-only.
-          const workspaceUpdates = nameChanged
-            ? rewriteAssignments(workspaces, fromKey, label.name)
-            : [];
+        }
+        const nameChanged = newName !== null && newName !== existing.name;
+        const colorChanged = input.color !== undefined && input.color !== existing.color;
+        if (!nameChanged && !colorChanged) {
           return {
-            labels: catalog.map((candidate) => (candidate === existing ? label : candidate)),
-            workspaceUpdates,
-            result: {
-              label,
-              affectedWorkspaceCount: workspaceUpdates.length,
-              changed: true,
-              // Every edit replaces a definition that existed before it, including a recolour or a
-              // case-only rename. Catch-up deltas use this to tell an edit from a creation, so a
-              // later delete of the edited label is not mistaken for a label the client never saw.
-              previousName: existing.name,
-            },
+            labels: catalog,
+            workspaceUpdates: [],
+            result: { label: existing, affectedWorkspaceCount: 0, changed: false },
           };
-        },
-        newName === null ? undefined : fromKey,
-      );
+        }
+        const label = {
+          name: nameChanged && newName !== null ? newName : existing.name,
+          color: input.color ?? existing.color,
+        };
+        // Workspaces store names, so only a rename rewrites assignments; a recolour is catalog-only.
+        const workspaceUpdates = nameChanged
+          ? rewriteAssignments(workspaces, fromKey, label.name)
+          : [];
+        return {
+          labels: catalog.map((candidate) => (candidate === existing ? label : candidate)),
+          workspaceUpdates,
+          result: {
+            label,
+            affectedWorkspaceCount: workspaceUpdates.length,
+            changed: true,
+            // Every edit replaces a definition that existed before it, including a recolour or a
+            // case-only rename. Catch-up deltas use this to tell an edit from a creation, so a
+            // later delete of the edited label is not mistaken for a label the client never saw.
+            previousName: existing.name,
+          },
+        };
+      });
       if (committed.changed) {
         this.sequence.publish({
           kind: "upsert",
@@ -231,7 +232,7 @@ export class WorkspaceLabelService {
             deletedName: existing.name,
           },
         };
-      }, key);
+      });
       if (committed.deletedName) {
         this.sequence.publish({ kind: "remove", name: committed.deletedName });
       }
@@ -240,9 +241,15 @@ export class WorkspaceLabelService {
   }
 
   async countAffectedWorkspaces(nameInput: string): Promise<number> {
-    return this.exclusive(() =>
-      this.catalog.countAssignments(workspaceLabelKey(requireName(nameInput))),
-    );
+    return this.exclusive(() => {
+      const key = workspaceLabelKey(requireName(nameInput));
+      return this.catalog.commit((catalog, workspaces) => ({
+        labels: catalog,
+        workspaceUpdates: [],
+        result: workspaces.labeled().filter((workspace) => workspaceHasLabel(workspace, key))
+          .length,
+      }));
+    });
   }
 
   private findLabel(catalog: readonly WorkspaceLabelDefinition[], key: string) {
@@ -285,14 +292,18 @@ function updateAssignmentLabels(
   return assignedIndex === -1 ? current : current.filter((_, index) => index !== assignedIndex);
 }
 
+function workspaceHasLabel(workspace: PersistedWorkspaceRecord, key: string): boolean {
+  return (workspace.labels ?? []).some((label) => workspaceLabelKey(label) === key);
+}
+
 function rewriteAssignments(
-  workspaces: ReadonlyMap<string, PersistedWorkspaceRecord>,
+  workspaces: WorkspaceLabelRecords,
   fromKey: string,
   to?: string,
-): PersistedWorkspaceRecord[] {
+): WorkspaceLabelUpdate[] {
   const now = new Date().toISOString();
-  const updates: PersistedWorkspaceRecord[] = [];
-  for (const workspace of workspaces.values()) {
+  const updates: WorkspaceLabelUpdate[] = [];
+  for (const workspace of workspaces.labeled()) {
     const labels = workspace.labels;
     if (!labels?.some((label) => workspaceLabelKey(label) === fromKey)) continue;
     const next = labels.flatMap((label) => {
@@ -300,7 +311,7 @@ function rewriteAssignments(
       return to ? [to] : [];
     });
     updates.push({
-      ...workspace,
+      workspaceId: workspace.workspaceId,
       labels: next.length > 0 ? next : undefined,
       updatedAt: now,
     });

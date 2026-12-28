@@ -10,6 +10,7 @@ import {
   replaceWithCanonicalStream,
   handoffCreatedAgentUserMessageToStream,
   hydrateStreamState,
+  finalizeActiveThoughts,
   mergeAgentToolCallItem,
   mergeToolCallDetail,
   reconcileReplacementHeadAgainstTail,
@@ -21,12 +22,12 @@ import {
   upsertUserMessage,
   upsertUserMessageAcrossStream,
 } from "./stream";
-import type { AgentProvider, ToolCallDetail } from "@getpaseo/protocol/agent-types";
+import type { AgentMetric, AgentProvider, ToolCallDetail } from "@getpaseo/protocol/agent-types";
 import type { AgentStreamEventPayload } from "@getpaseo/protocol/messages";
 import { buildToolCallDisplayModel } from "@getpaseo/protocol/tool-call-display";
 import { timelineItemIdentity } from "@getpaseo/protocol/timeline-identity";
 
-type CanonicalToolStatus = "running" | "completed" | "failed" | "canceled";
+import { canonicalToolTimeline } from "./stream.fixtures";
 
 it("updates a resolved Claude plan at its proposal position across a follow-up", () => {
   const proposal = {
@@ -159,6 +160,46 @@ describe("plugin timeline rows", () => {
       pluginItemId: "review-1",
       data: { status: "complete" },
     });
+  });
+});
+
+describe("user message author", () => {
+  const author = { accountId: "alex", label: "Alex", avatarRevision: "custom:1" };
+
+  it("is kept when a prompt arrives from the timeline", () => {
+    const result = applyStreamEvent({
+      tail: [],
+      head: [],
+      event: {
+        type: "timeline",
+        provider: "codex",
+        item: { type: "user_message", text: "hi", messageId: "m1", author },
+      },
+      timestamp: new Date("2026-08-15T10:00:01Z"),
+    });
+
+    expect(result.tail).toMatchObject([{ kind: "user_message", author }]);
+  });
+
+  it("is added to the sender's own pending prompt when the host confirms it", () => {
+    const pending = createUserMessage({
+      clientMessageId: "c1",
+      text: "hi",
+      timestamp: new Date("2026-08-15T10:00:00Z"),
+    });
+
+    const result = applyStreamEvent({
+      tail: [pending],
+      head: [],
+      event: {
+        type: "timeline",
+        provider: "codex",
+        item: { type: "user_message", text: "hi", clientMessageId: "c1", messageId: "m1", author },
+      },
+      timestamp: new Date("2026-08-15T10:00:01Z"),
+    });
+
+    expect(result.tail).toMatchObject([{ kind: "user_message", clientMessageId: "c1", author }]);
   });
 });
 
@@ -452,55 +493,6 @@ function reasoningTimeline(
     type: "timeline",
     provider,
     item: { type: "reasoning", text },
-  };
-}
-
-function canonicalToolTimeline(params: {
-  provider: AgentProvider;
-  callId: string;
-  turnId?: string;
-  name: string;
-  status: CanonicalToolStatus;
-  input?: unknown;
-  output?: unknown;
-  error?: unknown;
-  metadata?: Record<string, unknown>;
-  detail?: ToolCallDetail;
-  mcp?: { server: string; tool: string };
-}): AgentStreamEventPayload {
-  const detail: ToolCallDetail = params.detail ?? {
-    type: "unknown",
-    input: params.input ?? null,
-    output: params.output ?? null,
-  };
-
-  const baseItem = {
-    type: "tool_call" as const,
-    callId: params.callId,
-    name: params.name,
-    status: params.status,
-    detail,
-    metadata: params.metadata,
-    ...(params.mcp ? { mcp: params.mcp } : {}),
-  };
-
-  const item =
-    params.status === "failed"
-      ? {
-          ...baseItem,
-          status: "failed" as const,
-          error: params.error ?? { message: "failed" },
-        }
-      : {
-          ...baseItem,
-          error: null,
-        };
-
-  return {
-    type: "timeline",
-    provider: params.provider,
-    ...(params.turnId ? { turnId: params.turnId } : {}),
-    item,
   };
 }
 
@@ -4020,19 +4012,14 @@ it("reopens a history by consuming its first eligible prompt across legacy and c
 
 describe("batched tool-call history hydration", () => {
   function tool(turnId: string, callId: string, status: "running" | "completed") {
-    return {
-      type: "timeline",
+    return canonicalToolTimeline({
       provider: "claude",
       turnId,
-      item: {
-        type: "tool_call",
-        callId,
-        name: "shell",
-        status,
-        error: null,
-        detail: { type: "shell", command: `echo ${callId}` },
-      },
-    } satisfies AgentStreamEventPayload;
+      callId,
+      name: "shell",
+      status,
+      detail: { type: "shell", command: `echo ${callId}` },
+    });
   }
 
   it("matches immutable reduction across updates, reused IDs and non-tool boundaries", () => {
@@ -4058,7 +4045,6 @@ describe("batched tool-call history hydration", () => {
         type: "timeline",
         provider: "claude",
         turnId: "turn-b",
-        turnMetrics: [{ label: "Model", value: "Claude" }],
         item: {
           type: "assistant_message",
           text: " again",
@@ -4099,25 +4085,7 @@ describe("batched tool-call history hydration", () => {
         item: { type: "reasoning", text: "Done" },
       },
     ];
-    const updates = events.map((event, index) => ({
-      event,
-      timestamp: new Date(1700000000000 + index),
-      timelineCursor: { epoch: "epoch", seq: index + 1, anchorSeq: index + 1 },
-    }));
-    const original = structuredClone(updates);
-    const expected = updates.reduce<StreamItem[]>(
-      (state, update) =>
-        reduceStreamUpdate(state, update.event, update.timestamp, {
-          source: "canonical",
-          timelineCursor: update.timelineCursor,
-        }),
-      [],
-    );
-    for (const item of expected) {
-      if (item.kind === "thought") item.status = "ready";
-    }
-    expect(hydrateStreamState(updates, { source: "canonical" })).toEqual(expected);
-    expect(updates).toEqual(original);
+    expectReplayParity(events);
   });
 
   it("matches text replay across user inserts, collisions and interrupted replies", () => {
@@ -4155,7 +4123,7 @@ describe("batched tool-call history hydration", () => {
         type: "timeline",
         provider: "claude",
         turnId: "b",
-        item: { type: "assistant_message", messageId: "occupied", text: "three" },
+        item: { type: "assistant_message", messageId: "client", text: "three" },
       },
       {
         type: "timeline",
@@ -4169,66 +4137,105 @@ describe("batched tool-call history hydration", () => {
         },
       },
     ];
-    const updates = events.map((event, i) => ({ event, timestamp: new Date(1000 + i) }));
-    for (const source of ["live", "canonical"] as const) {
-      const expected = updates.reduce<StreamItem[]>(
-        (items, { event, timestamp }) => reduceStreamUpdate(items, event, timestamp, { source }),
-        [],
-      );
-      expect(hydrateStreamState(updates, { source })).toEqual(expected);
-    }
+    expectReplayParity(events, { withCursor: false });
   });
 
+  function timeline(
+    turnId: string,
+    item: Extract<AgentStreamEventPayload, { type: "timeline" }>["item"],
+    turnMetrics?: AgentMetric[],
+  ): AgentStreamEventPayload {
+    return {
+      type: "timeline",
+      provider: "claude",
+      turnId,
+      item,
+      ...(turnMetrics ? { turnMetrics } : {}),
+    };
+  }
+
+  function expectReplayParity(events: AgentStreamEventPayload[], { withCursor = true } = {}) {
+    const updates = events.map((event, i) => ({
+      event,
+      timestamp: new Date(1000 + i),
+      timelineCursor: withCursor ? { epoch: "epoch", seq: i + 1, anchorSeq: i + 1 } : undefined,
+    }));
+    const original = structuredClone(updates);
+    for (const source of ["live", "canonical"] as const) {
+      const expected = updates.reduce<StreamItem[]>(
+        (items, { event, timestamp, timelineCursor }) =>
+          reduceStreamUpdate(items, event, timestamp, { source, timelineCursor }),
+        [],
+      );
+      expect(hydrateStreamState(updates, { source })).toEqual(finalizeActiveThoughts(expected));
+      expect(updates).toEqual(original);
+    }
+  }
+
   it("finalizes indexed reasoning across tool, prompt and end-of-history boundaries", () => {
-    const reasoning = (turnId: string, text: string) =>
-      ({
-        type: "timeline",
-        provider: "claude",
-        turnId,
-        item: { type: "reasoning", text },
-      }) satisfies AgentStreamEventPayload;
-    const updates = [
-      tool("a", "first", "completed"),
-      reasoning("a", "first chunk"),
-      reasoning("a", " next chunk"),
-      reasoning("b", "separate thought"),
-      tool("b", "second", "completed"),
-      reasoning("b", "tail thought"),
-    ].map((event, index) => ({ event, timestamp: new Date(1_000 + index) }));
-    const options = { source: "canonical" } as const;
-    const expected = updates.reduce<StreamItem[]>(
-      (items, { event, timestamp }) => reduceStreamUpdate(items, event, timestamp, options),
-      [],
+    expectReplayParity(
+      [
+        tool("a", "first", "completed"),
+        timeline("a", { type: "reasoning", text: "first chunk" }),
+        timeline("a", { type: "reasoning", text: " next chunk" }),
+        timeline("b", { type: "reasoning", text: "separate thought" }),
+        tool("b", "second", "completed"),
+        timeline("b", { type: "reasoning", text: "tail thought" }),
+      ],
+      { withCursor: false },
     );
-    const finalThought = expected.at(-1);
-    if (finalThought?.kind !== "thought") throw new Error("Expected a trailing thought");
-    finalThought.status = "ready";
-    expect(hydrateStreamState(updates, options)).toEqual(expected);
   });
 
   it("preserves reconciliation after appending distinct canonical prompts", () => {
     const prompt = (turnId: string, text: string, messageId?: string, clientMessageId?: string) =>
-      ({
-        type: "timeline",
-        provider: "claude",
-        turnId,
-        item: { type: "user_message", text, messageId, clientMessageId },
-      }) satisfies AgentStreamEventPayload;
-    const updates = [
-      tool("a", "first", "completed"),
-      prompt("b", "distinct", "provider-b", "client-b"),
-      prompt("c", "same prompt from client", "provider-b-confirmed", "client-b"),
-      tool("c", "second", "completed"),
-      prompt("d", "legacy local prompt", undefined, "client-local"),
-      tool("d", "third", "completed"),
-      prompt("d", "legacy local prompt", "provider-d"),
-    ].map((event, index) => ({ event, timestamp: new Date(1_000 + index) }));
-    const options = { source: "canonical" } as const;
-    const expected = updates.reduce<StreamItem[]>(
-      (items, { event, timestamp }) => reduceStreamUpdate(items, event, timestamp, options),
-      [],
+      timeline(turnId, { type: "user_message", text, messageId, clientMessageId });
+    expectReplayParity(
+      [
+        tool("a", "first", "completed"),
+        prompt("b", "distinct", "provider-b", "client-b"),
+        prompt("c", "same prompt from client", "provider-b-confirmed", "client-b"),
+        tool("c", "second", "completed"),
+        prompt("d", "legacy local prompt", undefined, "client-local"),
+        tool("d", "third", "completed"),
+        prompt("d", "legacy local prompt", "provider-d"),
+      ],
+      { withCursor: false },
     );
-    expect(hydrateStreamState(updates, options)).toEqual(expected);
+  });
+
+  it("matches replay when reasoning separates updates to one tool call", () => {
+    expectReplayParity([
+      tool("turn-a", "call", "running"),
+      timeline("turn-a", { type: "reasoning", text: "Checking" }),
+      timeline("turn-a", { type: "reasoning", text: " again" }),
+      tool("turn-a", "call", "completed"),
+      timeline("turn-b", { type: "reasoning", text: "Next" }),
+      tool("turn-b", "call", "running"),
+      tool("turn-a", "call", "completed"),
+    ]);
+  });
+
+  it("matches replay when reasoning separates reply chunks", () => {
+    expectReplayParity([
+      timeline("turn-a", { type: "assistant_message", messageId: "reply", text: "one" }),
+      timeline("turn-a", { type: "reasoning", text: "Thinking" }),
+      timeline("turn-a", { type: "assistant_message", messageId: "reply", text: "two" }),
+      timeline("turn-a", { type: "reasoning", text: "More" }),
+      timeline("turn-a", { type: "assistant_message", text: "three" }),
+      timeline("turn-a", { type: "assistant_message", text: " four" }),
+    ]);
+  });
+
+  it("matches replay when reasoning from several turns precedes a reply with turn metrics", () => {
+    expectReplayParity([
+      tool("turn-a", "call", "running"),
+      timeline("turn-a", { type: "reasoning", text: "First" }),
+      timeline("turn-b", { type: "reasoning", text: "Second" }),
+      timeline("turn-b", { type: "assistant_message", messageId: "reply", text: "Done" }, [
+        { label: "Tokens", value: "12" },
+      ]),
+      tool("turn-a", "call", "completed"),
+    ]);
   });
 
   it("keeps separate hydration results independent and preserves immutable live updates", () => {

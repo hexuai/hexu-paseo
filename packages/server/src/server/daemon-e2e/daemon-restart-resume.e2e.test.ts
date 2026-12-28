@@ -1,8 +1,8 @@
-import { withPersistedAgentStorage } from "../test-utils/persisted-agent-storage.js";
+import { withHomeAgentStorage } from "../test-utils/agent-storage.js";
+import { createTempDir, createTempDirSync } from "../../test-utils/temp-dir.js";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import path from "node:path";
 
 import {
@@ -18,10 +18,6 @@ import { createDaemonTestContext, type DaemonTestContext } from "../test-utils/i
 import { ownerRequest } from "../test-utils/owner-request.js";
 import type { PersistenceHandle } from "@getpaseo/protocol/messages";
 
-function tmpCwd(): string {
-  return mkdtempSync(path.join(tmpdir(), "daemon-restart-resume-"));
-}
-
 describe("daemon restart resume", () => {
   let ctx: DaemonTestContext;
 
@@ -34,53 +30,46 @@ describe("daemon restart resume", () => {
   }, 60_000);
 
   test("Codex agent survives daemon restart with persistence handle", async () => {
-    const cwd = tmpCwd();
+    const cwd = createTempDirSync("daemon-restart-resume-");
     const marker = `DAEMON_RESTART_MARKER_${Date.now()}`;
-    try {
-      const agent = await ctx.client.createAgent({
-        provider: "codex",
-        cwd,
-        title: "Daemon Restart Test Agent",
-        modeId: "full-access",
-      });
+    const agent = await ctx.client.createAgent({
+      provider: "codex",
+      cwd,
+      title: "Daemon Restart Test Agent",
+      modeId: "full-access",
+    });
 
-      await ctx.client.sendMessage(
-        agent.id,
-        `Remember this marker string for a test: "${marker}".`,
-      );
+    await ctx.client.sendMessage(agent.id, `Remember this marker string for a test: "${marker}".`);
 
-      const afterRemember = await ctx.client.waitForFinish(agent.id, 5_000);
-      expect(afterRemember.status).toBe("idle");
-      expect(afterRemember.final?.persistence).toBeTruthy();
-      expect(afterRemember.final!.persistence!.metadata).toMatchObject({ marker });
+    const afterRemember = await ctx.client.waitForFinish(agent.id, 5_000);
+    expect(afterRemember.status).toBe("idle");
+    expect(afterRemember.final?.persistence).toBeTruthy();
+    expect(afterRemember.final!.persistence!.metadata).toMatchObject({ marker });
 
-      const handle = afterRemember.final!.persistence as PersistenceHandle;
+    const handle = afterRemember.final!.persistence as PersistenceHandle;
 
-      await ctx.cleanup();
-      ctx = await createDaemonTestContext();
+    await ctx.cleanup();
+    ctx = await createDaemonTestContext();
 
-      const resumed = await ctx.client.resumeAgent(handle);
-      await ctx.client.sendMessage(
-        resumed.id,
-        "What was the marker string I asked you to remember earlier?",
-      );
+    const resumed = await ctx.client.resumeAgent(handle);
+    await ctx.client.sendMessage(
+      resumed.id,
+      "What was the marker string I asked you to remember earlier?",
+    );
 
-      const afterRecall = await ctx.client.waitForFinish(resumed.id, 5_000);
-      expect(afterRecall.status).toBe("idle");
-      expect(afterRecall.final?.persistence).toBeTruthy();
-      expect(afterRecall.final!.persistence!.metadata).toMatchObject({ marker });
+    const afterRecall = await ctx.client.waitForFinish(resumed.id, 5_000);
+    expect(afterRecall.status).toBe("idle");
+    expect(afterRecall.final?.persistence).toBeTruthy();
+    expect(afterRecall.final!.persistence!.metadata).toMatchObject({ marker });
 
-      await ctx.client.deleteAgent(resumed.id);
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-    }
+    await ctx.client.deleteAgent(resumed.id);
   }, 30_000);
 });
 
 // These run in separate OS processes so SIGKILL cannot invoke daemon shutdown hooks.
 import { fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -140,7 +129,7 @@ async function readPrompts(root: string): Promise<string[]> {
 test.each([false, true])(
   "durable finish subscriptions recover a running child after restart (abrupt=%s)",
   async (abrupt) => {
-    const root = await mkdtemp(path.join(tmpdir(), "durable-finish-process-"));
+    const root = await createTempDir("durable-finish-process-");
     const processes: ChildProcess[] = [];
     let client: DaemonClient | undefined;
     let mcp: Client | undefined;
@@ -181,7 +170,7 @@ test.each([false, true])(
       await expect
         .poll(
           async () =>
-            (await withPersistedAgentStorage(first.paseoHome, (storage) => storage.get(childId)))
+            (await withHomeAgentStorage(first.paseoHome, (storage) => storage.get(childId)))
               ?.lastStatus,
         )
         .toBe("running");
@@ -242,7 +231,6 @@ test.each([false, true])(
       await mcp?.close();
       await client?.close();
       for (const child of processes.toReversed()) await stopFixture(child, true);
-      await rm(root, { recursive: true, force: true });
     }
   },
   60000,
@@ -251,7 +239,7 @@ test.each([false, true])(
 test.each([undefined, false, true])(
   "host restart recovery settings (enabled=%s)",
   async (enabled) => {
-    const root = await mkdtemp(path.join(tmpdir(), "resume-settings-process-"));
+    const root = await createTempDir("resume-settings-process-");
     const processes: ChildProcess[] = [];
     let client: DaemonClient | undefined;
     const settings = { resumeOnStartup: enabled, resumePrompt: "Continue exactly.\n" };
@@ -274,11 +262,11 @@ test.each([undefined, false, true])(
       await expect
         .poll(
           async () =>
-            (await withPersistedAgentStorage(first.paseoHome, (storage) => storage.get(working.id)))
+            (await withHomeAgentStorage(first.paseoHome, (storage) => storage.get(working.id)))
               ?.lastStatus,
         )
         .toBe("running");
-      const original = await withPersistedAgentStorage(first.paseoHome, (storage) =>
+      const original = await withHomeAgentStorage(first.paseoHome, (storage) =>
         storage.get(working.id),
       );
       await client.close();
@@ -292,13 +280,8 @@ test.each([undefined, false, true])(
       await expect
         .poll(
           async () =>
-            (
-              await withPersistedAgentStorage(
-                second.paseoHome,
-                (storage) => storage.get(working.id),
-                { timeout: 10000 },
-              )
-            )?.resumeOnStartup,
+            (await withHomeAgentStorage(second.paseoHome, (storage) => storage.get(working.id)))
+              ?.resumeOnStartup,
           { timeout: 10000 },
         )
         .toBe(false);
@@ -310,21 +293,20 @@ test.each([undefined, false, true])(
           .filter((entry) => entry.prompt === settings.resumePrompt);
       await expect.poll(resumePrompts).toHaveLength(enabled ? 1 : 0);
       expect((await client.fetchAgent(idle.id))?.agent.status).toBe("closed");
-      const restored = await withPersistedAgentStorage(second.paseoHome, (storage) =>
+      const restored = await withHomeAgentStorage(second.paseoHome, (storage) =>
         storage.get(working.id),
       );
       expect(restored?.persistence?.sessionId).toBe(original?.persistence?.sessionId);
     } finally {
       await client?.close();
       for (const child of processes.toReversed()) await stopFixture(child, true);
-      await rm(root, { recursive: true, force: true });
     }
   },
   60000,
 );
 
 test("a provider that is slow to reopen does not hold daemon startup", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "resume-background-process-"));
+  const root = await createTempDir("resume-background-process-");
   const processes: ChildProcess[] = [];
   let client: DaemonClient | undefined;
   try {
@@ -341,7 +323,7 @@ test("a provider that is slow to reopen does not hold daemon startup", async () 
     await expect
       .poll(
         async () =>
-          (await withPersistedAgentStorage(first.paseoHome, (storage) => storage.get(working.id)))
+          (await withHomeAgentStorage(first.paseoHome, (storage) => storage.get(working.id)))
             ?.lastStatus,
       )
       .toBe("running");
@@ -367,7 +349,6 @@ test("a provider that is slow to reopen does not hold daemon startup", async () 
   } finally {
     await client?.close();
     for (const child of processes.toReversed()) await stopFixture(child, true);
-    await rm(root, { recursive: true, force: true });
   }
 }, 30000);
 
@@ -426,8 +407,7 @@ async function createBusyAgent(client: DaemonClient, paseoHome: string, cwd: str
   await expect
     .poll(
       async () =>
-        (await withPersistedAgentStorage(paseoHome, (storage) => storage.get(agent.id)))
-          ?.lastStatus,
+        (await withHomeAgentStorage(paseoHome, (storage) => storage.get(agent.id)))?.lastStatus,
       SETTLE,
     )
     .toBe("running");
@@ -440,7 +420,7 @@ async function withDaemons(
     connect(port: number): Promise<DaemonClient>;
   }) => Promise<void>,
 ): Promise<void> {
-  const root = await mkdtemp(path.join(tmpdir(), "durable-queue-process-"));
+  const root = await createTempDir("durable-queue-process-");
   const processes: ChildProcess[] = [];
   const clients: DaemonClient[] = [];
   try {
@@ -465,7 +445,6 @@ async function withDaemons(
   } finally {
     for (const client of clients) await client.close();
     for (const child of processes.toReversed()) await stopFixture(child, true);
-    await rm(root, { recursive: true, force: true });
   }
 }
 
@@ -522,6 +501,63 @@ test.each([false, true])(
   },
   60000,
 );
+
+/** Leaves the queue as a crash does between the provider taking a message and its removal. */
+async function saveInterruptedDispatch(
+  paseoHome: string,
+  message: { recipientId: string; id: string; text: string },
+): Promise<void> {
+  const database = openDaemonDatabase({
+    path: path.join(paseoHome, "paseo.db"),
+    modules: [agentMessageQueueSchema],
+    logger: createTestLogger(),
+  });
+  try {
+    const store = createSqliteAgentMessageQueueStore(database);
+    const enqueuedAt = new Date().toISOString();
+    await store.enqueue({
+      ...message,
+      enqueuedAt,
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+    });
+    await store.markDispatching(message.recipientId, [message.id], enqueuedAt);
+  } finally {
+    database.close();
+  }
+}
+
+test("after a crash only the dispatch missing from the history is sent again", async () => {
+  await withDaemons(async ({ root, start, connect }) => {
+    const first = await start();
+    const client = await connect(first.port);
+    const agent = await client.createAgent({
+      provider: "claude",
+      cwd: first.cwd,
+      modeId: "full-access",
+    });
+    await client.sendMessage(agent.id, "DELIVERED_NOTE", { messageId: "delivered" });
+    await client.waitForFinish(agent.id, SETTLE.timeout);
+    await client.close();
+    await stopFixture(first.child, true);
+    for (const [id, text] of [
+      ["delivered", "DELIVERED_NOTE"],
+      ["lost", "LOST_NOTE"],
+    ]) {
+      await saveInterruptedDispatch(first.paseoHome, { recipientId: agent.id, id, text });
+    }
+
+    await start();
+    await expect.poll(() => readSavedQueue(first.paseoHome, agent.id), SETTLE).toEqual([]);
+    await expect.poll(() => promptsContaining(root, "LOST_NOTE"), SETTLE).toHaveLength(1);
+
+    expect(await promptsContaining(root, "DELIVERED_NOTE")).toHaveLength(1);
+  });
+}, 60000);
 
 test("Stop holds the queue and its finish notice across a restart until the next prompt", async () => {
   await withDaemons(async ({ root, start, connect }) => {
@@ -655,29 +691,11 @@ test("a message the saved timeline holds is not sent again after a crash mid-dis
     await stopFixture(first.child, false);
     // What a daemon leaves when it dies after the provider took a queued message.
     expect(existsSync(path.join(first.paseoHome, "agent-queues"))).toBe(false);
-    const database = openDaemonDatabase({
-      path: path.join(first.paseoHome, "paseo.db"),
-      modules: [agentMessageQueueSchema],
-      logger: createTestLogger(),
+    await saveInterruptedDispatch(first.paseoHome, {
+      recipientId: agent.id,
+      id: "crashed-delivery",
+      text,
     });
-    try {
-      const store = createSqliteAgentMessageQueueStore(database);
-      await store.enqueue({
-        id: "crashed-delivery",
-        recipientId: agent.id,
-        enqueuedAt: new Date().toISOString(),
-        text,
-        attachments: [],
-        source: null,
-        unarchive: true,
-        clearPendingPermissions: false,
-        urgency: null,
-        held: false,
-      });
-      await store.markDispatching(agent.id, ["crashed-delivery"], new Date().toISOString());
-    } finally {
-      database.close();
-    }
 
     const second = await start();
     const restarted = await connect(second.port);

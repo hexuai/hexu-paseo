@@ -205,10 +205,7 @@ export class AgentDirectoryReplica {
     const session = useSessionStore.getState().sessions[this.serverId];
     const previous = this.getObservedAgent(normalized.id);
     let workspaceId = normalized.workspaceId ?? previous?.workspaceId;
-    if (
-      workspaceId === undefined &&
-      session?.serverInfo?.features?.workspaceMultiplicity !== true
-    ) {
+    if (workspaceId == null && session?.serverInfo?.features?.workspaceMultiplicity !== true) {
       for (const workspace of session?.workspaces.values() ?? []) {
         if (workspace.workspaceDirectory !== normalized.cwd) continue;
         workspaceId = workspace.id;
@@ -217,7 +214,7 @@ export class AgentDirectoryReplica {
     }
     const accepted = this.acceptObserved({
       ...normalized,
-      workspaceId,
+      workspaceId: workspaceId ?? undefined,
       // An update without a project keeps the one already known; null means no project.
       projectPlacement: resolveProjectPlacement({
         projectPlacement: delta.project === undefined ? previous?.projectPlacement : delta.project,

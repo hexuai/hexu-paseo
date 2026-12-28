@@ -123,19 +123,19 @@ export class SortablePager<TItem, K extends string> {
     return compareStrings(this.config.getId(left), this.config.getId(right));
   }
 
-  sorted(
-    items: readonly TItem[],
+  sorted<T extends TItem>(
+    items: readonly T[],
     sort: readonly SortSpec<K>[],
     cursor?: DecodedCursor<K>,
-  ): TItem[] {
+  ): T[] {
     return this.rank(this.afterCursor(items, sort, cursor), sort, false);
   }
 
-  private afterCursor(
-    items: readonly TItem[],
+  private afterCursor<T extends TItem>(
+    items: readonly T[],
     sort: readonly SortSpec<K>[],
     cursor?: DecodedCursor<K>,
-  ): readonly TItem[] {
+  ): readonly T[] {
     return cursor ? items.filter((item) => this.compareWithCursor(item, cursor, sort) > 0) : items;
   }
 
@@ -315,22 +315,26 @@ export class SortablePager<TItem, K extends string> {
     };
   }
 
-  private rank(items: readonly TItem[], sort: readonly SortSpec<K>[], incremental: false): TItem[];
-  private rank(
-    items: readonly TItem[],
+  private rank<T extends TItem>(
+    items: readonly T[],
+    sort: readonly SortSpec<K>[],
+    incremental: false,
+  ): T[];
+  private rank<T extends TItem>(
+    items: readonly T[],
     sort: readonly SortSpec<K>[],
     incremental: true,
-  ): Iterable<TItem>;
-  private rank(
-    items: readonly TItem[],
+  ): Iterable<T>;
+  private rank<T extends TItem>(
+    items: readonly T[],
     sort: readonly SortSpec<K>[],
     incremental: boolean,
-  ): Iterable<TItem> {
+  ): Iterable<T> {
     // Date parsing and status projection are paid once per candidate.
     let hasInvalidNumber = false;
     let allSimpleValues = canUseSimpleAsciiSort;
     let allSimpleIds = canUseSimpleAsciiSort;
-    const readValue = (item: TItem, key: K) => {
+    const readValue = (item: T, key: K) => {
       const value = this.config.getSortValue(item, key);
       if (typeof value === "number") {
         if (Number.isNaN(value)) {
@@ -344,7 +348,7 @@ export class SortablePager<TItem, K extends string> {
       }
       return value;
     };
-    const readId = (item: TItem) => {
+    const readId = (item: T) => {
       const id = this.config.getId(item);
       if (allSimpleIds && NON_SIMPLE_ASCII.test(id)) {
         allSimpleIds = false;

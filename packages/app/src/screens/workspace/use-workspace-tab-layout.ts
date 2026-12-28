@@ -8,7 +8,7 @@ import {
 } from "@/screens/workspace/workspace-tab-layout";
 
 interface UseWorkspaceTabLayoutInput {
-  tabLabelWidths: number[];
+  tabCount: number;
   viewportWidthOverride?: number | null;
   metrics: WorkspaceTabLayoutMetrics;
   compact: boolean;
@@ -25,7 +25,7 @@ export function useWorkspaceTabLayout(
   const override = input.viewportWidthOverride;
   const resolvedViewportWidth = resolveWorkspaceTabLayoutViewportWidth(
     typeof override === "number" && override > 0 ? override : viewportWidth,
-    input.tabLabelWidths.length,
+    input.tabCount,
     input.metrics,
     input.compact,
   );
@@ -34,11 +34,11 @@ export function useWorkspaceTabLayout(
     () =>
       computeWorkspaceTabLayout({
         viewportWidth: resolvedViewportWidth,
-        tabLabelWidths: input.tabLabelWidths,
+        tabCount: input.tabCount,
         metrics: input.metrics,
         compact: input.compact,
       }),
-    [input.compact, input.metrics, input.tabLabelWidths, resolvedViewportWidth],
+    [input.compact, input.metrics, input.tabCount, resolvedViewportWidth],
   );
 
   return {

@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import {
   createHighlightEngineLoader,
   ensureHighlightEngineLoaded,
+  highlightEngineLoader,
   highlightToKeyedLines,
   MAX_HIGHLIGHT_CHARS,
   plainToKeyedLines,
@@ -18,10 +19,6 @@ function createFakeEngine(): HighlightEngine {
       return code.split("\n").map((line) => [{ text: `${filename}:${line}`, style: "keyword" }]);
     },
     isLanguageSupported: (filename) => filename.endsWith("ts") || filename === "ts",
-    getLanguageForFile: () => null,
-    createCodeMirrorHighlightStyle: () => {
-      throw new Error("not used in unit fake");
-    },
   };
 }
 
@@ -99,7 +96,7 @@ describe("createHighlightEngineLoader", () => {
 
 describe("tokenizeToLines", () => {
   beforeAll(async () => {
-    await ensureHighlightEngineLoaded();
+    await highlightEngineLoader.ensureLoaded();
   });
 
   it("returns one token array per line for a supported language", () => {
@@ -167,5 +164,16 @@ describe("highlightToKeyedLines", () => {
 
   it("returns null when highlighting is unavailable", () => {
     expect(highlightToKeyedLines("text", null)).toBeNull();
+  });
+});
+
+describe("the web highlight engine", () => {
+  it("highlights languages that only the WebAssembly engine knows", async () => {
+    await highlightEngineLoader.ensureLoaded();
+
+    expect(tokenizeToLines('const std = @import("std");', "main.zig")?.[0][0]).toEqual({
+      text: "const",
+      style: "keyword",
+    });
   });
 });

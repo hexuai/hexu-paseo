@@ -34,7 +34,6 @@ function loadClaudeSdk(): Promise<ClaudeAgentSdkModule> {
   });
   return cachedSdkPromise;
 }
-
 /**
  * What one session starts every Claude process with. The keys are required so that a launch
  * cannot drop one by omission.

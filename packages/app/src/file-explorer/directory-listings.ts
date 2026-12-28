@@ -1,4 +1,4 @@
-import type { AgentFileExplorerState, ExplorerDirectory } from "@/stores/session-store";
+import type { AgentFileExplorerState, ExplorerDirectory, ExplorerEntry } from "@/stores/session-store";
 import type { WorkspaceExplorerCache } from "./workspace-cache";
 
 export const DIRECTORY_LISTING_INVALIDATED = Symbol("directory-listing-invalidated");
@@ -38,6 +38,26 @@ export function updateExplorerWorkspaceEntry(
   return next === current ? workspaces : workspaces.with(key, next);
 }
 
+function shallowEqualEntry(before: ExplorerEntry, after: ExplorerEntry): boolean {
+  if (before === after) return true;
+  const beforeKeys = Object.keys(before);
+  const afterKeys = Object.keys(after);
+  if (beforeKeys.length !== afterKeys.length) return false;
+  for (let index = 0; index < beforeKeys.length; index++) {
+    const key = beforeKeys[index]!;
+    if (
+      !Object.prototype.hasOwnProperty.call(after, key) ||
+      !Object.is(
+        (before as unknown as Record<string, unknown>)[key],
+        (after as unknown as Record<string, unknown>)[key],
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function reuseUnchangedListing(
   previous: ExplorerDirectory | undefined,
   listing: ExplorerDirectory,
@@ -55,15 +75,7 @@ function reuseUnchangedListing(
   for (let index = 0; index < listing.entries.length; index++) {
     const before = previous.entries[index]!;
     const after = listing.entries[index]!;
-    if (
-      before !== after &&
-      (before.name !== after.name ||
-        before.path !== after.path ||
-        before.kind !== after.kind ||
-        before.size !== after.size ||
-        before.modifiedAt !== after.modifiedAt)
-    )
-      return listing;
+    if (!shallowEqualEntry(before, after)) return listing;
   }
   return previous;
 }
@@ -87,8 +99,7 @@ export async function reloadExplorerDirectoryBatch({
   const initialDirectories = initial.directories;
   const loaded = new Map<string, ExplorerDirectory>();
   const published = new Map<string, ExplorerDirectory>();
-  let lastError: string | null = null;
-  let dirty = false;
+  let pendingError: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(REFRESH_CONCURRENCY, paths.length) }, load));
@@ -97,23 +108,26 @@ export async function reloadExplorerDirectoryBatch({
   function publish() {
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
-    if (!dirty || getState()?.listingGeneration !== generation) return;
-    dirty = false;
+    if (loaded.size === 0 && pendingError === null) return;
+    if (getState()?.listingGeneration !== generation) return;
     updateState((state) => {
       if (state.listingGeneration !== generation) return state;
       let directories = state.directories;
       for (const [path, listing] of loaded) {
         const previous = published.get(path) ?? initialDirectories.get(path);
-        if (listing !== previous && state.directories.get(path) === previous) {
+        const directory = reuseUnchangedListing(previous, listing);
+        if (directory !== previous && state.directories.get(path) === previous) {
           if (directories === state.directories) directories = new Map(directories);
-          directories.set(path, listing);
-          published.set(path, listing);
+          directories.set(path, directory);
+          published.set(path, directory);
         }
       }
-      if (directories === state.directories && lastError === state.lastError) return state;
-      return { ...state, directories, lastError };
+      const nextError = state.lastError ?? pendingError;
+      if (directories === state.directories && nextError === state.lastError) return state;
+      return { ...state, directories, lastError: nextError };
     });
     loaded.clear();
+    pendingError = null;
   }
 
   async function load() {
@@ -122,14 +136,11 @@ export async function reloadExplorerDirectoryBatch({
       try {
         const listing = await listDirectory(path);
         if (getState()?.listingGeneration !== generation) return;
-        const previous = published.get(listing.path) ?? initialDirectories.get(listing.path);
-        loaded.set(listing.path, reuseUnchangedListing(previous, listing));
-        lastError = null;
+        loaded.set(listing.path, listing);
       } catch (error) {
-        lastError = error instanceof Error ? error.message : fallbackError;
+        pendingError ??= error instanceof Error ? error.message : fallbackError;
       }
       if (getState()?.listingGeneration !== generation) return;
-      dirty = true;
       timer ??= setTimeout(publish, REFRESH_PUBLISH_INTERVAL_MS);
     }
   }
@@ -155,11 +166,12 @@ export async function loadExplorerDirectory({
 }): Promise<DirectoryListingResult> {
   const shouldSetCurrentPath = options?.setCurrentPath ?? true;
   const shouldRecordHistory = options?.recordHistory ?? shouldSetCurrentPath;
+  const request = { path, mode: "list" } as const;
   const initial = updateState((state) => ({
     ...state,
     isLoading: true,
     lastError: null,
-    pendingRequest: { path, mode: "list" },
+    pendingRequest: request,
     ...(shouldSetCurrentPath
       ? {
           currentPath: path,
@@ -182,7 +194,8 @@ export async function loadExplorerDirectory({
       if (reused !== directory) directory = { ...directory, entries: reused.entries };
       const directories = new Map(state.directories);
       directories.set(directory.path, directory);
-      return { ...state, directories, isLoading: false, lastError: null, pendingRequest: null };
+      if (state.pendingRequest !== request) return { ...state, directories };
+      return { ...state, directories, isLoading: false, pendingRequest: null };
     });
     return accepted ? directory : DIRECTORY_LISTING_INVALIDATED;
   } catch (error) {
@@ -192,10 +205,21 @@ export async function loadExplorerDirectory({
         invalidated = true;
         return state;
       }
+      const lastError = error instanceof Error ? error.message : fallbackError;
+      if (state.pendingRequest !== request) {
+        // Another expansion owns the spinner, but an uncached failure would look empty.
+        if (
+          state.directories.has(path) ||
+          state.pendingRequest?.path === path ||
+          state.lastError !== null
+        )
+          return state;
+        return { ...state, lastError };
+      }
       return {
         ...state,
         isLoading: false,
-        lastError: error instanceof Error ? error.message : fallbackError,
+        lastError,
         pendingRequest: null,
       };
     });

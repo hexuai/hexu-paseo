@@ -195,7 +195,7 @@ export async function collectAgentDirectoryBatches<K extends string>({
       const boundary = batches.historyBoundary();
       const last = ranked[size - 1]!;
       const lastUpdatedAt = candidateUpdatedAtMs(last);
-      const lastId = ("stored" in last ? last.stored : last).id;
+      const lastId = last.id;
       if (
         boundary.updatedAt < lastUpdatedAt ||
         (boundary.updatedAt === lastUpdatedAt && boundary.id !== undefined && boundary.id >= lastId)
@@ -228,28 +228,20 @@ export async function collectAgentDirectoryPage({
   let candidatesThisTurn = 0;
   let complete = false;
 
-  function rowFor(candidate: AgentDirectoryCandidate) {
-    return "stored" in candidate ? candidate.stored : candidate;
-  }
-
   function append(candidate: AgentDirectoryCandidate, placement: PlacementResult): void {
     if (!placement) return;
     const { project, workspace } =
       "project" in placement ? placement : { project: placement, workspace: null };
     if (
       matchesSearch &&
-      !matchesSearch({ agent: { title: rowFor(candidate).title ?? null }, project, workspace })
+      !matchesSearch({ agent: { title: candidate.title ?? null }, project, workspace })
     ) {
       return;
     }
-    if (
-      onMatch &&
-      "stored" in candidate &&
-      filter?.thinkingOptionId === undefined &&
-      !filter?.query
-    ) {
+    const stored = candidate.storedRecord;
+    if (onMatch && stored && filter?.thinkingOptionId === undefined && !filter?.query) {
       const { archivedAt, cwd, internal, labels, lastStatus, requiresAttention, workspaceId } =
-        candidate.stored;
+        stored;
       const agent = {
         archivedAt,
         cwd,
@@ -275,7 +267,7 @@ export async function collectAgentDirectoryPage({
 
   function placementFor(candidate: AgentDirectoryCandidate) {
     if (acceptsCandidate && !acceptsCandidate(candidate)) return null;
-    return getPlacement(rowFor(candidate).workspaceId);
+    return getPlacement(candidate.workspaceId);
   }
 
   async function appendColdBatch(

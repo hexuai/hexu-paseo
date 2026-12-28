@@ -59,7 +59,10 @@ function normalizeWorkspaceTab(tab: WorkspaceTab): WorkspaceTab | null {
   };
 }
 
-function orderPaneTabs(input: { pane: SplitPane | null; tabs: WorkspaceTab[] }): WorkspaceTab[] {
+function orderPaneTabs(input: {
+  pane: SplitPane | null;
+  tabs: readonly WorkspaceTab[];
+}): readonly WorkspaceTab[] {
   if (!input.pane) {
     return input.tabs;
   }
@@ -79,7 +82,9 @@ function orderPaneTabs(input: { pane: SplitPane | null; tabs: WorkspaceTab[] }):
   return orderedTabs;
 }
 
-function normalizeWorkspacePaneTabs(tabs: WorkspaceTab[]): NormalizeWorkspacePaneTabsResult {
+function normalizeWorkspacePaneTabs(
+  tabs: readonly WorkspaceTab[],
+): NormalizeWorkspacePaneTabsResult {
   const nextTabs: WorkspaceDerivedTab[] = [];
   const tabsById = new Map<string, WorkspaceDerivedTab>();
 
@@ -110,11 +115,11 @@ function normalizeWorkspacePaneTabs(tabs: WorkspaceTab[]): NormalizeWorkspacePan
 
 const unscopedTabs: string[] = [];
 const paneTabSnapshots = new WeakMap<
-  WorkspaceTab[],
+  readonly WorkspaceTab[],
   WeakMap<string[], NormalizeWorkspacePaneTabsResult>
 >();
 
-function getPaneTabSnapshot(pane: SplitPane | null, tabs: WorkspaceTab[]) {
+function getPaneTabSnapshot(pane: SplitPane | null, tabs: readonly WorkspaceTab[]) {
   let snapshots = paneTabSnapshots.get(tabs);
   if (!snapshots) {
     snapshots = new WeakMap();
@@ -184,7 +189,7 @@ export function deriveWorkspacePaneState(input: {
   layout?: WorkspaceLayout | null;
   pane?: SplitPane | null;
   paneId?: string | null;
-  tabs: WorkspaceTab[];
+  tabs: readonly WorkspaceTab[];
   focusedTabId?: string | null;
   preferredTarget?: WorkspaceTabTarget | null;
 }): WorkspacePaneState {

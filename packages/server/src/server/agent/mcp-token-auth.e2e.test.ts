@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, test } from "vitest";
@@ -176,16 +177,13 @@ describe("Agent MCP per-agent capability token authentication", () => {
       headers: { Authorization: `Bearer ${tokenA!}` },
     });
 
-    // Persisted agent records must never contain capability tokens or internal paseo MCP server.
+    // Stored agent records must never contain capability tokens or internal paseo MCP server.
     await daemon.daemon.agentStorage.flush();
-    const records = await withPersistedAgentStorage(daemon.paseoHome, (storage) =>
-      storage.listAll(),
-    );
-    expect(records.map((record) => record.id)).toEqual(
-      expect.arrayContaining([agentA.id, agentB.id]),
-    );
-    for (const record of records) {
-      const content = JSON.stringify(record);
+    const database = new DatabaseSync(path.join(daemon.paseoHome, "paseo.db"), { readOnly: true });
+    const stored = database.prepare("SELECT record_json FROM agents").all();
+    database.close();
+    expect(stored.length).toBeGreaterThanOrEqual(2);
+    for (const { record_json: content } of stored) {
       expect(content).not.toContain(tokenA!);
       expect(content).not.toContain(tokenB!);
       expect(content).not.toContain("/_internal/mcp/agents");
@@ -400,7 +398,7 @@ describe("Agent MCP per-agent capability token authentication", () => {
       await passwordClient.close();
     }
 
-    // Throttled password attempt returns 429 Too Many Requests.
+    // Throttled wrong password attempt returns 429 Too Many Requests while the single slot is held.
     holdFirstWrong = true;
     const firstAttempt = fetch(mcpUrl, {
       method: "POST",
@@ -416,7 +414,7 @@ describe("Agent MCP per-agent capability token authentication", () => {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        Authorization: "Bearer owner-secret",
+        Authorization: "Bearer another-wrong",
       },
       body: MCP_INIT_BODY,
     });

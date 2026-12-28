@@ -1,5 +1,5 @@
-import React, { useCallback, useLayoutEffect, useState, type RefObject } from "react";
-import { OverlayScrollbar, type OverlayScrollbarMetrics } from "./overlay-scrollbar";
+import React, { useCallback, useLayoutEffect, type RefObject } from "react";
+import { OverlayScrollbar, useOverlayScrollbarMetrics } from "./overlay-scrollbar";
 
 export function DomOverlayScrollbar({
   scrollContainerRef,
@@ -8,11 +8,8 @@ export function DomOverlayScrollbar({
   scrollContainerRef: RefObject<HTMLElement | null>;
   onUserScrollUp: () => void;
 }) {
-  const [metrics, setMetrics] = useState<OverlayScrollbarMetrics>({
-    offset: 0,
-    viewportSize: 0,
-    contentSize: 0,
-  });
+  const [metrics, reportMetrics] = useOverlayScrollbarMetrics();
+
   useLayoutEffect(() => {
     const scrollContainer = scrollContainerRef.current;
     if (!scrollContainer) return;
@@ -21,16 +18,11 @@ export function DomOverlayScrollbar({
       if (frame !== null) return;
       frame = requestAnimationFrame(() => {
         frame = null;
-        const offset = Math.max(0, scrollContainer.scrollTop);
-        const viewportSize = Math.max(0, scrollContainer.clientHeight);
-        const contentSize = Math.max(0, scrollContainer.scrollHeight);
-        setMetrics((previous) =>
-          previous.offset === offset &&
-          previous.viewportSize === viewportSize &&
-          previous.contentSize === contentSize
-            ? previous
-            : { offset, viewportSize, contentSize },
-        );
+        reportMetrics({
+          offset: Math.max(0, scrollContainer.scrollTop),
+          viewportSize: Math.max(0, scrollContainer.clientHeight),
+          contentSize: Math.max(0, scrollContainer.scrollHeight),
+        });
       });
     };
     scheduleMetrics();
@@ -44,7 +36,7 @@ export function DomOverlayScrollbar({
       observer.disconnect();
       if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [scrollContainerRef]);
+  }, [scrollContainerRef, reportMetrics]);
 
   const scrollToOffset = useCallback(
     (offset: number) => {

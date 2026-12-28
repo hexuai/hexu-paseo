@@ -106,6 +106,42 @@ test("a tool's image output is shown as an image, not as base64 in the tool outp
   expect(await collectTimelineSnapshot(timeline, [screenshot])).toEqual([]);
 });
 
+test("a completed websearch is a web search with its results", async () => {
+  const text =
+    "## [Effect](https://effect.website)\nPublished: 2026-07-25T00:00:00.000Z\n\nparallel results\n\n## [Effect Docs](https://effect.website/docs/introduction)";
+  const search = assistant([
+    {
+      type: "tool",
+      id: "call-websearch",
+      name: "websearch",
+      executed: false,
+      state: {
+        status: "completed",
+        input: { query: "effect layers" },
+        content: [{ type: "text", text }],
+        metadata: { provider: "parallel" },
+      },
+      time: { created: 2, ran: 2, completed: 2 },
+    },
+  ]);
+
+  expect(await collectTimelineSnapshot(new V2Timeline(), [search])).toMatchObject([
+    {
+      item: {
+        type: "tool_call",
+        name: "websearch",
+        status: "completed",
+        detail: {
+          type: "search",
+          query: "effect layers",
+          toolName: "web_search",
+          content: text,
+        },
+      },
+    },
+  ]);
+});
+
 test("a surrogate pair split across deltas streams back intact", () => {
   const timeline = new V2Timeline();
   const part = { assistantMessageID: "answer", type: "text" as const, ordinal: 0 };
@@ -296,6 +332,7 @@ test("repeated tool-part snapshot polls deduplicate unchanged parts and detect n
   }): SessionMessageAssistant => {
     const status = overrides?.status ?? "running";
     const metadata: Record<string, unknown> = {
+      ["__proto__"]: { value: "kept" },
       nested: { progress: overrides?.progress ?? 10, tags: ["a", "b"] },
     };
     if (overrides?.extraUndefined) {
@@ -385,12 +422,12 @@ test("repeated tool-part snapshot polls deduplicate unchanged parts and detect n
       makeToolSnapshot({
         status: "completed",
         progress: 99,
-        output: "done",
+        output: "running... 50%",
         command: "ls -la src",
         ran: 4,
       }),
     ]),
-  ).toHaveLength(1);
+  ).toMatchObject([{ item: { type: "tool_call", status: "completed" } }]);
 });
 
 function userMessage(id: string): SessionMessageInfo {

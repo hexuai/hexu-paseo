@@ -1,7 +1,11 @@
 import type { ExplorerDirectory, ExplorerEntry } from "@/stores/session-store";
 import type { SortOption } from "@/stores/panel-store/state";
 import { DIRECTORY_LISTING_INVALIDATED, type DirectoryListingResult } from "./directory-listings";
-import { filterVisibleExplorerEntries, isHiddenExplorerPath } from "./visibility";
+import {
+  filterVisibleExplorerEntries,
+  isHiddenExplorerEntry,
+  isHiddenExplorerPath,
+} from "./visibility";
 import { parentExplorerPath } from "@/utils/explorer-paths";
 
 export const MAX_AUTO_EXPANDED_DIRECTORY_DEPTH = 5;
@@ -99,17 +103,17 @@ function compareAsciiTertiary(left: ExplorerEntry, right: ExplorerEntry): number
 const MAX_CACHED_DIRECTORY_ROWS = 2048;
 
 export interface ExplorerTreeRow {
-  entry: ExplorerEntry;
-  depth: number;
+  readonly entry: ExplorerEntry;
+  readonly depth: number;
 }
 
 const directoryRows = new WeakMap<
-  ExplorerEntry[],
+  readonly ExplorerEntry[],
   { depth: number; sortOption: SortOption; showHiddenFiles: boolean; rows: DirectoryRows }
 >();
 
 interface DirectoryRows {
-  entries: ExplorerEntry[];
+  entries: readonly ExplorerEntry[];
   at(index: number): ExplorerTreeRow;
 }
 
@@ -378,6 +382,11 @@ export function indexExplorerTree({
   }
 }
 
+export function flattenExplorerTree(input: IndexExplorerTreeInput): ExplorerTreeRow[] {
+  const rows = indexExplorerTree(input);
+  return Array.from({ length: rows.length }, (_, index) => rows.at(index));
+}
+
 function restoreCandidates(
   directory: ExplorerDirectory,
   persisted: ReadonlySet<string>,
@@ -408,7 +417,7 @@ export async function restoreExpandedDirectories({
         const isPersistedExpandedDirectory =
           entry.kind === "directory" &&
           persistedExpandedPaths.has(entry.path) &&
-          (showHiddenFiles || !entry.name.startsWith("."));
+          (showHiddenFiles || !isHiddenExplorerEntry(entry));
         if (!isPersistedExpandedDirectory || restoredPathSet.has(entry.path)) continue;
         pathsToRequest.push(entry.path);
         restoredPathSet.add(entry.path);
@@ -511,15 +520,18 @@ function rowsForDirectory(
   const matchesServerOrder =
     directory.sort?.by === sortOption &&
     (sortOption !== "name" || directory.sort.locale === EXPLORER_NAME_SORT_LOCALE);
-  const sortableEntries =
-    !matchesServerOrder &&
-    visibleEntries === directory.entries &&
-    (sortOption !== "modified" || directory.sort !== undefined)
-      ? visibleEntries.slice()
-      : visibleEntries;
-  const entries = matchesServerOrder
-    ? visibleEntries
-    : sortExplorerEntries(sortableEntries, sortOption, directory.sort !== undefined);
+  let entries: readonly ExplorerEntry[];
+  if (matchesServerOrder) {
+    entries = visibleEntries;
+  } else if (sortOption === "modified" && directory.sort === undefined) {
+    entries = sortExplorerEntriesByParsedDate(visibleEntries);
+  } else {
+    const sortableEntries =
+      visibleEntries === directory.entries
+        ? visibleEntries.slice()
+        : (visibleEntries as ExplorerEntry[]);
+    entries = sortExplorerEntries(sortableEntries, sortOption, directory.sort !== undefined);
+  }
   const visibleRows = new Map<number, ExplorerTreeRow>();
   const rows: DirectoryRows = {
     entries,
@@ -822,6 +834,17 @@ function sortEntriesByName(entries: ExplorerEntry[]): ExplorerEntry[] {
   return mergeSortedByName(asciiEntries, unicodeEntries) ?? entries.sort(compareEntriesByName);
 }
 
+function sortExplorerEntriesByParsedDate(entries: readonly ExplorerEntry[]): ExplorerEntry[] {
+  const dated = entries.map((entry) => ({ entry, modifiedAt: Date.parse(entry.modifiedAt) }));
+  dated.sort((left, right) => {
+    if (left.entry.kind !== right.entry.kind) {
+      return left.entry.kind === "directory" ? -1 : 1;
+    }
+    return right.modifiedAt - left.modifiedAt;
+  });
+  return dated.map(({ entry }) => entry);
+}
+
 function sortExplorerEntries(
   entries: ExplorerEntry[],
   sortOption: SortOption,
@@ -849,14 +872,7 @@ function sortExplorerEntries(
       return left.modifiedAt < right.modifiedAt ? 1 : -1;
     });
   }
-  const dated = entries.map((entry) => ({ entry, modifiedAt: Date.parse(entry.modifiedAt) }));
-  dated.sort((left, right) => {
-    if (left.entry.kind !== right.entry.kind) {
-      return left.entry.kind === "directory" ? -1 : 1;
-    }
-    return right.modifiedAt - left.modifiedAt;
-  });
-  return dated.map(({ entry }) => entry);
+  return sortExplorerEntriesByParsedDate(entries);
 }
 
 /**

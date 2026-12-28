@@ -30,11 +30,13 @@ interface PresentationInput {
   autoExpandReasoning?: boolean;
   /** User messages whose collapsed turn the reader opened. */
   expandedTurnHostIds: ReadonlySet<string>;
-  /** User messages whose turn ended with a tool call or group open and stays as it ran. */
-  unfoldedTurnHostIds?: ReadonlySet<string>;
+  /** Call IDs from turns that ended with a tool call or group open and stay as they ran. */
+  unfoldedCallIds?: ReadonlySet<string>;
   isTurnActive: boolean;
   activeTurnId?: string | null;
   hasPendingPermission?: boolean;
+  /** True when older rows exist above the loaded timeline. */
+  hasOlderHistory?: boolean;
 }
 
 export interface StreamPresentation extends ToolCallDetailProjection {
@@ -63,7 +65,7 @@ const NO_COLLAPSED_TURNS: StreamPresentation["turns"] = collapseTurns({
   tail: [],
   isLatestTurnOpen: false,
   expandedHostIds: NO_HOSTS,
-  unfoldedHostIds: NO_HOSTS,
+  unfoldedCallIds: NO_HOSTS,
   getGroupedCalls: () => undefined,
   previousSummaryRowsByHostId: new Map(),
 });
@@ -143,8 +145,9 @@ export function createStreamPresentation() {
   let historyGroupHosts: ReadonlyMap<string, string> = new Map();
   let collapsedSource: StreamItem[] | undefined;
   let collapsedIsLatestTurnOpen = false;
+  let collapsedHasOlderHistory = false;
   let collapsedExpandedHostIds: ReadonlySet<string> | undefined;
-  let collapsedUnfoldedHostIds: ReadonlySet<string> | undefined;
+  let collapsedUnfoldedCallIds: ReadonlySet<string> | undefined;
   let collapsed: TurnCollapse | undefined;
 
   let lastLiveTail: StreamItem | undefined;
@@ -189,26 +192,30 @@ export function createStreamPresentation() {
       input.isTurnActive,
       input.activeTurnId,
     );
+    const hasOlderHistory = Boolean(input.hasOlderHistory);
     if (
       !collapsed ||
       collapsedSource !== projection.tail ||
       collapsedIsLatestTurnOpen !== isLatestTurnOpen ||
+      collapsedHasOlderHistory !== hasOlderHistory ||
       collapsedExpandedHostIds !== input.expandedTurnHostIds ||
-      collapsedUnfoldedHostIds !== (input.unfoldedTurnHostIds ?? NO_HOSTS)
+      collapsedUnfoldedCallIds !== (input.unfoldedCallIds ?? NO_HOSTS)
     ) {
       collapsed = collapseTurns({
         tail: projection.tail,
         isLatestTurnOpen,
+        hasOlderHistory,
         expandedHostIds: input.expandedTurnHostIds,
-        unfoldedHostIds: input.unfoldedTurnHostIds ?? NO_HOSTS,
+        unfoldedCallIds: input.unfoldedCallIds ?? NO_HOSTS,
         getGroupedCalls: (itemId) => projection.groupsByHostId.get(itemId)?.run.calls,
         previousSummaryRowsByHostId:
           collapsed?.summaryRowsByHostId ?? NO_COLLAPSED_TURNS.summaryRowsByHostId,
       });
       collapsedSource = projection.tail;
       collapsedIsLatestTurnOpen = isLatestTurnOpen;
+      collapsedHasOlderHistory = hasOlderHistory;
       collapsedExpandedHostIds = input.expandedTurnHostIds;
-      collapsedUnfoldedHostIds = input.unfoldedTurnHostIds ?? NO_HOSTS;
+      collapsedUnfoldedCallIds = input.unfoldedCallIds ?? NO_HOSTS;
     }
     const { tail, ...turns } = collapsed;
     if (turns.nestedItemIds.size === 0) return { ...projection, tail, turns };
@@ -255,22 +262,22 @@ export function createStreamPresentation() {
     }
     const retainedGroupHosts = historyGroupHosts;
     const nestedItemIds = result.turns.nestedItemIds;
-    const hostIdByHiddenRowId = result.turns.hostIdByHiddenRowId;
+    const replacementRowIdByHiddenRowId = result.turns.replacementRowIdByHiddenRowId;
     if (
       !lastReadingReplacements ||
       liveHostsChanged ||
       lastReadingNestedIds !== nestedItemIds ||
-      lastReadingHiddenHosts !== hostIdByHiddenRowId ||
+      lastReadingHiddenHosts !== replacementRowIdByHiddenRowId ||
       lastReadingRetainedHosts !== retainedGroupHosts
     ) {
       lastReadingNestedIds = nestedItemIds;
-      lastReadingHiddenHosts = hostIdByHiddenRowId;
+      lastReadingHiddenHosts = replacementRowIdByHiddenRowId;
       lastReadingRetainedHosts = retainedGroupHosts;
       lastReadingReplacements = createReadingRowReplacements(
         nestedItemIds,
         lastLiveGroupHosts,
         retainedGroupHosts,
-        hostIdByHiddenRowId,
+        replacementRowIdByHiddenRowId,
       );
     }
     return lastReadingReplacements;
@@ -331,15 +338,15 @@ function createReadingRowReplacements(
   nestedItemIds: ReadonlySet<string>,
   liveGroupHosts: ReadonlyMap<string, string>,
   retainedGroupHosts: ReadonlyMap<string, string>,
-  hostIdByHiddenRowId: ReadonlyMap<string, string>,
+  replacementRowIdByHiddenRowId: ReadonlyMap<string, string>,
 ): ReadingRowReplacements {
   return {
     get(id) {
       if (nestedItemIds.has(id)) return undefined;
       const groupHost = liveGroupHosts.get(id) ?? retainedGroupHosts.get(id) ?? id;
       return (
-        hostIdByHiddenRowId.get(id) ??
-        hostIdByHiddenRowId.get(groupHost) ??
+        replacementRowIdByHiddenRowId.get(id) ??
+        replacementRowIdByHiddenRowId.get(groupHost) ??
         (groupHost === id ? undefined : groupHost)
       );
     },

@@ -30,6 +30,7 @@ import type { WorkspaceRuntimeStore } from "../../workspace-runtime-store/index.
 import { createTestProjectConfigStore } from "../../../test-utils/project-config-store.js";
 import { createWorkspaceScriptsService } from "./workspace-scripts-service.js";
 import type { PluginLifecycle } from "../../plugins/lifecycle/index.js";
+import type { DaemonCaller } from "../../authorization/index.js";
 
 const logger = pino({ level: "silent" });
 
@@ -545,6 +546,25 @@ describe("start", () => {
         },
       },
     ]);
+  });
+
+  test("hands command.run.before the caller that starts the script", async () => {
+    const hookCallers: Array<DaemonCaller | undefined> = [];
+    const lifecycle: Pick<PluginLifecycle, "before"> = {
+      async before(_name, hookRequest, caller) {
+        hookCallers.push(caller);
+        return hookRequest;
+      },
+    };
+    const caller: DaemonCaller = {
+      account: { id: "acct-1", service: false, label: "Phone", permissions: [], metadata: {} },
+      origin: { sessionId: "session-1", transport: "direct" },
+    };
+    const { service, spawnCalls } = buildService({ lifecycle });
+    await service.start(request, caller);
+    await spawnCalls[0].prepareCommand?.({ command: "/usr/bin/portmake", env: {} });
+
+    expect(hookCallers).toEqual([caller]);
   });
 
   test("reports the launcher error when spawning fails", async () => {

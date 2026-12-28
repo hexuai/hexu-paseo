@@ -14,7 +14,11 @@ import {
   writeFollowLine,
   rethrowCommandOrDisconnectError,
 } from "../../utils/wait-for-stop.js";
-import { fetchLiveTimelineHistory, LIVE_HISTORY_FETCH_TIMEOUT_MS } from "../../utils/timeline.js";
+import {
+  fetchLiveTimelineHistory,
+  fetchProjectedTimelineItems,
+  LIVE_HISTORY_FETCH_TIMEOUT_MS,
+} from "../../utils/timeline.js";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentStreamEventPayload } from "@getpaseo/protocol/messages";
@@ -131,11 +135,8 @@ export async function runAttachSession({
 
     // Print existing output from timeline fetch.
     const timelineItems = await fetchLiveTimelineHistory(
-      {
-        client,
-        agentId,
-        timeoutMs: LIVE_HISTORY_FETCH_TIMEOUT_MS,
-      },
+      () =>
+        fetchProjectedTimelineItems({ client, agentId, timeoutMs: LIVE_HISTORY_FETCH_TIMEOUT_MS }),
       stopped,
     );
     if (timelineItems === null) return;

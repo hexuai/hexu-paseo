@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
+import { readFileStamp } from "../../utils/file-stamp.js";
+import { stripAgentIdentityEnv } from "../paseo-env.js";
 import { InterruptedOutputGate } from "./agent-process/interrupted-output-gate.js";
 import { FORMER_ACP_PROVIDER_IDS } from "./former-acp-providers.js";
 import { PluginAgentProcess, type HostedAgentSession } from "./plugin-agent-process.js";
@@ -93,11 +94,18 @@ import {
   type DiagnosticEntry,
 } from "./providers/diagnostic-utils.js";
 import { LaunchWrapUnsupportedError } from "./provider-options.js";
+import { composeAgentSystemPrompt } from "./system-prompt.js";
 import { preapprovedMcpTools } from "./tool-policy.js";
 import type { RegisteredProviderDefinition } from "./provider-registry.js";
 import { runProviderTurn } from "./providers/provider-runner.js";
 import { StaleProviderSessionError } from "./stale-provider-session-error.js";
 import { resolveDaemonVersion } from "../daemon-version.js";
+import {
+  createInProcessInstancePort,
+  createWorkerInstancePort,
+  type WorkerInstanceCall,
+  type WorkerInstanceMetadata,
+} from "./provider-instances/index.js";
 
 let cachedPluginClientInfo: ProviderClientInfo | null = null;
 
@@ -375,12 +383,7 @@ class ProviderRuntime {
   async binaryFingerprint(): Promise<string | undefined> {
     const launch = await this.resolveEffectiveLaunch({ probe: false });
     if (!launch?.resolved) return undefined;
-    try {
-      const info = await stat(launch.command);
-      return `${info.mtimeMs}:${info.size}`;
-    } catch {
-      return undefined;
-    }
+    return await readFileStamp(launch.command);
   }
 
   async status(): Promise<ProviderStatus> {
@@ -1183,8 +1186,21 @@ function normalizeConnection(connection: ProviderConnection): ProviderConnection
   };
 }
 
+/**
+ * A plugin's registration as the daemon holds it. Instance hooks that run in the plugin's worker
+ * process arrive as the metadata the worker declared and a way to call it, not as functions.
+ */
+export type HostedProviderRegistration =
+  | (ProviderRegistration & { workerInstance?: undefined })
+  | (Omit<ProviderRegistration, "command" | "instance"> & {
+      command: NonNullable<ProviderRegistration["command"]>;
+      /** The hooks run in the worker, so the registration holds no hook functions of its own. */
+      instance?: undefined;
+      workerInstance: { metadata: WorkerInstanceMetadata; call: WorkerInstanceCall };
+    });
+
 interface AdaptedPluginProvider {
-  registration: ProviderRegistration;
+  registration: HostedProviderRegistration;
   client: PluginAgentClient;
   definition: RegisteredProviderDefinition;
   clients: Set<PluginAgentClient>;
@@ -1196,8 +1212,8 @@ export class PluginAgentClientRegistry {
 
   constructor(private readonly logger: Logger) {}
 
-  replace(registrations: readonly ProviderRegistration[]): void {
-    const incoming = new Map<string, ProviderRegistration>();
+  replace(registrations: readonly HostedProviderRegistration[]): void {
+    const incoming = new Map<string, HostedProviderRegistration>();
     for (const registration of registrations) {
       if (incoming.has(registration.id)) {
         throw new Error(`Duplicate plugin provider ID: ${registration.id}`);
@@ -1215,13 +1231,22 @@ export class PluginAgentClientRegistry {
 
     for (const [id, registration] of incoming) {
       if (this.providers.has(id)) continue;
-      const client = new PluginAgentClient(registration, this.logger);
-      const clients = new Set([client]);
-      const definition = createPluginProviderDefinition(registration, (logger, runtimeSettings) => {
-        const configuredClient = new PluginAgentClient(registration, logger, runtimeSettings);
-        clients.add(configuredClient);
-        return configuredClient;
-      });
+      const clients = new Set<PluginAgentClient>();
+      const release = (replaced: PluginAgentClient) => {
+        clients.delete(replaced);
+        replaced.shutdown().catch((error: unknown) => {
+          this.logger.warn({ err: error, provider: id }, "Failed to stop a replaced client");
+        });
+      };
+      const createClient = (logger: Logger, runtimeSettings?: ProviderRuntimeSettings) => {
+        const created = new PluginAgentClient(registration, logger, release, runtimeSettings);
+        clients.add(created);
+        return created;
+      };
+      const client = createClient(this.logger);
+      const definition = createPluginProviderDefinition(registration, (logger, runtimeSettings) =>
+        createClient(logger, runtimeSettings),
+      );
       this.providers.set(id, { registration, client, definition, clients });
     }
   }
@@ -1250,7 +1275,7 @@ export class PluginAgentClientRegistry {
 }
 
 function createPluginProviderDefinition(
-  registration: ProviderRegistration,
+  registration: HostedProviderRegistration,
   createClient: RegisteredProviderDefinition["createClient"],
 ): RegisteredProviderDefinition {
   return {
@@ -1261,9 +1286,11 @@ function createPluginProviderDefinition(
     docsUrl: registration.docsUrl,
     requiresConfiguration: registration.requiresConfiguration,
     catalogRefresh: registration.catalogRefresh,
+    authentication: registration.authentication,
     defaultModeId: null,
     modes: [],
     supportsLaunchWrap: registration.launchWrap === true,
+    ...instancePortFactory(registration),
     createClient,
   };
 }
@@ -1273,12 +1300,33 @@ interface PendingChild {
   opened: Extract<ProviderEvent, { type: "session.opened" }>;
 }
 
+function instancePortFactory(
+  registration: HostedProviderRegistration,
+): Pick<RegisteredProviderDefinition, "createInstancePort"> {
+  const { workerInstance, instance } = registration;
+  if (workerInstance) {
+    return {
+      createInstancePort: (input) => createWorkerInstancePort({ ...input, ...workerInstance }),
+    };
+  }
+  if (instance) {
+    return {
+      createInstancePort: (input) => createInProcessInstancePort({ ...input, hooks: instance }),
+    };
+  }
+  return {};
+}
+
 class PluginAgentClient implements AgentClient {
   readonly provider: string;
   private readonly label: string;
   private readonly runtime: ProviderRuntime;
   private readonly rootsBySession = new Map<string, PluginAgentSession>();
+  // A session stays live across a rewind, while it has no root between its old and new binding.
+  private readonly liveSessions = new Set<PluginAgentSession>();
   private readonly pendingChildren: PendingChild[] = [];
+  private openingSessions = 0;
+  private retirement: "in service" | "awaiting idle" | "released" = "in service";
 
   readonly catalogRefresh?: ProviderCatalogRefreshMode;
   readonly getCatalogCacheKey?: AgentClient["getCatalogCacheKey"];
@@ -1288,6 +1336,8 @@ class PluginAgentClient implements AgentClient {
   constructor(
     registration: ProviderRegistration,
     private readonly logger: Logger,
+    /** Stops this client and forgets it, once it is retired and idle. */
+    private readonly release: (client: PluginAgentClient) => void,
     runtimeSettings?: ProviderRuntimeSettings,
   ) {
     this.provider = registration.id;
@@ -1462,6 +1512,20 @@ class PluginAgentClient implements AgentClient {
     await this.runtime.unarchive(decodePersistence(handle));
   }
 
+  /** Sessions started on this client keep running; it is released with the last of them. */
+  retire(): void {
+    if (this.retirement !== "in service") return;
+    this.retirement = "awaiting idle";
+    this.releaseWhenIdle();
+  }
+
+  private releaseWhenIdle(): void {
+    if (this.retirement !== "awaiting idle" || this.openingSessions > 0) return;
+    if (this.liveSessions.size > 0 || this.pendingChildren.length > 0) return;
+    this.retirement = "released";
+    this.release(this);
+  }
+
   async shutdown(): Promise<void> {
     await this.runtime.close();
   }
@@ -1477,13 +1541,23 @@ class PluginAgentClient implements AgentClient {
     const host = input.launchContext?.processHost;
     const process = host ? new PluginAgentProcess(host, this.logger) : undefined;
     const interrupted = process?.interrupted ?? false;
-    const bridge = await this.runtime.openSession({
-      sessionId,
-      config: mapSessionConfig(input.config, input.launchContext, input.persist),
-      persistence: input.persistence,
-      history: input.history,
-      process,
-    });
+    this.openingSessions += 1;
+    let bridge: ProviderRuntimeSession;
+    try {
+      bridge = await this.runtime.openSession({
+        sessionId,
+        config: mapSessionConfig(input.config, input.launchContext, input.persist),
+        persistence: input.persistence,
+        history: input.history,
+        process,
+      });
+    } catch (error) {
+      // No session will close to signal idleness, so a replaced client must be released here.
+      this.openingSessions -= 1;
+      this.releaseWhenIdle();
+      throw error;
+    }
+    this.openingSessions -= 1;
     const forget = () => {
       for (const [id, owner] of this.rootsBySession) {
         if (owner === session) this.rootsBySession.delete(id);
@@ -1497,7 +1571,11 @@ class PluginAgentClient implements AgentClient {
     const session = new PluginAgentSession(
       this.provider,
       bridge,
-      forget,
+      () => {
+        forget();
+        this.liveSessions.delete(session);
+        this.releaseWhenIdle();
+      },
       async (persistence, state, options) => {
         forget();
         return await this.runtime.openSession({
@@ -1520,10 +1598,11 @@ class PluginAgentClient implements AgentClient {
       this.runtime.connectedLaunch
         ? {
             ...this.runtime.connectedLaunch,
-            env: { ...this.runtime.connectedLaunch.env, ...config.env },
+            env: stripAgentIdentityEnv({ ...this.runtime.connectedLaunch.env, ...config.env }),
           }
         : undefined,
     );
+    this.liveSessions.add(session);
     bind(bridge);
     // The plugin can finish opening before the hosted process attaches to its streams.
     if (interrupted && process?.hasHostedAgent) await session.takeOver();
@@ -2490,11 +2569,7 @@ function mapSessionConfig(
   return {
     cwd: config.cwd,
     env: sanitizeProviderEnvOverlay(launchContext?.env),
-    systemPrompt: combineSystemPrompts(
-      config.systemPrompt,
-      config.daemonAppendSystemPrompt,
-      ...(config.pluginAppendSystemPrompt ?? []),
-    ),
+    systemPrompt: composeAgentSystemPrompt(config),
     mcpServers: { ...config.mcpServers },
     toolPolicy: providerToolPolicy(config),
     model: config.model,
@@ -2507,17 +2582,6 @@ function mapSessionConfig(
     persist,
     ...(launchContext?.wrap ? { wrap: launchContext.wrap } : {}),
   };
-}
-
-function combineSystemPrompts(
-  systemPrompt: string | undefined,
-  daemonPrompt: string | undefined,
-  ...pluginPrompts: string[]
-): string | undefined {
-  const parts = [systemPrompt, daemonPrompt, ...pluginPrompts].filter(
-    (value): value is string => typeof value === "string" && value.trim().length > 0,
-  );
-  return parts.length > 0 ? parts.join("\n\n") : undefined;
 }
 
 function mapPromptInput(

@@ -26,21 +26,24 @@ const projectedMatches = new WeakMap<
   { showHiddenFiles: boolean; matches: readonly FileFilterMatch[] }
 >();
 
-/** What the filtered list shows. Earlier matches stay up until the search answers or fails. */
+/** What the filtered list shows. Earlier matches stay up until the search answers or fails, and across disconnects. */
 export function resolveFileFilterView({
   query,
   response,
   error,
   isFetching,
+  isOffline = false,
   showHiddenFiles,
 }: {
   query: string;
   response: FileFilterResponse | undefined;
   error: string | null;
   isFetching: boolean;
+  isOffline?: boolean;
   showHiddenFiles: boolean;
 }): FileFilterView {
-  if (error !== null && !isFetching) return { status: "error", message: error };
+  const showError = error !== null && !isFetching;
+  if (!isOffline && showError) return { status: "error", message: error };
   if (response?.entries.length) {
     let projection = projectedMatches.get(response.entries);
     if (projection?.showHiddenFiles !== showHiddenFiles) {
@@ -56,5 +59,6 @@ export function resolveFileFilterView({
     if (projection.matches.length > 0) return { status: "results", matches: projection.matches };
   }
   if (response?.query === query) return { status: "empty" };
+  if (showError) return { status: "error", message: error };
   return { status: "loading" };
 }

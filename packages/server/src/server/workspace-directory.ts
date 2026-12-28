@@ -935,6 +935,8 @@ export class WorkspaceDirectory {
         !agent.background &&
         this.deps.isProviderVisibleToClient(agent.provider),
     );
+    const activeAgentsById = new Map(activeAgents.map((agent) => [agent.id, agent] as const));
+    const resolveRoot = createWorkspaceRootResolver((id) => activeAgentsById.get(id));
     const statusHolders = new Map<string, WorkspaceStatusHolder>(
       input.records.map((workspace) => [
         workspace.workspaceId,
@@ -942,10 +944,6 @@ export class WorkspaceDirectory {
       ]),
     );
     const descriptorFor: WorkspaceStatusLookup = (id) => statusHolders.get(id);
-    const activeAgentsById = new Map(activeAgents.map((agent) => [agent.id, agent] as const));
-    const roots = new Map<string, AgentSnapshotPayload | null>();
-    const resolveRoot = (agent: AgentSnapshotPayload) =>
-      resolveWorkspaceRootAgent(agent, activeAgentsById, roots);
     this.applyAgentBucketContributions({
       activeAgents,
       resolveRoot,
@@ -1233,6 +1231,19 @@ export class WorkspaceDirectory {
       }
     }
     return newest;
+  }
+
+  // Project parents that have no active workspaces. The wire field is the
+  // sidebar projection bucket for projects whose workspace list is currently
+  // empty; it is not a separate domain record.
+  async listEmptyProjects(options?: {
+    includeBackground?: boolean;
+  }): Promise<WorkspaceProjectDescriptor[]> {
+    const [persistedWorkspaces, persistedProjects] = await Promise.all([
+      this.deps.workspaceRegistry.listActive(),
+      this.deps.projectRegistry.list(),
+    ]);
+    return this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, options);
   }
 
   async getEmptyProject(projectId: string): Promise<WorkspaceProjectDescriptor | null> {
@@ -2164,6 +2175,22 @@ export function resolveWorkspaceRootAgent(
   activeAgentsById: ReadonlyMap<string, AgentSnapshotPayload>,
   roots?: Map<string, AgentSnapshotPayload | null>,
 ): AgentSnapshotPayload | null {
+  return walkWorkspaceParents(agent, (id) => activeAgentsById.get(id), roots);
+}
+
+type LookupAgent = (id: string) => AgentSnapshotPayload | undefined;
+
+// Each resolver belongs to one active-agent snapshot.
+export function createWorkspaceRootResolver(lookup: LookupAgent) {
+  const roots = new Map<string, AgentSnapshotPayload | null>();
+  return (agent: AgentSnapshotPayload) => walkWorkspaceParents(agent, lookup, roots);
+}
+
+function walkWorkspaceParents(
+  agent: AgentSnapshotPayload,
+  lookup: LookupAgent,
+  roots?: Map<string, AgentSnapshotPayload | null>,
+): AgentSnapshotPayload | null {
   let seen: Set<string> | undefined;
   let current = agent;
   let root: AgentSnapshotPayload | null;
@@ -2183,7 +2210,7 @@ export function resolveWorkspaceRootAgent(
       root = null;
       break;
     }
-    const parent = activeAgentsById.get(parentAgentId);
+    const parent = lookup(parentAgentId);
     // A parent this daemon does not have, such as one on another host, leaves `current` as the root.
     if (!parent || parent.workspaceId !== current.workspaceId) {
       root = current;

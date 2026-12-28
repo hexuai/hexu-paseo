@@ -41,6 +41,7 @@ const SECRET_DIRECTORIES = ["terminal-worker", "runtime/agent-processes"];
 const SECRET_TOP_LEVEL_PREFIXES = [
   "local-credential",
   "daemon-keypair.json",
+  "client-keypair.json",
   "hub-relationship",
   "hub-credentials.json",
   "hosts.json",

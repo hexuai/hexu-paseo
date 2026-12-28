@@ -291,10 +291,14 @@ export interface WorkspaceTabSnapshot {
   canonicalActiveAgentIds?: ReadonlySet<string>;
   /** In the order their tabs open: oldest agent first. */
   autoOpenAgentIds: Iterable<string>;
-  foreignAgentIds?: Iterable<string>;
+  /** Agents another workspace owns. Accepts a predicate or iterable so callers need not materialize a full set. */
+  foreignAgentIds?: { has(agentId: string): boolean } | Iterable<string>;
   isForeignAgent?: (agentId: string) => boolean;
   knownTerminalIds?: Iterable<string>;
   standaloneTerminalIds: Iterable<string>;
+  /** Terminals being created that the list may not show yet. Their tabs are left as they are. */
+  pendingTerminalIds?: Iterable<string>;
+  /** A terminal whose id only the host knows is being created, so no terminal tab is added. */
   hasActivePendingTerminalCreate?: boolean;
   hasActivePendingDraftCreate?: boolean;
 }
@@ -448,7 +452,9 @@ function normalizeSizes(input: NormalizeSizesInput): number[] {
   if (total <= 0) {
     return Array.from({ length: input.count }, () => 1 / input.count);
   }
-  return sanitized.map((value) => value / total);
+  const sizes = sanitized.map((value) => value / total);
+  // Division can underflow. Give zero ratios the same weight as invalid saved sizes.
+  return sizes.includes(0) ? normalizeSizes({ sizes, count: input.count }) : sizes;
 }
 
 export function clampNormalizedSizes(sizes: number[]): number[] {
@@ -1285,6 +1291,14 @@ export function findPaneById(root: SplitNode, paneId: string | null | undefined)
   return null;
 }
 
+const NO_PANE_TABS: readonly WorkspaceTab[] = [];
+
+/** One pane's tabs by reference, so reading an unchanged layout again returns the same array. */
+export function findPaneTabs(root: SplitNode, paneId: string): readonly WorkspaceTab[] {
+  const pane = findPaneById(root, paneId) as SplitPaneInternal | null;
+  return pane?.tabs ?? NO_PANE_TABS;
+}
+
 export function findPaneContainingTab(root: SplitNode, tabId: string): SplitPane | null {
   const internalRoot = asInternalNode(root);
   if (internalRoot.kind === "pane") {
@@ -1297,6 +1311,23 @@ export function findPaneContainingTab(root: SplitNode, tabId: string): SplitPane
     }
   }
   return null;
+}
+
+export function findTabWithPane(
+  root: SplitNode,
+  tabId: string,
+): { pane: SplitPane; tab: WorkspaceTab } | undefined {
+  const internal = asInternalNode(root);
+  if (internal.kind === "pane") {
+    const { tabIds, tabs } = internal.pane;
+    const candidate = tabs[findPaneTabIndex(tabIds, tabId)];
+    return candidate?.tabId === tabId ? { pane: internal.pane, tab: candidate } : undefined;
+  }
+  for (const child of internal.group.children) {
+    const match = findTabWithPane(child, tabId);
+    if (match) return match;
+  }
+  return undefined;
 }
 
 export function getTreeDepth(node: SplitNode): number {
@@ -2287,19 +2318,20 @@ export function splitWorkspaceRootRightInLayout(
 
 export function moveTabToPaneInLayout(input: MoveTabToPaneInLayoutInput): WorkspaceLayout | null {
   const layout = asInternalLayout(input.layout);
-  const sourcePane = findPaneContainingTab(layout.root, input.tabId);
+  const source = findTabWithPane(layout.root, input.tabId);
   const targetPane = findPaneById(layout.root, input.toPaneId);
   // The Explorer takes tabs while it is off screen: on a phone its pane is never shown.
   const targetRefusesTabs =
     targetPane?.hidden === true && targetPane.id !== input.explorerSidebarPaneId;
-  if (!sourcePane || !targetPane || targetRefusesTabs) {
+  if (!source || !targetPane || targetRefusesTabs) {
     return null;
   }
 
+  const { pane: sourcePane, tab: sourceTab } = source;
   const isMovingSoleNewTab =
     sourcePane.id !== input.toPaneId &&
     sourcePane.tabIds.length === 1 &&
-    (sourcePane as SplitPaneInternal).tabs[0]?.target.kind === "new_tab";
+    sourceTab.target.kind === "new_tab";
   if (isMovingSoleNewTab && input.toPaneId !== input.explorerSidebarPaneId) {
     return sourcePane.id === input.explorerSidebarPaneId
       ? setPaneHiddenInLayout({ layout, paneId: sourcePane.id, hidden: true })
@@ -2637,9 +2669,10 @@ function collapseStaleEntityTabs(input: {
   snapshot: WorkspaceTabSnapshot;
   isAgentVisible: (agentId: string) => boolean;
   knownTerminalIds: Set<string>;
+  pendingTerminalIds: Set<string>;
   explorerSidebarPaneId: string | null;
 }): WorkspaceLayout {
-  const { snapshot, isAgentVisible, knownTerminalIds } = input;
+  const { snapshot, isAgentVisible, knownTerminalIds, pendingTerminalIds } = input;
   let nextLayout = input.layout;
   for (const tab of collectAllTabs(nextLayout.root)) {
     if (isAgentTab(tab) && snapshot.agentsHydrated && !isAgentVisible(tab.target.agentId)) {
@@ -2653,7 +2686,8 @@ function collapseStaleEntityTabs(input: {
     if (
       isTerminalTab(tab) &&
       snapshot.terminalsHydrated &&
-      !knownTerminalIds.has(tab.target.terminalId)
+      !knownTerminalIds.has(tab.target.terminalId) &&
+      !pendingTerminalIds.has(tab.target.terminalId)
     ) {
       nextLayout =
         closeTabInLayout({
@@ -2671,6 +2705,7 @@ function addMissingEntityTabs(input: {
   autoOpenAgentIds: Set<string>;
   representedAgentIds: Set<string>;
   standaloneTerminalIds: Set<string>;
+  pendingTerminalIds: Set<string>;
   hasActivePendingTerminalCreate: boolean;
   hasActivePendingDraftCreate: boolean;
   explorerSidebarPaneId: string | null;
@@ -2680,6 +2715,7 @@ function addMissingEntityTabs(input: {
     autoOpenAgentIds,
     representedAgentIds,
     standaloneTerminalIds,
+    pendingTerminalIds,
     hasActivePendingTerminalCreate,
     hasActivePendingDraftCreate,
     explorerSidebarPaneId,
@@ -2713,7 +2749,7 @@ function addMissingEntityTabs(input: {
   const sortedTerminalIds = [...standaloneTerminalIds].sort();
   if (!hasActivePendingTerminalCreate) {
     for (const terminalId of sortedTerminalIds) {
-      if (currentTerminalIds.has(terminalId)) {
+      if (currentTerminalIds.has(terminalId) || pendingTerminalIds.has(terminalId)) {
         continue;
       }
       nextLayout = openEntityTabWithoutFocusing({
@@ -2737,10 +2773,21 @@ function retainPinnedAgentIds(
   if (!snapshot.agentsHydrated) return new Set(pinned);
 
   // Explicit opens survive absent directory entries, but not known foreign ownership.
-  const foreign = normalizeStringSet(snapshot.foreignAgentIds ?? []);
+  // Once an agent joins this workspace's active directory, normal archive rules apply.
+  const foreignSource = snapshot.foreignAgentIds;
+  const foreignPredicate =
+    foreignSource && "has" in foreignSource && typeof foreignSource.has === "function"
+      ? foreignSource
+      : foreignSource && Symbol.iterator in foreignSource
+        ? normalizeStringSet(foreignSource)
+        : null;
   const retained = new Set<string>();
   for (const agentId of pinned) {
-    if (!active.has(agentId) && !foreign.has(agentId) && !snapshot.isForeignAgent?.(agentId)) {
+    if (
+      !active.has(agentId) &&
+      !foreignPredicate?.has(agentId) &&
+      !snapshot.isForeignAgent?.(agentId)
+    ) {
       retained.add(agentId);
     }
   }
@@ -2764,6 +2811,7 @@ export function reconcileWorkspaceTabs(
   const knownTerminalIds = snapshot.knownTerminalIds
     ? normalizeStringSet(snapshot.knownTerminalIds)
     : standaloneTerminalIds;
+  const pendingTerminalIds = normalizeStringSet(snapshot.pendingTerminalIds ?? []);
   const autoOpenSet = applyPinnedAndHidden({
     baseAgentIds: autoOpenAgentIds,
     pinnedAgentIds,
@@ -2815,6 +2863,7 @@ export function reconcileWorkspaceTabs(
     isAgentVisible: (agentId) =>
       !hiddenAgentIds.has(agentId) && (activeAgentIds.has(agentId) || pinnedAgentIds.has(agentId)),
     knownTerminalIds,
+    pendingTerminalIds,
     explorerSidebarPaneId: state.explorerSidebarPaneId,
   });
 
@@ -2823,6 +2872,7 @@ export function reconcileWorkspaceTabs(
     autoOpenAgentIds: autoOpenSet,
     representedAgentIds,
     standaloneTerminalIds,
+    pendingTerminalIds,
     hasActivePendingTerminalCreate: snapshot.hasActivePendingTerminalCreate ?? false,
     hasActivePendingDraftCreate: snapshot.hasActivePendingDraftCreate ?? false,
     explorerSidebarPaneId: state.explorerSidebarPaneId,

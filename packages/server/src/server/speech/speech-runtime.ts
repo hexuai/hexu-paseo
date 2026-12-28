@@ -6,12 +6,15 @@ import type {
   LocalSpeechModelEntry,
   LocalSpeechModelLibrary,
 } from "./providers/local/model-library.js";
+import { classifyOpenAiBaseUrl as classifySharedOpenAiBaseUrl } from "@getpaseo/protocol/speech/openai-endpoint";
 import type { OpenAiSpeechAvailability } from "./providers/openai/runtime.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech-provider.js";
 import type { RequestedSpeechProviders } from "./speech-types.js";
 import type { TurnDetectionProvider } from "./turn-detection-provider.js";
 
 const SPEECH_RUNTIME_MONITOR_INTERVAL_MS = 3000;
+const OPENAI_TTS_DISCONTINUED_MESSAGE =
+  "OpenAI discontinued Text-to-Speech on Jan 6, 2027. Switch to Local or set an OpenAI-compatible server URL.";
 
 export type SpeechReadinessReasonCode =
   | "ready"
@@ -116,11 +119,14 @@ function buildRealtimeVoiceReadiness(params: {
     };
   }
   if (voiceTtsEnabled && !params.ttsService) {
+    const isDiscontinuedOpenAiTts = params.providers.voiceTts.provider === "openai";
     return {
       enabled: true,
       available: false,
       reasonCode: "tts_unavailable",
-      message: "Realtime voice is unavailable: text-to-speech service is not ready.",
+      message: isDiscontinuedOpenAiTts
+        ? `Realtime voice is unavailable: ${OPENAI_TTS_DISCONTINUED_MESSAGE}`
+        : "Realtime voice is unavailable: text-to-speech service is not ready.",
       retryable: false,
       missingModelIds: [],
     };
@@ -261,21 +267,11 @@ function describeRequestedProviders(providers: RequestedSpeechProviders): {
   };
 }
 
-function resolveVoiceTtsLabel(
-  ttsService: TextToSpeechProvider | null,
-  localVoiceTtsProvider: TextToSpeechProvider | null,
-): "unavailable" | "local" | "openai" {
-  if (!ttsService) return "unavailable";
-  if (ttsService === localVoiceTtsProvider) return "local";
-  return "openai";
-}
-
 function resolveEffectiveProviderIds(params: {
   turnDetectionService: TurnDetectionProvider | null;
   sttService: SpeechToTextProvider | null;
   ttsService: TextToSpeechProvider | null;
   dictationSttService: SpeechToTextProvider | null;
-  localVoiceTtsProvider: TextToSpeechProvider | null;
 }): {
   dictationStt: string;
   voiceTurnDetection: string;
@@ -286,7 +282,7 @@ function resolveEffectiveProviderIds(params: {
     dictationStt: params.dictationSttService?.id ?? "unavailable",
     voiceTurnDetection: params.turnDetectionService?.id ?? "unavailable",
     voiceStt: params.sttService?.id ?? "unavailable",
-    voiceTts: resolveVoiceTtsLabel(params.ttsService, params.localVoiceTtsProvider),
+    voiceTts: params.ttsService?.id ?? "unavailable",
   };
 }
 
@@ -326,13 +322,33 @@ export interface SpeechService {
   ready: Promise<void>;
 }
 
+function isOpenAiEndpointUsable(
+  site: { apiKey?: string; baseUrl?: string } | undefined,
+): boolean {
+  if (!site) {
+    return false;
+  }
+  const baseUrl = site.baseUrl?.trim() || undefined;
+  const apiKey = site.apiKey?.trim() || undefined;
+  return classifySharedOpenAiBaseUrl(baseUrl) !== "official_openai" || apiKey !== undefined;
+}
+
+function isOpenAiTtsEndpointUsable(
+  site: { apiKey?: string; baseUrl?: string } | undefined,
+): boolean {
+  if (!site) {
+    return false;
+  }
+  return classifySharedOpenAiBaseUrl(site.baseUrl) === "custom_compatible";
+}
+
 function getOpenAiSpeechAvailability(
   openaiConfig: PaseoOpenAIConfig | undefined,
 ): OpenAiSpeechAvailability {
   return {
-    stt: Boolean(openaiConfig?.stt?.apiKey),
-    tts: Boolean(openaiConfig?.tts?.apiKey),
-    dictationStt: Boolean(openaiConfig?.dictationStt?.apiKey),
+    stt: isOpenAiEndpointUsable(openaiConfig?.stt),
+    tts: isOpenAiTtsEndpointUsable(openaiConfig?.tts),
+    dictationStt: isOpenAiEndpointUsable(openaiConfig?.dictationStt),
   };
 }
 
@@ -342,25 +358,19 @@ function validateOpenAiCredentialRequirements(params: {
   logger: Logger;
 }): void {
   const { providers, logger, openaiConfig } = params;
+  const availability = getOpenAiSpeechAvailability(openaiConfig);
   const missingOpenAiCredentialsFor: string[] = [];
   if (
     providers.voiceStt.enabled !== false &&
     providers.voiceStt.provider === "openai" &&
-    !openaiConfig?.stt?.apiKey
+    !availability.stt
   ) {
     missingOpenAiCredentialsFor.push("voice.stt");
   }
   if (
-    providers.voiceTts.enabled !== false &&
-    providers.voiceTts.provider === "openai" &&
-    !openaiConfig?.tts?.apiKey
-  ) {
-    missingOpenAiCredentialsFor.push("voice.tts");
-  }
-  if (
     providers.dictationStt.enabled !== false &&
     providers.dictationStt.provider === "openai" &&
-    !openaiConfig?.dictationStt?.apiKey
+    !availability.dictationStt
   ) {
     missingOpenAiCredentialsFor.push("dictation.stt");
   }
@@ -376,6 +386,24 @@ function validateOpenAiCredentialRequirements(params: {
         missingOpenAiCredentialsFor,
       },
       "Invalid speech configuration: OpenAI provider selected but credentials are missing — speech features will be unavailable",
+    );
+  }
+
+  if (
+    providers.voiceTts.enabled !== false &&
+    providers.voiceTts.provider === "openai" &&
+    !availability.tts
+  ) {
+    logger.warn(
+      {
+        requestedProviders: {
+          dictationStt: providers.dictationStt.provider,
+          voiceStt: providers.voiceStt.provider,
+          voiceTts: providers.voiceTts.provider,
+        },
+        unavailableFeature: "voice.tts",
+      },
+      `Invalid speech configuration: ${OPENAI_TTS_DISCONTINUED_MESSAGE}`,
     );
   }
 }
@@ -439,7 +467,6 @@ export function createSpeechService(
     defaultModelIds: LocalSpeechModelId[];
   } | null = null;
   let localCleanup = () => {};
-  let localVoiceTtsProvider: TextToSpeechProvider | null = null;
 
   let missingLocalModelIds: LocalSpeechModelId[] = [];
   let backgroundDownloadInProgress = false;
@@ -556,22 +583,20 @@ export function createSpeechService(
     ttsService: TextToSpeechProvider | null;
     dictationSttService: SpeechToTextProvider | null;
   }): boolean => {
-    const hasAnyCredential = Boolean(
-      openaiConfig?.stt?.apiKey || openaiConfig?.tts?.apiKey || openaiConfig?.dictationStt?.apiKey,
-    );
-    if (!hasAnyCredential) {
-      return false;
-    }
+    const availability = getOpenAiSpeechAvailability(openaiConfig);
     return (
       (!existing.sttService &&
         providers.voiceStt.enabled !== false &&
-        providers.voiceStt.provider === "openai") ||
+        providers.voiceStt.provider === "openai" &&
+        availability.stt) ||
       (!existing.ttsService &&
         providers.voiceTts.enabled !== false &&
-        providers.voiceTts.provider === "openai") ||
+        providers.voiceTts.provider === "openai" &&
+        availability.tts) ||
       (!existing.dictationSttService &&
         providers.dictationStt.enabled !== false &&
-        providers.dictationStt.provider === "openai")
+        providers.dictationStt.provider === "openai" &&
+        availability.dictationStt)
     );
   };
 
@@ -604,7 +629,6 @@ export function createSpeechService(
     ttsService = nextOpenAiSpeech.ttsService;
     dictationSttService = nextOpenAiSpeech.dictationSttService;
     localModelConfig = nextLocalSpeech.localModelConfig;
-    localVoiceTtsProvider = nextLocalSpeech.localVoiceTtsProvider;
     localCleanup = nextLocalSpeech.cleanup;
     previousLocalCleanup();
 
@@ -615,7 +639,6 @@ export function createSpeechService(
       sttService,
       ttsService,
       dictationSttService,
-      localVoiceTtsProvider,
     });
     const unavailableFeatures = [
       providers.dictationStt.enabled !== false && !dictationSttService ? "dictation.stt" : null,

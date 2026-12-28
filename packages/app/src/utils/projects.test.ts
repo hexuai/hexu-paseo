@@ -54,6 +54,30 @@ function workspace(id: string, projectId: string, root: string): WorkspaceDescri
 }
 
 describe("buildProjects", () => {
+  test("keeps workspaces in input order per host when project IDs repeat across hosts", () => {
+    const { projects } = buildProjects({
+      hosts: ["a", "b"].map((serverId) => ({
+        serverId,
+        serverName: serverId,
+        isOnline: true,
+        projects: [descriptor("shared", "remote:github.com/acme/app", `/${serverId}`)],
+        workspaces: [
+          workspace(`${serverId}-z`, "shared", `/${serverId}`),
+          workspace(`${serverId}-a`, "shared", `/${serverId}`),
+        ],
+      })),
+    });
+
+    expect(projects).toMatchObject([
+      {
+        hosts: [
+          { serverId: "a", workspaces: [{ id: "a-z" }, { id: "a-a" }] },
+          { serverId: "b", workspaces: [{ id: "b-z" }, { id: "b-a" }] },
+        ],
+      },
+    ]);
+  });
+
   test("uses the grouped project list while retaining each host project id", () => {
     const key = "remote:github.com/acme/app";
     const result = buildProjects({
@@ -306,6 +330,7 @@ function hostEntry(serverName: string, serverId: string): ProjectHostEntry {
     projectName: "app",
     projectCustomName: null,
     serverName,
+    worktreeSupport: "supported",
     isOnline: true,
     repoRoot: `/repo/${serverId}`,
     workspaceCount: 0,
@@ -342,6 +367,7 @@ function baselineCompareProjects(left: ProjectSummary, right: ProjectSummary): n
 }
 
 interface BaselineHostGroup {
+  worktreeSupport: ProjectHostEntry["worktreeSupport"];
   serverId: string;
   projectId: string;
   projectName: string;
@@ -371,6 +397,7 @@ function baselineToHostEntry(group: BaselineHostGroup): ProjectHostEntry {
     projectName: group.projectName,
     projectCustomName: group.projectCustomName,
     serverName: group.serverName,
+    worktreeSupport: group.worktreeSupport,
     isOnline: group.isOnline,
     repoRoot,
     workspaceCount: group.workspaces.length,
@@ -388,7 +415,6 @@ function baselineToHostEntry(group: BaselineHostGroup): ProjectHostEntry {
         statusEnteredAt: ws.statusEnteredAt,
       };
     }),
-    gitRuntime: canonical?.gitRuntime,
     githubRuntime: canonical?.githubRuntime,
     customIconRevision: canonical?.projectCustomIconRevision ?? group.customIconRevision,
     iconRevision: group.iconRevision,
@@ -450,6 +476,7 @@ function baselineAddHostProjects(
     let hostGroup = group.hostsByServerId.get(host.serverId);
     if (!hostGroup) {
       hostGroup = {
+        worktreeSupport: placement.worktreeSupport,
         serverId: host.serverId,
         projectId,
         projectName: displayName,

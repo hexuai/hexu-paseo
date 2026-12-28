@@ -1,5 +1,6 @@
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { parseMcpToolName } from "@getpaseo/protocol/mcp-tool-name";
+import { readFileStamp } from "../../../utils/file-stamp.js";
 import { isWebUrl } from "./tool-call-detail-primitives.js";
 import {
   createBoundedNdJsonStream,
@@ -11,11 +12,11 @@ import { assertChangesAreLive } from "../provider-options.js";
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
 import { setImmediate } from "node:timers/promises";
 
 import type { ProviderCatalogRefreshMode, ProviderLaunch } from "@getpaseo/plugin/server/provider";
@@ -102,6 +103,7 @@ import {
   type AgentPromptInput,
   type AgentResumePurpose,
   type AgentCreateSessionOptions,
+  resolveResumeSessionConfig,
   type AgentResumeSessionOptions,
   type AgentRunOptions,
   type AgentRunResult,
@@ -1283,17 +1285,12 @@ export class ACPAgentClient implements AgentClient {
     }
 
     const storedConfig = coerceSessionConfigMetadata(handle.metadata);
-    const cwd = overrides?.cwd ?? storedConfig.cwd;
-    if (!cwd) {
-      throw new Error(`${this.provider} resume requires the original working directory`);
-    }
-
-    const mergedConfig: AgentSessionConfig = {
-      ...storedConfig,
-      ...overrides,
+    const mergedConfig = resolveResumeSessionConfig({
       provider: this.provider,
-      cwd,
-    };
+      metadata: storedConfig,
+      overrides,
+      authoritativeConfig: options?.authoritativeConfig,
+    });
     const providerOptions = ACPProviderOptionsSchema.parse(mergedConfig.providerOptions ?? {});
     const session = new ACPAgentSession(mergedConfig, {
       provider: this.provider,
@@ -1710,8 +1707,7 @@ export class ACPAgentClient implements AgentClient {
         { probe: false },
       );
       if (!availability.resolvedPath) return undefined;
-      const info = await fs.stat(path.resolve(availability.resolvedPath));
-      return `${info.mtimeMs}:${info.size}`;
+      return await readFileStamp(path.resolve(availability.resolvedPath));
     } catch {
       return undefined;
     }
@@ -3650,91 +3646,37 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async readTextFile(params: ReadTextFileRequest): Promise<{ content: string }> {
-    if (!params.line && !params.limit) {
-      return { content: await fs.readFile(params.path, "utf8") };
-    }
+    const start = Math.max((params.line ?? 1) - 1, 0);
     if (!params.limit || params.limit < 0) {
       const raw = await fs.readFile(params.path, "utf8");
-      const start = Math.max((params.line ?? 1) - 1, 0);
+      if (!params.line && !params.limit) return { content: raw };
       const end = params.limit ? start + params.limit : undefined;
       return { content: raw.split(/\r?\n/).slice(start, end).join("\n") };
     }
-    const start = Math.max((params.line ?? 1) - 1, 0);
-    const end = start + params.limit;
-    const handle = await fs.open(params.path, "r");
-    try {
-      const buffer = Buffer.allocUnsafe(64 * 1024);
-      const decoder = new StringDecoder("utf8");
-      const collected: string[] = [];
-      let lineIndex = 0;
-      let currentLine = "";
-      let pendingCarriageReturn = false;
 
-      const processChunk = (chunk: string): boolean => {
-        let cursor = 0;
-        while (lineIndex < end) {
-          const nlIdx = chunk.indexOf("\n", cursor);
-          if (nlIdx === -1) break;
-          if (lineIndex >= start) {
-            if (pendingCarriageReturn) {
-              if (nlIdx !== cursor) {
-                currentLine += "\r";
-              }
-              pendingCarriageReturn = false;
-            }
-            const segEnd = nlIdx > cursor && chunk.charCodeAt(nlIdx - 1) === 13 ? nlIdx - 1 : nlIdx;
-            if (currentLine.length === 0) {
-              collected.push(chunk.slice(cursor, segEnd));
-            } else {
-              collected.push(currentLine + chunk.slice(cursor, segEnd));
-              currentLine = "";
-            }
-          } else {
-            pendingCarriageReturn = false;
-          }
-          lineIndex++;
-          cursor = nlIdx + 1;
+    const lines: string[] = [];
+    let index = 0;
+    let pending = "";
+    for await (const chunk of createReadStream(params.path, { encoding: "utf8" })) {
+      let cursor = 0;
+      for (
+        let newline = chunk.indexOf("\n");
+        newline !== -1;
+        newline = chunk.indexOf("\n", cursor)
+      ) {
+        if (index >= start) {
+          const line = pending + chunk.slice(cursor, newline);
+          lines.push(line.endsWith("\r") ? line.slice(0, -1) : line);
+          if (lines.length === params.limit) return { content: lines.join("\n") };
         }
-        if (lineIndex >= end) return true;
-        const remainderLen = chunk.length - cursor;
-        if (remainderLen === 0) return false;
-        if (lineIndex >= start) {
-          if (pendingCarriageReturn) {
-            currentLine += "\r";
-            pendingCarriageReturn = false;
-          }
-          if (chunk.charCodeAt(chunk.length - 1) === 13) {
-            pendingCarriageReturn = true;
-            if (remainderLen > 1) {
-              currentLine += chunk.slice(cursor, chunk.length - 1);
-            }
-          } else {
-            currentLine += chunk.slice(cursor);
-          }
-        } else {
-          pendingCarriageReturn = chunk.charCodeAt(chunk.length - 1) === 13;
-        }
-        return false;
-      };
-
-      let done = false;
-      while (!done) {
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-        if (bytesRead === 0) {
-          const tail = decoder.end();
-          if (tail.length > 0) processChunk(tail);
-          if (lineIndex < end && lineIndex >= start) {
-            collected.push(pendingCarriageReturn ? `${currentLine}\r` : currentLine);
-          }
-          break;
-        }
-        done = processChunk(decoder.write(buffer.subarray(0, bytesRead)));
+        pending = "";
+        index++;
+        cursor = newline + 1;
       }
-
-      return { content: collected.join("\n") };
-    } finally {
-      await handle.close();
+      if (index >= start) pending += chunk.slice(cursor);
     }
+    if (index >= start) lines.push(pending);
+    return { content: lines.join("\n") };
   }
 
   async writeTextFile(params: WriteTextFileRequest): Promise<Record<string, never>> {

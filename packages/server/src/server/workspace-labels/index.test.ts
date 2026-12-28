@@ -1,14 +1,18 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { createTestLogger } from "../../test-utils/test-logger.js";
+import type { DaemonDatabase } from "../database/index.js";
+import type { SqliteWorkspaceRegistry } from "../sqlite-workspace-registry.js";
+import { interceptDatabase } from "../test-utils/database.js";
 import {
-  createPersistedWorkspaceRecord,
-  FileBackedWorkspaceRegistry,
-} from "../workspace-registry.js";
-import { createWorkspaceLabelService, type WorkspaceLabelService } from "./index.js";
+  createTestWorkspaceRegistry,
+  openTestWorkspaceDatabase,
+} from "../test-utils/workspace-registry.js";
+import { createPersistedWorkspaceRecord } from "../workspace-registry.js";
+import { createWorkspaceLabelService, WorkspaceLabelService } from "./index.js";
 import { writeJsonFileAtomic } from "../atomic-file.js";
+import { WorkspaceLabelCatalogStore } from "./internal/catalog-store.js";
 import { WorkspaceLabelSequence } from "./internal/sequence.js";
 
 test("reads the label catalog only when the cursor requires a snapshot", async () => {
@@ -37,15 +41,14 @@ function transactionPhase(transaction: unknown): string | undefined {
 
 describe("workspace labels", () => {
   let paseoHome: string;
-  let registry: FileBackedWorkspaceRegistry;
+  let database: DaemonDatabase;
+  let registry: SqliteWorkspaceRegistry;
   let labels: WorkspaceLabelService;
 
   beforeEach(async () => {
     paseoHome = await mkdtemp(join(tmpdir(), "paseo-labels-"));
-    registry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    database = openTestWorkspaceDatabase();
+    registry = createTestWorkspaceRegistry({ paseoHome, database });
     await registry.upsert(
       createPersistedWorkspaceRecord({
         workspaceId: "wks_one",
@@ -64,10 +67,42 @@ describe("workspace labels", () => {
     await rm(paseoHome, { recursive: true, force: true });
   });
 
+  test("list and subscribe use the journal without reading a retained cursor's catalog", async () => {
+    class GuardedCatalog extends WorkspaceLabelCatalogStore {
+      allowSnapshot = true;
+
+      override async list() {
+        if (!this.allowSnapshot) {
+          throw new Error("Retained cursor read the catalog");
+        }
+        return super.list();
+      }
+    }
+
+    const catalog = new GuardedCatalog(
+      join(paseoHome, "catalog.json"),
+      join(paseoHome, "transaction.json"),
+      registry,
+    );
+    const service = new WorkspaceLabelService(catalog);
+    const { sync } = await service.list();
+    const cursor = { generation: sync.generation, afterSeq: sync.headSeq };
+    const label = { name: "Urgent", color: "red" } as const;
+    await service.setAssignment({ workspaceId: "wks_one", label, assigned: true });
+
+    catalog.allowSnapshot = false;
+    const delta = { labels: [label], sync: { mode: "changes", headSeq: 1 } };
+    expect(await service.list(cursor)).toMatchObject(delta);
+    const subscription = await service.subscribe({ cursor, onChange: () => undefined });
+    subscription.unsubscribe();
+    expect(subscription.snapshot).toMatchObject(delta);
+  });
+
   test("starts with an unsupported saved color and keeps the label editable", async () => {
     const path = join(paseoHome, "projects", "workspace-labels.json");
     const valid = { name: "Review", color: "sky" };
     const saved = [valid, { name: "Urgent", color: "unsupported" }];
+    await mkdir(join(paseoHome, "projects"), { recursive: true });
     await writeFile(path, JSON.stringify(saved));
 
     await labels.initialize();
@@ -103,10 +138,7 @@ describe("workspace labels", () => {
     expect(targetWins.label).toEqual({ name: "Needs review", color: "sky" });
     expect(updates).toHaveLength(1);
 
-    const reloaded = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    const reloaded = createTestWorkspaceRegistry({ paseoHome, database });
     expect((await reloaded.get("wks_one"))?.labels).toEqual(["Needs review"]);
     const reloadedLabels = createWorkspaceLabelService({
       paseoHome,
@@ -160,6 +192,8 @@ describe("workspace labels", () => {
       labels: [{ name: "Blocked", color: "red" }],
       sync: { mode: "snapshot", headSeq: 1 },
     });
+    expired.snapshot.labels[0]!.name = "Modified";
+    expect((await labels.list()).labels).toEqual([{ name: "Blocked", color: "red" }]);
     expired.unsubscribe();
   });
 
@@ -247,10 +281,7 @@ describe("workspace labels", () => {
 
     const restarted = createWorkspaceLabelService({
       paseoHome,
-      workspaceRegistry: new FileBackedWorkspaceRegistry(
-        join(paseoHome, "projects", "workspaces.json"),
-        createTestLogger(),
-      ),
+      workspaceRegistry: createTestWorkspaceRegistry({ paseoHome, database }),
       writeCatalog: async () => {
         throw new Error("Unexpected catalog write during assignment-only recovery");
       },
@@ -468,16 +499,14 @@ describe("workspace labels", () => {
 
   test("blocks when assignment persistence and rollback both fail", async () => {
     let failWrites = false;
-    const failingRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "failing-workspaces.json"),
-      createTestLogger(),
-      {
-        writeRecords: async (filePath, records) => {
+    const failingRegistry = createTestWorkspaceRegistry({
+      paseoHome: join(paseoHome, "failing"),
+      database: interceptDatabase(openTestWorkspaceDatabase(), {
+        beforeWrite: () => {
           if (failWrites) throw new Error("disk full");
-          await writeJsonFileAtomic(filePath, records);
         },
-      },
-    );
+      }),
+    });
     await failingRegistry.upsert(
       createPersistedWorkspaceRecord({
         workspaceId: "wks_failing",
@@ -581,21 +610,17 @@ describe("workspace labels", () => {
   });
 
   test("rolls back an interrupted compound rename after restart without publishing transient changes", async () => {
-    let workspaceWrite = 0;
     let interruptWorkspaceWrite = false;
-    const interruptedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "interrupted-workspaces.json"),
-      createTestLogger(),
-      {
-        writeRecords: async (filePath, records) => {
-          workspaceWrite += 1;
-          if (interruptWorkspaceWrite && workspaceWrite > 2) {
-            throw new Error("process interrupted");
-          }
-          await writeJsonFileAtomic(filePath, records);
+    const home = join(paseoHome, "interrupted");
+    const interruptedDatabase = openTestWorkspaceDatabase();
+    const interruptedRegistry = createTestWorkspaceRegistry({
+      paseoHome: home,
+      database: interceptDatabase(interruptedDatabase, {
+        beforeWrite: () => {
+          if (interruptWorkspaceWrite) throw new Error("process interrupted");
         },
-      },
-    );
+      }),
+    });
     await interruptedRegistry.upsert(
       createPersistedWorkspaceRecord({
         workspaceId: "wks_interrupted",
@@ -608,7 +633,7 @@ describe("workspace labels", () => {
       }),
     );
     const interrupted = createWorkspaceLabelService({
-      paseoHome,
+      paseoHome: home,
       workspaceRegistry: interruptedRegistry,
       writeCatalog: writeJsonFileAtomic,
     });
@@ -629,12 +654,12 @@ describe("workspace labels", () => {
     expect(workspacePublications).toEqual([]);
     expect(catalogPublications).toEqual([]);
 
-    const recoveredRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "interrupted-workspaces.json"),
-      createTestLogger(),
-    );
+    const recoveredRegistry = createTestWorkspaceRegistry({
+      paseoHome: home,
+      database: interruptedDatabase,
+    });
     const recovered = createWorkspaceLabelService({
-      paseoHome,
+      paseoHome: home,
       workspaceRegistry: recoveredRegistry,
     });
     await recovered.initialize();
@@ -647,19 +672,17 @@ describe("workspace labels", () => {
 
   test("aborts a pre-commit workspace write failure without publishing either surface", async () => {
     let failNextWorkspaceWrite = false;
-    const recoveringRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "recovering-workspaces.json"),
-      createTestLogger(),
-      {
-        writeRecords: async (filePath, records) => {
+    const recoveringRegistry = createTestWorkspaceRegistry({
+      paseoHome: join(paseoHome, "recovering"),
+      database: interceptDatabase(openTestWorkspaceDatabase(), {
+        beforeWrite: () => {
           if (failNextWorkspaceWrite) {
             failNextWorkspaceWrite = false;
             throw new Error("one interrupted write");
           }
-          await writeJsonFileAtomic(filePath, records);
         },
-      },
-    );
+      }),
+    });
     await recoveringRegistry.upsert(
       createPersistedWorkspaceRecord({
         workspaceId: "wks_recovering",
@@ -730,10 +753,7 @@ describe("workspace labels", () => {
     expect(workspacePublications).toEqual([]);
     expect(catalogPublications).toEqual([]);
 
-    const restartedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    const restartedRegistry = createTestWorkspaceRegistry({ paseoHome, database });
     const restarted = createWorkspaceLabelService({
       paseoHome: join(paseoHome, "commit-marker"),
       workspaceRegistry: restartedRegistry,
@@ -772,10 +792,7 @@ describe("workspace labels", () => {
     expect(workspacePublications).toEqual([]);
     expect(catalogPublications).toEqual([]);
 
-    const restartedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    const restartedRegistry = createTestWorkspaceRegistry({ paseoHome, database });
     const restarted = createWorkspaceLabelService({
       paseoHome: join(paseoHome, "prepared-write"),
       workspaceRegistry: restartedRegistry,
@@ -823,10 +840,7 @@ describe("workspace labels", () => {
     await registry.archive("wks_one", archivedAt);
     expect(workspacePublications).toHaveLength(1);
 
-    const restartedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    const restartedRegistry = createTestWorkspaceRegistry({ paseoHome, database });
     const restarted = createWorkspaceLabelService({
       paseoHome: join(paseoHome, "prepared-lost-ack"),
       workspaceRegistry: restartedRegistry,
@@ -881,10 +895,7 @@ describe("workspace labels", () => {
     loseCatalogAcknowledgement = false;
     const archivedAt = "2099-01-02T00:00:00.000Z";
     await registry.archive("wks_one", archivedAt);
-    const restartedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    const restartedRegistry = createTestWorkspaceRegistry({ paseoHome, database });
     const restarted = createWorkspaceLabelService({
       paseoHome: join(paseoHome, "catalog-lost-ack"),
       workspaceRegistry: restartedRegistry,
@@ -902,19 +913,19 @@ describe("workspace labels", () => {
 
   test("rolls back a durable workspace write whose acknowledgement is lost before allowing later writes", async () => {
     let loseWorkspaceAcknowledgement = false;
-    const lostAckRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "lost-ack-workspaces.json"),
-      createTestLogger(),
-      {
-        writeRecords: async (filePath, records) => {
-          await writeJsonFileAtomic(filePath, records);
+    const home = join(paseoHome, "workspace-lost-ack");
+    const lostAckDatabase = openTestWorkspaceDatabase();
+    const lostAckRegistry = createTestWorkspaceRegistry({
+      paseoHome: home,
+      database: interceptDatabase(lostAckDatabase, {
+        afterWrite: () => {
           if (loseWorkspaceAcknowledgement) {
             loseWorkspaceAcknowledgement = false;
             throw new Error("lost workspace acknowledgement");
           }
         },
-      },
-    );
+      }),
+    });
     await lostAckRegistry.upsert(
       createPersistedWorkspaceRecord({
         workspaceId: "wks_lost_ack",
@@ -927,7 +938,7 @@ describe("workspace labels", () => {
       }),
     );
     const workspaceLabels = createWorkspaceLabelService({
-      paseoHome: join(paseoHome, "workspace-lost-ack"),
+      paseoHome: home,
       workspaceRegistry: lostAckRegistry,
     });
     await workspaceLabels.setAssignment({
@@ -955,12 +966,12 @@ describe("workspace labels", () => {
 
     const archivedAt = "2099-01-03T00:00:00.000Z";
     await lostAckRegistry.archive("wks_lost_ack", archivedAt);
-    const restartedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "lost-ack-workspaces.json"),
-      createTestLogger(),
-    );
+    const restartedRegistry = createTestWorkspaceRegistry({
+      paseoHome: home,
+      database: lostAckDatabase,
+    });
     const restarted = createWorkspaceLabelService({
-      paseoHome: join(paseoHome, "workspace-lost-ack"),
+      paseoHome: home,
       workspaceRegistry: restartedRegistry,
     });
     await restarted.initialize();
@@ -1015,10 +1026,7 @@ describe("workspace labels", () => {
     expect(workspacePublications).toEqual([]);
     expect(catalogPublications).toEqual([]);
 
-    const restartedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    const restartedRegistry = createTestWorkspaceRegistry({ paseoHome, database });
     const restarted = createWorkspaceLabelService({
       paseoHome: join(paseoHome, "uncertain-commit-marker"),
       workspaceRegistry: restartedRegistry,
@@ -1059,10 +1067,7 @@ describe("workspace labels", () => {
     ).rejects.toMatchObject({ code: "workspace_label_storage_uncertain" });
     expect((await registry.get("wks_one"))?.labels).toEqual(["Urgent"]);
 
-    const restartedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    const restartedRegistry = createTestWorkspaceRegistry({ paseoHome, database });
     const restarted = createWorkspaceLabelService({
       paseoHome: join(paseoHome, "prepared-cleanup"),
       workspaceRegistry: restartedRegistry,
@@ -1098,10 +1103,7 @@ describe("workspace labels", () => {
     const archivedAt = "2099-01-01T00:00:00.000Z";
     await registry.archive("wks_one", archivedAt);
 
-    const restartedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    const restartedRegistry = createTestWorkspaceRegistry({ paseoHome, database });
     const restarted = createWorkspaceLabelService({
       paseoHome: join(paseoHome, "committed-cleanup"),
       workspaceRegistry: restartedRegistry,
@@ -1119,10 +1121,7 @@ describe("workspace labels", () => {
       { name: "Priority", color: "red" },
     ]);
 
-    const repeatedRegistry = new FileBackedWorkspaceRegistry(
-      join(paseoHome, "projects", "workspaces.json"),
-      createTestLogger(),
-    );
+    const repeatedRegistry = createTestWorkspaceRegistry({ paseoHome, database });
     const repeated = createWorkspaceLabelService({
       paseoHome: join(paseoHome, "committed-cleanup"),
       workspaceRegistry: repeatedRegistry,

@@ -1,7 +1,7 @@
 import { Parser } from "htmlparser2";
-import { fromMarkdown } from "mdast-util-from-markdown";
+import { fromMarkdown, type Options } from "mdast-util-from-markdown";
 import { decodeString } from "micromark-util-decode-string";
-import type { Nodes } from "mdast";
+import type { Nodes, Root } from "mdast";
 import {
   checkFenceContainerExit,
   classifyBlockLine,
@@ -27,6 +27,11 @@ const HTML = new RegExp(
   String.raw`(?<!\\)(?:<!--[\s\S]*?-->|<code\b[^>]*>[\s\S]*?<\/code\s*>|<summary\b[^>]*>[\s\S]*?<\/summary\s*>|${TAG})`,
   "gi",
 );
+// Every rewrite below is a match of `HTML`, so a source without one of these openers is unchanged.
+const MAY_CONTAIN_HTML = /<(?:!--|\/?[A-Za-z])/;
+/** A named, decimal or hexadecimal character reference, as regex source. */
+export const CHARACTER_REFERENCE = String.raw`&(?:#(?:[xX][\da-fA-F]+|\d+)|[a-zA-Z][a-zA-Z\d]+);`;
+const CHARACTER_REFERENCES = new RegExp(CHARACTER_REFERENCE, "g");
 const PAIRED_TAG = /<(code|summary)\b[^>]*>[\s\S]*?<\/\1\s*>/iy;
 const SUMMARY_TAG_RE = /^<summary\b[^>]*>([\s\S]*?)<\/summary\s*>$/i;
 const CODE_TAG_RE = /^<code\b[^>]*>([\s\S]*?)<\/code\s*>$/i;
@@ -36,7 +41,6 @@ const CLOSING_TAG_NAME_STICKY = /([\w-]+)/y;
 const NEXT_TD_TH = /<t[dh]\b/iy;
 const BR_TAG_RE = /<br/i;
 const CODE_OPEN_RE = /^<code\b/i;
-const HTML_ENTITY_RE = /&(?:#(?:[xX][\da-fA-F]+|\d+)|[a-zA-Z][a-zA-Z\d]+);/g;
 const ALT_ESCAPE_RE = /[[\]\\]/g;
 const URL_ESCAPE_RE = /[<>\r\n]/g;
 const NON_NEWLINE_RE = /[^\n]/g;
@@ -1155,20 +1159,28 @@ function scanCodeRangesFast(source: string): { start: number; end: number }[] | 
   return ranges;
 }
 
-function findHtmlRangesFallback(source: string): { start: number; end: number }[] {
+export type ParseMarkdown = (source: string, options?: Options) => Root;
+
+function findHtmlRangesFallback(
+  source: string,
+  parse: ParseMarkdown,
+): { start: number; end: number }[] {
   const htmlRanges: { start: number; end: number }[] = [];
   function findHtml(node: Nodes) {
     if (node.type === "html" && node.position) {
       htmlRanges.push({ start: node.position.start.offset!, end: node.position.end.offset! });
     } else if ("children" in node) node.children.forEach(findHtml);
   }
-  findHtml(fromMarkdown(source));
+  findHtml(parse(source));
   return htmlRanges;
 }
 
-function findCodeRangesFallback(source: string): { start: number; end: number }[] {
+function findCodeRangesFallback(
+  source: string,
+  parse: ParseMarkdown,
+): { start: number; end: number }[] {
   const codeRanges: { start: number; end: number }[] = [];
-  const tree = fromMarkdown(source, {
+  const tree = parse(source, {
     extensions: [{ disable: { null: ["htmlFlow", "htmlText"] } }],
   });
   function protectCode(node: Nodes) {
@@ -1182,19 +1194,19 @@ function findCodeRangesFallback(source: string): { start: number; end: number }[
   return codeRanges;
 }
 
-function convertSpecialTag(raw: string, second: number): string | null {
+function convertSpecialTag(raw: string, second: number, parse: ParseMarkdown): string | null {
   if (second === 33 && raw.startsWith("<!--")) return "";
   if (second === 115 || second === 83) {
     const summary = SUMMARY_TAG_RE.exec(raw);
     if (summary) {
-      const title = normalizeMarkdownHtml(summary[1]).trim();
+      const title = normalizeMarkdownHtml(summary[1], parse).trim();
       // Single-line trimmed markdown always produces a single block spanning [0, title.length].
       if (!title.includes("\n") && !title.includes("\r")) {
         return `**${title}**\n\n`;
       }
       // A summary is one bold paragraph, even when its HTML title uses headings
       // or several block wrappers. Slice AST blocks so inline code stays literal.
-      const inline = fromMarkdown(title)
+      const inline = parse(title)
         .children.map(({ position }) => title.slice(position!.start.offset!, position!.end.offset!))
         .join(" ");
       return `**${inline}**\n\n`;
@@ -1203,7 +1215,7 @@ function convertSpecialTag(raw: string, second: number): string | null {
   if (second === 99 || second === 67) {
     const code = CODE_TAG_RE.exec(raw);
     if (code) {
-      return inlineCode(code[1].replace(HTML_ENTITY_RE, (entity) => decodeString(entity)));
+      return inlineCode(code[1].replace(CHARACTER_REFERENCES, (entity) => decodeString(entity)));
     }
   }
   return null;
@@ -1233,12 +1245,12 @@ function resolvePairedEnd(source: string, rangeStart: number, rangeEnd: number):
 }
 
 /** Convert comment HTML to Markdown while preserving the original spelling of code. */
-export function normalizeMarkdownHtml(source: string): string {
-  if (!source.includes("<")) return source;
-  const htmlRanges = scanHtmlRangesFast(source) ?? findHtmlRangesFallback(source);
+export function normalizeMarkdownHtml(source: string, parse: ParseMarkdown = fromMarkdown): string {
+  if (!MAY_CONTAIN_HTML.test(source)) return source;
+  const htmlRanges = scanHtmlRangesFast(source) ?? findHtmlRangesFallback(source, parse);
   if (htmlRanges.length === 0) return source;
   // Disable HTML parsing so code inside <details> remains visible to the Markdown parser.
-  const codeRanges = scanCodeRangesFast(source) ?? findCodeRangesFallback(source);
+  const codeRanges = scanCodeRangesFast(source) ?? findCodeRangesFallback(source, parse);
   const mathRanges = scanMarkdownMath(source);
   const protectedRanges = mergeRanges(codeRanges, mathRanges);
   // Only `<br>` reads these, so a source without one skips the extra parse.
@@ -1264,7 +1276,7 @@ export function normalizeMarkdownHtml(source: string): string {
       return raw;
     }
     const second = raw.charCodeAt(1);
-    const special = convertSpecialTag(raw, second);
+    const special = convertSpecialTag(raw, second, parse);
     if (special !== null) return special;
     const closing = second === 47;
     const name = TAG_NAME_RE.exec(raw)?.[1].toLowerCase() ?? "";

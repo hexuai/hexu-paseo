@@ -1,4 +1,5 @@
 import { open } from "node:fs/promises";
+import { isRecord } from "./record.js";
 import { getUserMessageText, type PiCapturedUserMessageEntry } from "./history-mapper.js";
 import type { PiAgentMessage } from "./rpc-types.js";
 
@@ -27,12 +28,8 @@ interface PiMessageTreeNode extends PiTreeNode {
   entry: PiRecord;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function parseRecord(raw: unknown): PiRecord {
-  if (!isPlainObject(raw)) throw new Error("Invalid Pi transcript record");
+  if (!isRecord(raw)) throw new Error("Invalid Pi transcript record");
   if (typeof raw.type !== "string") throw new Error("Invalid Pi transcript record");
   if (raw.id !== undefined && typeof raw.id !== "string") {
     throw new Error("Invalid Pi transcript record");
@@ -44,7 +41,7 @@ function parseRecord(raw: unknown): PiRecord {
 }
 
 function isTextBlock(value: unknown): boolean {
-  return isPlainObject(value) && value.type === "text" && typeof value.text === "string";
+  return isRecord(value) && value.type === "text" && typeof value.text === "string";
 }
 
 function isUserContent(value: unknown): boolean {
@@ -52,7 +49,7 @@ function isUserContent(value: unknown): boolean {
   if (!Array.isArray(value)) return false;
   for (let i = 0; i < value.length; i++) {
     const block = value[i];
-    if (!isPlainObject(block)) return false;
+    if (!isRecord(block)) return false;
     const type = block.type;
     if (type === "text") {
       if (typeof block.text !== "string") return false;
@@ -69,7 +66,7 @@ function isAssistantContent(value: unknown): boolean {
   if (!Array.isArray(value)) return false;
   for (let i = 0; i < value.length; i++) {
     const block = value[i];
-    if (!isPlainObject(block)) return false;
+    if (!isRecord(block)) return false;
     const type = block.type;
     if (type === "text") {
       if (typeof block.text !== "string") return false;
@@ -111,9 +108,9 @@ function isBashExecutionMessage(raw: Record<string, unknown>): boolean {
   return (
     typeof raw.command === "string" &&
     (raw.output === undefined || typeof raw.output === "string") &&
-    (raw.exitCode === undefined || raw.exitCode === null || typeof raw.exitCode === "number") &&
+    (raw.exitCode === undefined || raw.exitCode === null || Number.isFinite(raw.exitCode)) &&
     (raw.cancelled === undefined || typeof raw.cancelled === "boolean") &&
-    typeof raw.timestamp === "number"
+    Number.isFinite(raw.timestamp)
   );
 }
 
@@ -127,7 +124,7 @@ function isSystemContent(content: unknown): boolean {
 }
 
 function parseMessage(raw: unknown): PiAgentMessage | null {
-  if (!isPlainObject(raw)) throw new Error("Invalid Pi transcript message");
+  if (!isRecord(raw)) throw new Error("Invalid Pi transcript message");
   switch (raw.role) {
     case "user":
       if (!isUserContent(raw.content)) throw new Error("Invalid Pi transcript user message");

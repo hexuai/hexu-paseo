@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { pluginExecutionApprovals } from "./execution-approval";
 import { pluginRegistry as registry } from "./registry";
+import { catalogFixture } from "./catalog-fixture";
 
 const audio = { play: async () => 0 };
 
@@ -27,7 +28,7 @@ const pluginRegistry = {
   removeHost: registry.removeHost.bind(registry),
   installCatalog(
     serverId: string,
-    catalog: Parameters<typeof registry.installCatalog>[1],
+    catalog: Omit<Parameters<typeof registry.installCatalog>[1][number], "clientBundleHash">[],
     options: { replacePluginId?: string; client?: DaemonClient } = {},
   ) {
     for (const entry of catalog) {
@@ -35,7 +36,9 @@ const pluginRegistry = {
     }
     return registry.installCatalog(
       serverId,
-      catalog.map((entry) => ({ ...entry, requirements: { paseo: `>=${appPackage.version}` } })),
+      catalog.map((entry) =>
+        catalogFixture({ ...entry, requirements: { paseo: `>=${appPackage.version}` } }),
+      ),
       { client: daemonClient, ...options, audio },
     );
   },
@@ -413,9 +416,24 @@ describe("PluginRegistry", () => {
     const bundleA = trackedBundle("dup-a");
     const bundleB = trackedBundle("dup-b");
     const bundleC = trackedBundle("dup-c");
+    const validReq = { paseo: `>=${appPackage.version}` };
+    const installDup = (entries: Array<{ id: string; clientBundle: string }>) => {
+      for (const entry of entries) {
+        pluginExecutionApprovals.setDecision("host-a", entry.id, "approved");
+      }
+      registry.installCatalog(
+        "host-a",
+        entries.map((entry) => ({
+          ...entry,
+          clientBundleHash: `${entry.id}-hash`,
+          requirements: validReq,
+        })),
+        { client: daemonClient, audio },
+      );
+    };
 
     // Duplicate IDs with different bundles: both preserved on reconnect.
-    pluginRegistry.installCatalog("host-a", [
+    installDup([
       { id: "dup", clientBundle: bundleA },
       { id: "dup", clientBundle: bundleB },
     ]);
@@ -423,7 +441,7 @@ describe("PluginRegistry", () => {
     expect(initial).toHaveLength(2);
     const [firstA, firstB] = initial;
 
-    pluginRegistry.installCatalog("host-a", [
+    installDup([
       { id: "dup", clientBundle: bundleA },
       { id: "dup", clientBundle: bundleB },
     ]);
@@ -433,7 +451,7 @@ describe("PluginRegistry", () => {
     expect(Reflect.get(globalThis, "__disposalOrder")).toBeUndefined();
 
     // Replace only the first bundle while keeping the second bundle: only dup-a is disposed.
-    pluginRegistry.installCatalog("host-a", [
+    installDup([
       { id: "dup", clientBundle: bundleC },
       { id: "dup", clientBundle: bundleB },
     ]);
@@ -444,14 +462,14 @@ describe("PluginRegistry", () => {
 
     // Duplicate IDs with identical bundles: matches first previous entry (.find semantics).
     Reflect.deleteProperty(globalThis, "__disposalOrder");
-    pluginRegistry.installCatalog("host-a", [
+    installDup([
       { id: "same", clientBundle: bundleA },
       { id: "same", clientBundle: bundleA },
     ]);
     const [sameFirst, sameSecond] = pluginRegistry.getSnapshot();
     expect(sameFirst?.queryClient).not.toBe(sameSecond?.queryClient);
 
-    pluginRegistry.installCatalog("host-a", [
+    installDup([
       { id: "same", clientBundle: bundleA },
       { id: "same", clientBundle: bundleA },
     ]);
@@ -474,10 +492,14 @@ describe("PluginRegistry", () => {
     registry.installCatalog(
       "host-a",
       [
-        { id: "req-plugin", clientBundle: bundleV1, requirements: validReq },
-        { id: "blocked-plugin", clientBundle: bundleV1, requirements: validReq },
-        { id: "bad-plugin", clientBundle: "throw new Error('boom')", requirements: validReq },
-        { id: "empty-plugin", clientBundle: "", requirements: validReq },
+        catalogFixture({ id: "req-plugin", clientBundle: bundleV1, requirements: validReq }),
+        catalogFixture({ id: "blocked-plugin", clientBundle: bundleV1, requirements: validReq }),
+        catalogFixture({
+          id: "bad-plugin",
+          clientBundle: "throw new Error('boom')",
+          requirements: validReq,
+        }),
+        catalogFixture({ id: "empty-plugin", clientBundle: "", requirements: validReq }),
       ],
       { client: daemonClient, audio },
     );
@@ -491,7 +513,7 @@ describe("PluginRegistry", () => {
     // and removing bad-plugin clears its stale evaluation error.
     registry.installCatalog(
       "host-a",
-      [{ id: "req-plugin", clientBundle: bundleV1, requirements: altValidReq }],
+      [catalogFixture({ id: "req-plugin", clientBundle: bundleV1, requirements: altValidReq })],
       { client: daemonClient, audio },
     );
 

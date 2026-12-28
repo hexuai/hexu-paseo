@@ -1,3 +1,5 @@
+import { promptMatchRanges } from "@/rich-text";
+
 const BLOCK_TAGS = new Set(["p", "pre", "li", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"]);
 const IGNORED_TAGS = new Set(["annotation", "annotation-xml", "button", "svg", "script", "style"]);
 
@@ -129,19 +131,12 @@ function collectContentTextGroups(
   }
 }
 
-function renderedTextGroups(row: HTMLElement): Text[][] {
-  const groups: Text[][] = [];
+/** The elements of a row whose text is searched, each on its own. */
+function searchedElements(row: HTMLElement): Iterable<HTMLElement> {
   // A plugin renderer owns the DOM of the message it replaced and sets no markers, so the
-  // whole row is searched and each div (a React Native View or Text) bounds a match.
-  const pluginRow = row.dataset.pluginRow === "true";
-  const blocks = pluginRow ? PLUGIN_BLOCKS : BLOCKS;
-  const contents = pluginRow
-    ? [row]
-    : row.querySelectorAll<HTMLElement>('[data-message-text="true"]');
-  for (const content of contents) {
-    collectContentTextGroups(content, pluginRow, blocks, groups);
-  }
-  return groups;
+  // whole row is searched.
+  if (row.dataset.pluginRow === "true") return [row];
+  return row.querySelectorAll<HTMLElement>('[data-message-text="true"]');
 }
 
 function advanceZeroLengthIndex(pattern: RegExp, text: string, totalLength: number): boolean {
@@ -205,9 +200,22 @@ export function findRenderedMatches(
 ): Range[] {
   const pattern = compiledPattern ?? searchPatternForQuery(query);
   if (!pattern) return [];
+  const pluginRow = row.dataset.pluginRow === "true";
+  const blocks = pluginRow ? PLUGIN_BLOCKS : BLOCKS;
   const ranges: Range[] = [];
-  for (const texts of renderedTextGroups(row)) {
-    collectGroupMatches(texts, pattern, ranges);
+  for (const content of searchedElements(row)) {
+    pattern.lastIndex = 0;
+    // A sent prompt shortens what it names, so it is searched as written.
+    const promptRanges = promptMatchRanges(content, pattern);
+    if (promptRanges !== null) {
+      for (let i = 0; i < promptRanges.length; i++) ranges.push(promptRanges[i]!);
+      continue;
+    }
+    const groups: Text[][] = [];
+    collectContentTextGroups(content, pluginRow, blocks, groups);
+    for (const texts of groups) {
+      collectGroupMatches(texts, pattern, ranges);
+    }
   }
   return ranges;
 }

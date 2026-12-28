@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { DaemonClient, FetchAgentsEntry } from "@getpaseo/client/internal/daemon-client";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import {
@@ -59,11 +59,74 @@ function entry(agent: AgentSnapshotPayload): FetchAgentsEntry {
   };
 }
 
+class CountingWorkspaces extends Map<string, WorkspaceDescriptor> {
+  reads = 0;
+
+  override *entries(): MapIterator<[string, WorkspaceDescriptor]> {
+    for (const row of super.entries()) {
+      this.reads++;
+      yield row;
+    }
+  }
+
+  override [Symbol.iterator]() {
+    return this.entries();
+  }
+
+  override *values(): MapIterator<WorkspaceDescriptor> {
+    for (const [, workspace] of this) yield workspace;
+  }
+
+  override *keys(): MapIterator<string> {
+    for (const [id] of this) yield id;
+  }
+
+  override forEach(
+    callback: (value: WorkspaceDescriptor, key: string, map: this) => void,
+    thisArg?: unknown,
+  ) {
+    for (const [id, workspace] of this) callback.call(thisArg, workspace, id, this);
+  }
+}
+
+function seedCountingWorkspaces(serverId: string): CountingWorkspaces {
+  const workspaces = new CountingWorkspaces();
+  for (const id of ["matching", "later"]) {
+    workspaces.set(id, {
+      id,
+      name: id,
+      workspaceDirectory: "/repo",
+      workspaceKind: "worktree",
+      projectId: "project",
+      projectDisplayName: "project",
+      projectRootPath: "/repo",
+      projectKind: "git",
+      createdAt: null,
+      lastUserMessageAt: null,
+      status: "done",
+      statusEnteredAt: null,
+      archivingAt: null,
+      diffStat: null,
+      scripts: [],
+    });
+  }
+  // setWorkspaces copies entries into a plain Map, so seed the counting fixture directly.
+  useSessionStore.setState(({ sessions }) => ({
+    sessions: { ...sessions, [serverId]: { ...sessions[serverId]!, workspaces } },
+  }));
+  return workspaces;
+}
+
 describe("AgentDirectoryReplica", () => {
-  it.each([true, false])(
-    "only scans workspaces when a legacy daemon omits the ID (%s)",
-    (modern) => {
-      const serverId = `agent-replica-workspace-fallback-${modern}`;
+  it.each([
+    { scenario: "explicit ID", modern: false, explicit: "given", expected: "given", reads: 0 },
+    { scenario: "known ID", modern: false, previous: "known", expected: "known", reads: 0 },
+    { scenario: "modern daemon", modern: true, expected: undefined, reads: 0 },
+    { scenario: "legacy first match", modern: false, expected: "matching", reads: 1 },
+  ])(
+    "reads $reads workspace entries for $scenario",
+    ({ scenario, modern, explicit, previous, expected, reads }) => {
+      const serverId = `agent-replica-workspace-fallback-${scenario}`;
       const store = useSessionStore.getState();
       store.initializeSession(serverId, null);
       try {
@@ -73,29 +136,21 @@ describe("AgentDirectoryReplica", () => {
           version: "test",
           features: { workspaceMultiplicity: modern },
         });
-        store.setWorkspaces(
-          serverId,
-          new Map([
-            ["matching", { id: "matching", workspaceDirectory: "/repo" } as WorkspaceDescriptor],
-            ["later", { id: "later", workspaceDirectory: "/repo" } as WorkspaceDescriptor],
-          ]),
-        );
-        const workspaces = useSessionStore.getState().getSession(serverId)!.workspaces;
-        const iterator = workspaces.values();
-        const next = vi.spyOn(iterator, "next");
-        const values = vi.spyOn(workspaces, "values").mockReturnValue(iterator);
+        const workspaces = seedCountingWorkspaces(serverId);
         const replica = new AgentDirectoryReplica(serverId, () => undefined);
-        replica.applyDelta({ kind: "upsert", ...entry(payload("Without workspace ID")) });
-        expect(values).toHaveBeenCalledTimes(modern ? 0 : 1);
-        expect(replica.snapshot().get("agent")?.workspaceId).toBe(modern ? undefined : "matching");
-
+        if (previous) {
+          replica.applyDelta({
+            kind: "upsert",
+            ...entry({ ...payload("Initial"), workspaceId: previous }),
+          });
+          workspaces.reads = 0;
+        }
         replica.applyDelta({
           kind: "upsert",
-          ...entry({ ...payload("Explicit workspace ID"), id: "explicit", workspaceId: "given" }),
+          ...entry({ ...payload("Update"), workspaceId: explicit }),
         });
-        expect(values).toHaveBeenCalledTimes(modern ? 0 : 1);
-        expect(replica.snapshot().get("explicit")?.workspaceId).toBe("given");
-        expect(next).toHaveBeenCalledTimes(modern ? 0 : 1);
+        expect(workspaces.reads).toBe(reads);
+        expect(replica.snapshot().get("agent")?.workspaceId).toBe(expected);
       } finally {
         store.clearSession(serverId);
       }

@@ -847,8 +847,6 @@ interface HighlightCacheEntry {
   weight: number;
 }
 
-const parserIds = new Map<object, number>();
-let nextParserId = 1;
 const highlightCache = new Map<string, HighlightCacheEntry>();
 let highlightCacheTotalChars = 0;
 
@@ -858,14 +856,9 @@ function getHighlightCacheKey(
   content: string,
 ): string | null {
   if (content.length > HIGHLIGHT_CACHE_MAX_CONTENT_CHARS) return null;
-  const parser = highlight.getParserForFile(path);
-  if (!parser) return null;
-  let id = parserIds.get(parser);
-  if (id === undefined) {
-    id = nextParserId++;
-    parserIds.set(parser, id);
-  }
-  return `${id}\0${content}`;
+  if (!highlight.isLanguageSupported(path)) return null;
+  const basename = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+  return `${basename}\0${content}`;
 }
 
 function getCachedHighlight(key: string): HighlightToken[][] | null {

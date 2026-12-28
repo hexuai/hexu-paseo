@@ -2,12 +2,11 @@ import { homedir } from "node:os";
 import { dirname, resolve, sep } from "node:path";
 
 import type { PersistedWorkspaceRecord, WorkspaceRegistry } from "./workspace-registry.js";
-
 export async function resolveRegisteredWorkspaceIdForPath(
   registry: WorkspaceRegistry,
   cwd: string,
 ): Promise<string | null> {
-  if (!registry.listAtPath) return resolveWorkspaceIdForPath(cwd, await registry.listAll());
+  if (!registry.listAtPath) return findWorkspaceIdForPath(registry, cwd);
   const exactPath = resolve(cwd);
   const exact = await registry.listAtPath(exactPath);
   const match = exact.find((workspace) => !workspace.archivedAt) ?? exact[0];
@@ -65,4 +64,17 @@ export function resolveWorkspaceIdForPath(
     bestMatchId = workspace.workspaceId;
   }
   return archivedExactId ?? bestMatchId;
+}
+
+/** The same resolution, reading only the records that can decide it. */
+export async function findWorkspaceIdForPath(
+  registry: Pick<WorkspaceRegistry, "listActive" | "listByDirectories">,
+  cwd: string,
+): Promise<string | null> {
+  // Archived workspaces only count on an exact match; any active one can enclose the path.
+  const [active, atDirectory] = await Promise.all([
+    registry.listActive(),
+    registry.listByDirectories([resolve(cwd)]),
+  ]);
+  return resolveWorkspaceIdForPath(cwd, [...active, ...atDirectory]);
 }

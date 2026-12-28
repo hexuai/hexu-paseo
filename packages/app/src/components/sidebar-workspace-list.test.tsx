@@ -21,17 +21,11 @@ vi.hoisted(() => {
   (globalThis as unknown as { __DEV__: boolean }).__DEV__ = false;
 });
 
-const pathnameState = vi.hoisted(() => ({
-  value: "/",
-}));
-
-vi.mock("expo-router", () => ({
-  router: {
-    dismissTo: vi.fn(),
-  },
-  useLocalSearchParams: () => ({}),
-  usePathname: () => pathnameState.value,
-}));
+import {
+  createMemoryRouteLocationStore,
+  RouteLocationProvider,
+  type MemoryRouteLocationStore,
+} from "@/navigation/route-location";
 
 import {
   createSidebarWorkspaceEntry,
@@ -315,12 +309,15 @@ function updateControllerSnapshot(
   ).updateSnapshot(patch);
 }
 
-async function renderProbe(counts: RenderCounts): Promise<{ root: Root; container: HTMLElement }> {
+async function renderProbe(
+  counts: RenderCounts,
+  routeStore: MemoryRouteLocationStore,
+): Promise<{ root: Root; container: HTMLElement }> {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
   await act(async () => {
-    renderSidebarFrame(root, counts);
+    renderSidebarFrame(root, counts, routeStore);
   });
   resetCounts(counts);
   return { root, container };
@@ -328,10 +325,16 @@ async function renderProbe(counts: RenderCounts): Promise<{ root: Root; containe
 
 const queryClient = new QueryClient();
 
-function renderSidebarFrame(root: Root, counts: RenderCounts) {
+function renderSidebarFrame(
+  root: Root,
+  counts: RenderCounts,
+  routeStore: MemoryRouteLocationStore,
+) {
   root.render(
     <QueryClientProvider client={queryClient}>
-      <SidebarFrameProbe counts={counts} />
+      <RouteLocationProvider store={routeStore}>
+        <SidebarFrameProbe counts={counts} />
+      </RouteLocationProvider>
     </QueryClientProvider>,
   );
 }
@@ -339,8 +342,10 @@ function renderSidebarFrame(root: Root, counts: RenderCounts) {
 describe("sidebar workspace render isolation", () => {
   let root: Root | null = null;
   let container: HTMLElement | null = null;
+  let routeStore: MemoryRouteLocationStore;
 
   beforeEach(async () => {
+    routeStore = createMemoryRouteLocationStore("/");
     initializeSidebarState(createWorkspaces());
   });
 
@@ -354,7 +359,6 @@ describe("sidebar workspace render isolation", () => {
     container?.remove();
     container = null;
     act(() => {
-      pathnameState.value = "/";
       setHostProfiles([]);
       useSessionStore.getState().clearSession(SERVER_ID);
       useSidebarOrderStore.setState({
@@ -371,7 +375,7 @@ describe("sidebar workspace render isolation", () => {
       projectSelection: {},
       rowSelection: {},
     };
-    ({ root, container } = await renderProbe(counts));
+    ({ root, container } = await renderProbe(counts, routeStore));
 
     act(() => {
       useSessionStore.getState().mergeWorkspaces(SERVER_ID, [
@@ -395,7 +399,7 @@ describe("sidebar workspace render isolation", () => {
       projectSelection: {},
       rowSelection: {},
     };
-    ({ root, container } = await renderProbe(counts));
+    ({ root, container } = await renderProbe(counts, routeStore));
 
     act(() => {
       const probeByConnectionId = getHostController().getSnapshot().probeByConnectionId;
@@ -422,19 +426,14 @@ describe("sidebar workspace render isolation", () => {
       rowSelection: {},
     };
 
-    act(() => {
-      pathnameState.value = `/h/${SERVER_ID}/workspace/a-one`;
-    });
-    ({ root, container } = await renderProbe(counts));
+    routeStore.setPathname(`/h/${SERVER_ID}/workspace/a-one`);
+    ({ root, container } = await renderProbe(counts, routeStore));
 
     act(() => {
-      pathnameState.value = `/h/${SERVER_ID}/workspace/b-two`;
-      if (root) {
-        renderSidebarFrame(root, counts);
-      }
+      routeStore.setPathname(`/h/${SERVER_ID}/workspace/b-two`);
     });
 
-    expect(counts.frame).toBe(1);
+    expect(counts.frame).toBe(0);
     expect(counts.projectSelection).toEqual({
       [createProjectViewKey({ kind: "equivalence", projectKey: "project-a" })]: 1,
       [createProjectViewKey({ kind: "equivalence", projectKey: "project-b" })]: 1,
