@@ -143,6 +143,9 @@ export interface TimelineSearchResult {
 }
 
 const DEFAULT_WALK_BATCH_SIZE = 200;
+// Building a page's mask costs more than reading the page, so one search builds only this many and
+// later searches continue where it stopped.
+const MASKS_PER_SEARCH = 64;
 
 export class TimelineRewindPendingError extends Error {
   constructor(readonly intent: TimelineRewindIntent) {
@@ -561,10 +564,19 @@ export class AgentTimeline {
     signal?.throwIfAborted();
     const head = await this.run(scope, () => this.requireHead(scope));
     const filter = compileSearchPageFilter(query);
+    let masks = 0;
     const readPage = (afterSeq: number, throughSeq: number) =>
       this.run(scope, async () => {
         assertSameHistoryHead(await this.requireHead(scope), head);
-        return this.backendFor(scope).searchRows(scope, afterSeq, throughSeq, filter);
+        const page = await this.backendFor(scope).searchRows(
+          scope,
+          afterSeq,
+          throughSeq,
+          filter,
+          masks < MASKS_PER_SEARCH,
+        );
+        if (page.masked) masks++;
+        return page;
       });
     try {
       const batches = readSearchBatches(readPage, Number.MAX_SAFE_INTEGER, cursor, signal);

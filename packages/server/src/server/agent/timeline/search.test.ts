@@ -355,6 +355,21 @@ describe("indexed timeline search", () => {
     expect(after.read((sql) => sql.all("SELECT 1 FROM timeline_search_pages"))).toEqual([]);
   });
 
+  it("spreads mask building over searches, so the first stays cheap", async () => {
+    const { sqlite, masks } = createBackends();
+    sqlite.create(scope, {
+      epoch: "e",
+      entries: Array.from({ length: 70 * 512 }, (_, index) => ({
+        item: { type: "user_message" as const, text: `plain ${index}` },
+      })),
+    });
+    const timeline = new AgentTimeline(sqlite);
+    await timeline.search(scope, { query: "absentword" });
+    expect(masks()).toBe(64);
+    await timeline.search(scope, { query: "absentword" });
+    expect(masks()).toBe(70);
+  }, 60_000);
+
   it("stops when the caller gives up", async () => {
     const { sqlite } = createBackends();
     sqlite.create(scope, {

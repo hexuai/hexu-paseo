@@ -797,6 +797,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     afterSeq: number,
     throughSeq: number,
     filter?: SearchPageFilter,
+    mayMask = true,
   ): TimelineSearchPage {
     const result = this.database.read((sql) => {
       const record = requireScope(sql, scope);
@@ -858,7 +859,8 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
           ));
       return { page, cache: aligned ? record : undefined };
     });
-    if (result.cache) {
+    let masked = false;
+    if (result.cache && mayMask) {
       const { id, epoch } = result.cache;
       const { rows, endSeq } = result.page;
       const bits = buildSearchPageFilter(rows);
@@ -874,13 +876,14 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
             epoch,
           );
         });
+        masked = true;
       } catch {
         // A read can still succeed when SQLite cannot write the optional index.
         this.searchIndexWritable = false;
       }
     }
     const { rows, endSeq } = result.page;
-    return { rows, endSeq };
+    return masked ? { rows, endSeq, masked } : { rows, endSeq };
   }
 
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {

@@ -258,8 +258,9 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
     afterSeq: number,
     throughSeq: number,
     filter?: SearchPageFilter,
+    mayMask?: boolean,
   ): Promise<TimelineSearchPage> {
-    return this.defer(() => this.inner.searchRows(scope, afterSeq, throughSeq, filter));
+    return this.defer(() => this.inner.searchRows(scope, afterSeq, throughSeq, filter, mayMask));
   }
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
     return this.defer(() => this.inner.readRows(scope));

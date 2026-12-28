@@ -45,6 +45,8 @@ export function toTimelineSearchRow(
 export interface TimelineSearchPage {
   rows: TimelineSearchRow[];
   endSeq: number;
+  /** Set when this read built and stored the page's mask. */
+  masked?: boolean;
 }
 
 export interface TimelineSeqRange {
