@@ -155,6 +155,75 @@ class CountingDatabase implements DaemonDatabase {
   }
 }
 
+describe("SQLite timeline text reads for a batch of rows", () => {
+  /** Streamed, split, truncated, rewound and non-text rows on both backends. */
+  function seed(rowCount: number) {
+    const statements: string[] = [];
+    const sqlite = new SqliteTimelineBackend(
+      new CountingDatabase(openTestTimelineDatabase(":memory:"), (query) => statements.push(query)),
+    );
+    const memory = new MemoryTimelineBackend();
+    for (const backend of [memory, sqlite]) {
+      backend.create(scope, { epoch: "e" });
+      const append = (item: AgentTimelineItem, turnId: string) =>
+        backend.append(scope, [entry(item, { turnId })]);
+      append({ type: "user_message", text: "retired" }, "0");
+      append({ type: "assistant_message", text: "gone", messageId: "gone" }, "0");
+      backend.retire(scope, { retireFromSeq: 1, selectChildren: () => [] });
+      for (let index = 0; index < rowCount; index++) {
+        const turnId = String(index);
+        append({ type: "user_message", text: `prompt ${index}` }, turnId);
+        append({ type: "reasoning", text: "think " }, turnId);
+        append({ type: "reasoning", text: "more" }, turnId);
+        append({ type: "assistant_message", text: "half \ud83e", messageId: turnId }, turnId);
+        append({ type: "assistant_message", text: "\uddea done", messageId: turnId }, turnId);
+        append(tool(turnId, "completed"), turnId);
+      }
+      append({ type: "assistant_message", text: "x".repeat(300_000), messageId: "long" }, "long");
+      append({ type: "assistant_message", text: "dropped", messageId: "long" }, "long");
+    }
+    return { memory, sqlite, statements };
+  }
+
+  const reads = {
+    rowsAfter: (backend: SqliteTimelineBackend | MemoryTimelineBackend, limit: number) =>
+      backend.rowsAfter(scope, { limit }),
+    rowsBefore: (backend: SqliteTimelineBackend | MemoryTimelineBackend, limit: number) =>
+      backend.rowsBefore(scope, { limit }),
+  };
+
+  it.each(["rowsAfter", "rowsBefore"] as const)(
+    "%s reads a batch with a statement count that does not grow with its rows",
+    (name) => {
+      const { memory, sqlite, statements } = seed(20);
+      const count = (limit: number) => {
+        statements.length = 0;
+        expect(reads[name](sqlite, limit)).toEqual(reads[name](memory, limit));
+        return statements.length;
+      };
+      expect(count(80)).toBe(count(4));
+    },
+  );
+
+  it("fetches a legacy page with one text read however many rows it holds", () => {
+    const { memory, sqlite, statements } = seed(20);
+    const textReads = (limit: number) => {
+      const options: AgentTimelineFetchOptions = {
+        direction: "after",
+        cursor: { epoch: "e", seq: 3 },
+        limit,
+        legacyPages: true,
+      };
+      statements.length = 0;
+      expect(sqlite.fetch(scope, options)).toEqual(memory.fetch(scope, options));
+      return statements.filter((query) =>
+        /^SELECT (text\.)?(seq_start, )?(text\.)?text_json/.test(query),
+      ).length;
+    };
+    expect(textReads(40)).toBe(1);
+  });
+});
+
 describe("SQLite timeline backend against the memory backend", () => {
   it("stores the same history and serves the same pages on seeded randomized timelines", () => {
     const random = seededRandom(0x5eed_0001);

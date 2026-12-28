@@ -828,8 +828,8 @@ export class TimelineProjection {
             : firstRowAnchoredAtOrAfter(rows, range.beforeSeq);
         return rows.slice(start, end);
       },
-      readRowAt: (seqStart: number): ProjectedTimelineRow =>
-        rows[firstRowAnchoredAtOrAfter(rows, seqStart)],
+      readRowsAt: (seqStarts: readonly number[]): ProjectedTimelineRow[] =>
+        seqStarts.map((seqStart) => rows[firstRowAnchoredAtOrAfter(rows, seqStart)]),
     };
   }
 
