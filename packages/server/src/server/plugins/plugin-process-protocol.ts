@@ -14,6 +14,8 @@ import type {
   ProviderEvent,
   ProviderInput,
   ProviderInstallationLaunch,
+  ProviderProcessMessage,
+  ProviderProcessRequest,
   ProviderStatusRequest,
   ProviderUpdateReport,
 } from "@getpaseo/plugin/server/provider";
@@ -201,7 +203,7 @@ export type PluginProcessRequest =
       type: "provider.connect";
       providerId: string;
       connectionId: string;
-      request: ProviderConnectRequest;
+      request: Omit<ProviderConnectRequest, "openProcess">;
     }
   | {
       type: "provider.send";
@@ -210,6 +212,13 @@ export type PluginProcessRequest =
       input: ProviderInput;
     }
   | { type: "provider.close"; connectionId: string }
+  | {
+      type: "provider.process.message";
+      connectionId: string;
+      processId: string;
+      message: ProviderProcessMessage;
+    }
+  | { type: "provider.process.exited"; connectionId: string; processId: string; reason: string }
   | { type: "notification.result"; requestId: string; result: PluginNotificationSendResult }
   | { type: "notification.error"; requestId: string; error: string }
   | { type: "shutdown" }
@@ -261,6 +270,19 @@ export type PluginProcessMessage =
     }
   | { type: "provider.event"; connectionId: string; event: ProviderEvent }
   | { type: "provider.closed"; connectionId: string; error?: string }
+  | {
+      type: "provider.process.open";
+      connectionId: string;
+      processId: string;
+      request: ProviderProcessRequest;
+    }
+  | {
+      type: "provider.process.message";
+      connectionId: string;
+      processId: string;
+      message: ProviderProcessMessage;
+    }
+  | { type: "provider.process.close"; connectionId: string; processId: string }
   | { type: "notification.send"; requestId: string; input: unknown }
   | { type: "paseo_frame"; data: string | Uint8Array; isBinary: boolean }
   | { type: "paseo_close" };
@@ -329,6 +351,27 @@ const providerConnectRequestSchema = z
     clientInfo: ProviderClientInfoSchema.optional(),
     versions: z.array(z.number().int().positive()),
     capabilities: z.array(z.string()),
+  })
+  .strict();
+const providerProcessFields = {
+  connectionId: z.string().min(1),
+  processId: z.string().min(1),
+};
+const providerProcessMessageSchema = z
+  .object({
+    type: z.literal("provider.process.message"),
+    ...providerProcessFields,
+    message: z.record(z.string(), z.unknown()),
+  })
+  .strict();
+const providerProcessRequestSchema = z
+  .object({
+    sessionId: z.string().min(1),
+    command: z.string().min(1),
+    args: z.array(z.string()),
+    env: z.record(z.string(), z.string()),
+    cwd: z.string().optional(),
+    wrap: z.tuple([z.string()], z.string()).optional(),
   })
   .strict();
 const frameFields = {
@@ -510,6 +553,14 @@ export const PluginProcessRequestSchema: z.ZodType<PluginProcessRequest> = z.dis
       })
       .strict(),
     z.object({ type: z.literal("provider.close"), connectionId: z.string().min(1) }).strict(),
+    providerProcessMessageSchema,
+    z
+      .object({
+        type: z.literal("provider.process.exited"),
+        ...providerProcessFields,
+        reason: z.string(),
+      })
+      .strict(),
     z
       .object({
         type: z.literal("notification.result"),
@@ -655,6 +706,15 @@ export const PluginProcessMessageSchema: z.ZodType<PluginProcessMessage> = z.dis
         error: z.string().optional(),
       })
       .strict(),
+    z
+      .object({
+        type: z.literal("provider.process.open"),
+        ...providerProcessFields,
+        request: providerProcessRequestSchema,
+      })
+      .strict(),
+    providerProcessMessageSchema,
+    z.object({ type: z.literal("provider.process.close"), ...providerProcessFields }).strict(),
     z
       .object({
         type: z.literal("notification.send"),
@@ -1152,7 +1212,10 @@ const OPT_SESSIONS_QUERY: readonly OptionalFieldSpec[] = [
   ["cwd", isString],
   ["limit", isPositiveInt],
 ];
-const OPT_PERSISTENCE: readonly OptionalFieldSpec[] = [["persistence", isStrictPersistence]];
+const SESSION_OPEN_OPT: readonly OptionalFieldSpec[] = [
+  ["persistence", isStrictPersistence],
+  ["process", (v) => v === "new" || v === "interrupted"],
+];
 
 function isRequestAndSessionId(v: Record<string, unknown>): boolean {
   return isNonEmptyString(v.requestId) && isNonEmptyString(v.sessionId) && ownKeyCount(v) === 3;
@@ -1172,7 +1235,7 @@ const PROVIDER_INPUT_VALIDATORS: Readonly<Record<string, ObjectValidator>> = {
     isNonEmptyString(v.sessionId) &&
     isStrictSessionConfig(v.config) &&
     (v.history === "replay" || v.history === "skip") &&
-    checkOptFields(v, 5, OPT_PERSISTENCE),
+    checkOptFields(v, 5, SESSION_OPEN_OPT),
   "session.prompt": (v) =>
     isNonEmptyString(v.sessionId) && isStrictPrompt(v.prompt) && ownKeyCount(v) === 3,
   "session.interrupt": isRequestAndSessionId,
@@ -1263,7 +1326,17 @@ function isInstallLaunchRequest(v: Record<string, unknown>): boolean {
   );
 }
 
+function isProviderProcessMessage(v: Record<string, unknown>): boolean {
+  return (
+    isNonEmptyString(v.connectionId) &&
+    isNonEmptyString(v.processId) &&
+    isPlainObject(v.message) &&
+    ownKeyCount(v) === 4
+  );
+}
+
 const REQUEST_VALIDATORS: Readonly<Record<string, ObjectValidator>> = {
+  "provider.process.message": isProviderProcessMessage,
   shutdown: (v) => ownKeyCount(v) === 1,
   invoke: (v) =>
     isNonEmptyString(v.requestId) &&
@@ -1648,6 +1721,7 @@ const READY_OPT: readonly OptionalFieldSpec[] = [
 ];
 
 const MESSAGE_VALIDATORS: Readonly<Record<string, ObjectValidator>> = {
+  "provider.process.message": isProviderProcessMessage,
   "subscription.event": (v) =>
     isNonEmptyString(v.subscriptionId) && Object.hasOwn(v, "event") && ownKeyCount(v) === 3,
   result: (v) =>

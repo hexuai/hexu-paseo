@@ -288,7 +288,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       await this.enqueue(async () => {
         this.suppressTranscriptWakes = true;
         try {
-          await this.pollAll(true);
+          await this.pollAll(!this.context.stillRunning);
         } finally {
           this.suppressTranscriptWakes = false;
         }

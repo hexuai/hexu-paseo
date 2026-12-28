@@ -56,6 +56,7 @@ import { createPluginClientId } from "./plugin-session-identity.js";
 
 import { PluginSettingsStore } from "./settings/index.js";
 import { readPluginProviderIcon } from "./provider-icon.js";
+import { isProviderProcessRequest, TunneledProviderProcesses } from "./provider-process-tunnel.js";
 
 interface PluginClientRuntime {
   createPaseoApi: typeof import("@getpaseo/client").createPaseoApi;
@@ -166,6 +167,7 @@ export function createPluginWorker(options: {
     { connection: ProviderConnection; unsubscribe: () => void; closing?: Promise<void> }
   >();
   const pendingProviderConnections = new Map<string, { tombstoned: boolean }>();
+  const providerProcesses = new TunneledProviderProcesses((message) => send(message));
   const installationRequests = new Map<string, AbortController>();
   const notificationRequests = new Map<
     string,
@@ -528,7 +530,12 @@ export function createPluginWorker(options: {
     pendingProviderConnections.set(message.connectionId, pending);
     let connection: ProviderConnection;
     try {
-      connection = await provider.connect(message.request);
+      connection = await provider.connect({
+        ...message.request,
+        ...(message.request.capabilities.includes("session.host_process")
+          ? { openProcess: providerProcesses.opener(message.connectionId) }
+          : {}),
+      });
     } catch (error) {
       pendingProviderConnections.delete(message.connectionId);
       if (pending.tombstoned || stopping) return;
@@ -896,7 +903,7 @@ export function createPluginWorker(options: {
     message: PluginProcessRequest,
   ): message is Extract<
     PluginProcessRequest,
-    { type: "provider.connect" | "provider.send" | "provider.close" }
+    { type: "provider.connect" | "provider.send" | "provider.close" | `provider.process.${string}` }
   > {
     if (message.type === "provider.connect") {
       void connectProvider(message).catch((error) => {
@@ -923,6 +930,10 @@ export function createPluginWorker(options: {
     }
     if (message.type === "provider.close") {
       void closeProviderConnection(message.connectionId);
+      return true;
+    }
+    if (isProviderProcessRequest(message)) {
+      providerProcesses.handle(message);
       return true;
     }
     return false;

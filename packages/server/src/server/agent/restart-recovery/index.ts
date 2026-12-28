@@ -1,6 +1,14 @@
 import type { AgentStorage, StoredAgentRecord } from "../agent-storage.js";
+/** The provider processes an earlier daemon left running. */
+export interface InterruptedProcesses {
+  agentIds(): string[];
+  /** Reopen the agent on its running process. False when it had to start another one. */
+  takeOver(agentId: string): Promise<boolean>;
+  discard(agentId: string): Promise<void>;
+}
 interface Dependencies {
   storage: AgentStorage;
+  processes?: InterruptedProcesses;
   settings(): { enabled: boolean; prompt: string };
   eligible(record: StoredAgentRecord): Promise<boolean>;
   dispatch(agentId: string, prompt: string): Promise<unknown>;
@@ -11,16 +19,45 @@ export function createRestartRecovery(deps: Dependencies) {
   const resuming = new Map<string, { promise: Promise<void>; resolve(): void }>();
   const eligible = async (record: StoredAgentRecord) =>
     !record.archivedAt && !record.internal && !record.owner && (await deps.eligible(record));
+  const running = new Set<string>();
+  /** A process that went on without the daemon needs no prompt to continue. */
+  async function takeOver(agentId: string): Promise<boolean> {
+    if (!deps.processes || !running.delete(agentId)) return false;
+    try {
+      return await deps.processes.takeOver(agentId);
+    } catch (error) {
+      deps.report(agentId, error);
+      await deps.processes.discard(agentId);
+      return false;
+    }
+  }
+  async function selectRunning(processes: InterruptedProcesses) {
+    for (const agentId of processes.agentIds()) {
+      const record = await deps.storage.get(agentId);
+      if (record && !record.archivedAt && (await deps.eligible(record))) running.add(agentId);
+      else void processes.discard(agentId);
+    }
+  }
+  function holdUntilSettled(agentId: string) {
+    let resolve!: () => void;
+    const promise = new Promise<void>((settle) => {
+      resolve = settle;
+    });
+    resuming.set(agentId, { promise, resolve });
+  }
   async function resume(agentId: string) {
+    const continued = await takeOver(agentId);
     const record = await deps.storage.get(agentId);
     if (!record?.resumeOnStartup) return;
     await deps.storage.upsert({ ...record, resumeOnStartup: false });
+    if (continued) return;
     if (!deps.settings().enabled || !(await eligible(record))) return;
     await deps.dispatch(agentId, deps.settings().prompt);
   }
   return {
     /** Choose candidates before anything else reads or repairs persisted running status. */
     async prepareStartup() {
+      if (deps.processes) await selectRunning(deps.processes);
       // Startup recovery repairs persisted running status once before agents are restored.
       for (const record of await deps.storage.listRestartCandidates()) {
         const pending =
@@ -36,14 +73,9 @@ export function createRestartRecovery(deps: Dependencies) {
         if (Boolean(record.resumeOnStartup) !== pending || record.lastStatus !== lastStatus) {
           await deps.storage.upsert({ ...record, resumeOnStartup: pending, lastStatus });
         }
-        if (pending) {
-          let resolve!: () => void;
-          const promise = new Promise<void>((settle) => {
-            resolve = settle;
-          });
-          resuming.set(record.id, { promise, resolve });
-        }
+        if (pending) holdUntilSettled(record.id);
       }
+      for (const agentId of running) if (!resuming.has(agentId)) holdUntilSettled(agentId);
     },
     async captureRunningAgents() {
       await deps.storage.flush();
@@ -59,7 +91,7 @@ export function createRestartRecovery(deps: Dependencies) {
         }
       }
     },
-    /** Resume every candidate in the background; a slow provider holds back only its agent. */
+    /** Take over or resume every candidate in the background; a slow provider holds back only its agent. */
     resumePending() {
       for (const [agentId, settled] of resuming) {
         void resume(agentId)
