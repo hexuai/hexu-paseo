@@ -5205,7 +5205,8 @@ export const ServerInfoStatusPayloadSchema = z
       .optional(),
     tp3Shm: z
       .object({
-        path: z.string().min(1),
+        path: z.string().min(1).optional(),
+        fdPass: z.boolean().optional(),
       })
       .optional(),
   })
@@ -10131,6 +10132,7 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.turbopaseo]: z.number().int().positive().optional(),
       [CLIENT_CAPS.turbopaseoVersion]: z.number().int().positive().optional(),
       [CLIENT_CAPS.tp3Shm]: z.boolean().optional(),
+      [CLIENT_CAPS.tp3ShmFd]: z.boolean().optional(),
     })
     .passthrough()
     .optional(),

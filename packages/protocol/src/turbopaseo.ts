@@ -25,6 +25,7 @@ export const TP_COMP_MASK = 0x03;
 export const TP_FLAG_BATCH = 0x04;
 export const TP_FLAG_V3 = 0x08;
 export const TP_FLAG_STREAM_DICT = 0x10;
+export const TP_FLAG_STATELESS_INTERN = 0x20;
 export const TP_MIN_COMPRESS_BYTES = 128;
 export const TP_LZ4_MAX_BYTES = 65536;
 export const TP3_MIN_COMPRESS_BYTES = 1536;
@@ -79,6 +80,7 @@ export interface TpNativeLz4Codec {
   decompressBlock(src: Uint8Array, expectedLen: number): Uint8Array;
   createStreamEncoder?(dict: Uint8Array): TpNativeLz4StreamEncoder;
   createStreamDecoder?(dict: Uint8Array): TpNativeLz4StreamDecoder;
+  encodeTerminalFrame?(slot: number, payload: Uint8Array): Uint8Array | null;
 }
 
 /** Bitmask constants for push-based agent snapshot dirty hints (matches AGENT_UPSERT bit positions). */
@@ -1230,6 +1232,7 @@ class InternEncoder {
   private readonly dynMap = new Map<string, number>();
   private readonly dynSlots: string[] = [];
   private nextSlot = INTERN_DYNAMIC_START;
+  stateless = false;
 
   write(w: ByteWriter, s: string): void {
     if (s.length === 0) {
@@ -1237,13 +1240,13 @@ class InternEncoder {
       return;
     }
     let id = STATIC_INTERN_MAP.get(s);
-    if (id === undefined) id = this.dynMap.get(s);
+    if (id === undefined && !this.stateless) id = this.dynMap.get(s);
     if (id !== undefined) {
       w.varuint((id << 1) | 1);
       return;
     }
     const byteLen = w.writeUtf8Tagged(s, 0);
-    if (byteLen >= INTERN_MIN_BYTES && byteLen <= INTERN_MAX_BYTES) {
+    if (!this.stateless && byteLen >= INTERN_MIN_BYTES && byteLen <= INTERN_MAX_BYTES) {
       const slot = this.nextSlot;
       const dynIdx = slot - INTERN_DYNAMIC_START;
       const evicted = this.dynSlots[dynIdx];
@@ -1258,6 +1261,7 @@ class InternEncoder {
 class InternDecoder {
   private readonly dynSlots: string[] = [];
   private nextSlot = INTERN_DYNAMIC_START;
+  stateless = false;
 
   read(r: ByteReader): string {
     const tag = r.varuint();
@@ -1265,7 +1269,7 @@ class InternDecoder {
     if ((tag & 1) === 1) {
       const id = tag >>> 1;
       if (id < STATIC_INTERN.length) return STATIC_INTERN[id]!;
-      if (id >= INTERN_DYNAMIC_START && id < INTERN_TABLE_SIZE) {
+      if (!this.stateless && id >= INTERN_DYNAMIC_START && id < INTERN_TABLE_SIZE) {
         const s = this.dynSlots[id - INTERN_DYNAMIC_START];
         if (s !== undefined) return s;
       }
@@ -1273,7 +1277,7 @@ class InternDecoder {
     }
     const byteLen = tag >>> 1;
     const s = r.utf8(byteLen);
-    if (byteLen >= INTERN_MIN_BYTES && byteLen <= INTERN_MAX_BYTES) {
+    if (!this.stateless && byteLen >= INTERN_MIN_BYTES && byteLen <= INTERN_MAX_BYTES) {
       this.dynSlots[this.nextSlot - INTERN_DYNAMIC_START] = s;
       this.nextSlot =
         this.nextSlot === INTERN_TABLE_SIZE - 1 ? INTERN_DYNAMIC_START : this.nextSlot + 1;
@@ -2395,18 +2399,49 @@ export class TurbopaseoServerSession {
   private txLz4Stream?: TpNativeLz4StreamEncoder;
   private rxLz4Stream?: TpNativeLz4StreamDecoder;
   private readonly streamDictEnabled: boolean;
+  private readonly statelessIntern: boolean;
   private wanMode = false;
 
   constructor(
     deflate?: TpDeflateCodec,
     version: 1 | 3 = TURBOPASEO_PROTOCOL_VERSION,
-    options?: { streamDict?: boolean; nativeLz4?: TpNativeLz4Codec; wanMode?: boolean },
+    options?: {
+      streamDict?: boolean;
+      nativeLz4?: TpNativeLz4Codec;
+      wanMode?: boolean;
+      statelessIntern?: boolean;
+    },
   ) {
     this.deflate = deflate;
     this.nativeLz4 = options?.nativeLz4;
     this.version = version >= 3 ? 3 : 1;
-    this.streamDictEnabled = this.version >= 3 && (options?.streamDict ?? true);
+    this.statelessIntern = this.version >= 3 && (options?.statelessIntern ?? false);
+    this.txIntern.stateless = this.statelessIntern;
+    this.streamDictEnabled =
+      this.version >= 3 && !this.statelessIntern && (options?.streamDict ?? true);
     this.wanMode = options?.wanMode ?? false;
+  }
+
+  /** Reset per-frame delta cursors (used by stateless multi-viewer broadcast encoder). */
+  resetStatelessCursors(): void {
+    this.txTs.lastMs = 0;
+    this.txTs.lastMsStr = "";
+    this.txTs.lastSecBaseMs = 0;
+    this.txTs.lastDayBaseSec = 0;
+    this.txTs.lastSec = 0;
+    this.txTs.lastSecStr = "";
+    this.txReqId.lastPrefix = "";
+    this.txReqId.lastNum = 0;
+    this.lastStreamAgentId = "";
+    this.lastStreamEpoch = "";
+    this.lastStreamSeq = 0;
+    this.lastStreamHasSeq = false;
+    this.lastStreamTs = "";
+    this.lastStreamMsgId = "";
+    this.agentCache.clear();
+    this.workspaceCache.clear();
+    this.agentSlots.clear();
+    this.wsSlots.clear();
   }
 
   /** Enable higher-ratio dictionary deflate on medium/large frames for WAN/relay links. */
@@ -2437,11 +2472,13 @@ export class TurbopaseoServerSession {
 
   /** Encode a single outbound WSOutboundMessage to a TP1/TP3 binary frame. */
   encodeOutbound(message: unknown): Uint8Array {
+    if (this.statelessIntern) this.resetStatelessCursors();
     const v3Flag = this.version >= 3 ? TP_FLAG_V3 : 0;
+    const statelessFlag = this.statelessIntern ? TP_FLAG_STATELESS_INTERN : 0;
     this.writer.reset();
     // Reserve 2-byte header space for uncompressed fast path
     this.writer.u8(TP_MAGIC);
-    this.writer.u8(TP_COMP_NONE | v3Flag);
+    this.writer.u8(TP_COMP_NONE | v3Flag | statelessFlag);
     this.writeOutboundMessage(message, false);
     return this.finalizeFrame(false, 2);
   }
@@ -2706,6 +2743,7 @@ export class TurbopaseoServerSession {
     const rawLen = totalLen - payloadStart;
     const v3Flag = this.version >= 3 ? TP_FLAG_V3 : 0;
     const batchFlag = isBatch ? TP_FLAG_BATCH : 0;
+    const statelessFlag = this.statelessIntern ? TP_FLAG_STATELESS_INTERN : 0;
     const maxLz4 = this.version >= 3 ? TP3_LZ4_MAX_BYTES : TP_LZ4_MAX_BYTES;
 
     // TP3 preset-dictionary raw deflate for >256 KiB frames or WAN/relay frames (>= 16 KiB)
@@ -2724,7 +2762,7 @@ export class TurbopaseoServerSession {
       if (compressed.byteLength + lenPrefixSize < rawLen) {
         const out = allocFrameBuf(2 + lenPrefixSize + compressed.byteLength);
         out[0] = TP_MAGIC;
-        out[1] = TP_COMP_DEFLATE_DICT | batchFlag | v3Flag;
+        out[1] = TP_COMP_DEFLATE_DICT | batchFlag | v3Flag | statelessFlag;
         let p = 2;
         let n = rawLen >>> 0;
         while (n >= 0x80) {
@@ -2823,7 +2861,7 @@ export class TurbopaseoServerSession {
       if (compressed.byteLength + lenPrefixSize < rawLen) {
         const out = allocFrameBuf(2 + lenPrefixSize + compressed.byteLength);
         out[0] = TP_MAGIC;
-        out[1] = compFlag | batchFlag | v3Flag;
+        out[1] = compFlag | batchFlag | v3Flag | statelessFlag;
         let p = 2;
         let n = rawLen >>> 0;
         while (n >= 0x80) {
@@ -2840,7 +2878,7 @@ export class TurbopaseoServerSession {
     }
     const out = allocFrameBuf(2 + rawLen);
     out[0] = TP_MAGIC;
-    out[1] = TP_COMP_NONE | batchFlag | v3Flag;
+    out[1] = TP_COMP_NONE | batchFlag | v3Flag | statelessFlag;
     if (HAS_NODE_BUFFER && Buffer.isBuffer(this.writer.buf) && Buffer.isBuffer(out)) {
       this.writer.buf.copy(out, 2, payloadStart, totalLen);
     } else {
@@ -4303,13 +4341,14 @@ export class TurbopaseoServerSession {
       throw new TurbopaseoProtocolError("Invalid TP frame header");
     }
     const flags = frame[1]!;
-    const allowedMask = this.version >= 3 ? 0x1f : 0x07;
+    const allowedMask = this.version >= 3 ? 0x3f : 0x07;
     if ((flags & ~allowedMask) !== 0) {
       throw new TurbopaseoProtocolError("Unknown TP frame flags");
     }
     const comp = flags & TP_COMP_MASK;
     const isBatch = (flags & TP_FLAG_BATCH) !== 0;
     const useStreamDict = (flags & TP_FLAG_STREAM_DICT) !== 0;
+    const isStateless = (flags & TP_FLAG_STATELESS_INTERN) !== 0;
 
     let payload: Uint8Array;
     if (comp === TP_COMP_NONE) {
@@ -4378,17 +4417,33 @@ export class TurbopaseoServerSession {
 
     const r = this.reader;
     r.reset(payload, 0, payload.byteLength);
-    if (isBatch) {
-      const count = r.varuint();
-      if (count > 4096) throw new TurbopaseoProtocolError("TP batch too large");
-      for (let i = 0; i < count; i++) {
-        this.readInboundMessageInto(r, onMessage);
-      }
-      if (r.remaining() !== 0) throw new TurbopaseoProtocolError("Trailing bytes in TP batch");
-      return;
+    const prevStateless = this.rxIntern.stateless;
+    const prevReqPrefix = this.rxReqId.lastPrefix;
+    const prevReqNum = this.rxReqId.lastNum;
+    if (isStateless) {
+      this.rxIntern.stateless = true;
+      this.rxReqId.lastPrefix = "";
+      this.rxReqId.lastNum = 0;
     }
-    this.readInboundMessageInto(r, onMessage);
-    if (r.remaining() !== 0) throw new TurbopaseoProtocolError("Trailing bytes in TP frame");
+    try {
+      if (isBatch) {
+        const count = r.varuint();
+        if (count > 4096) throw new TurbopaseoProtocolError("TP batch too large");
+        for (let i = 0; i < count; i++) {
+          this.readInboundMessageInto(r, onMessage);
+        }
+        if (r.remaining() !== 0) throw new TurbopaseoProtocolError("Trailing bytes in TP batch");
+        return;
+      }
+      this.readInboundMessageInto(r, onMessage);
+      if (r.remaining() !== 0) throw new TurbopaseoProtocolError("Trailing bytes in TP frame");
+    } finally {
+      if (isStateless) {
+        this.rxIntern.stateless = prevStateless;
+        this.rxReqId.lastPrefix = prevReqPrefix;
+        this.rxReqId.lastNum = prevReqNum;
+      }
+    }
   }
 
   /** Decode a TP1/TP3 C2S binary frame into 1 or more validated/generic WSInboundMessage objects. */
@@ -5854,6 +5909,10 @@ export class TurbopaseoBroadcastCache {
    * intern or rolling LZ4 dictionary state.
    */
   encodeStatelessBinary(frame: Uint8Array, nativeLz4?: TpNativeLz4Codec): Uint8Array {
+    if (frame.byteLength >= 2 && frame[0] === 0x01 && nativeLz4?.encodeTerminalFrame) {
+      const nativeOut = nativeLz4.encodeTerminalFrame(frame[1]! & 0xff, frame.subarray(2));
+      if (nativeOut) return nativeOut;
+    }
     const w = new ByteWriter(frame.byteLength + 16);
     w.u8(TP_MAGIC);
     w.u8(TP_COMP_NONE | TP_FLAG_V3);
@@ -5894,6 +5953,28 @@ export class TurbopaseoBroadcastCache {
       }
     }
     return w.sliceCopy();
+  }
+
+  private statelessSession?: TurbopaseoServerSession;
+
+  /**
+   * Encode any outbound message once with `TP_FLAG_STATELESS_INTERN` so multi-viewer
+   * broadcasts can send the exact same compressed bytes to N TP3 clients without mutating
+   * any connection's dynamic intern table, delta cursors, or rolling LZ4 dictionary.
+   */
+  encodeStatelessMessage(
+    message: unknown,
+    nativeLz4?: TpNativeLz4Codec,
+    deflate?: TpDeflateCodec,
+  ): Uint8Array {
+    if (!this.statelessSession) {
+      this.statelessSession = new TurbopaseoServerSession(deflate, 3, {
+        streamDict: false,
+        statelessIntern: true,
+        nativeLz4,
+      });
+    }
+    return this.statelessSession.encodeOutbound(message);
   }
 
   clear(): void {

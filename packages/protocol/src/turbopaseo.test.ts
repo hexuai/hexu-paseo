@@ -11,6 +11,7 @@ import {
   TP_COMP_MASK,
   TP_COMP_NONE,
   TP_FLAG_BATCH,
+  TP_FLAG_STATELESS_INTERN,
   TP_FLAG_STREAM_DICT,
   TP_FLAG_V3,
   TP_MAGIC,
@@ -26,6 +27,7 @@ import {
 import {
   createNodeTpDeflateCodec,
   createTp3UnixServer,
+  isIoUringAvailable,
   loadNativeTp3Codec,
   Tp3ShmRing,
   Tp3UnixSocketAdapter,
@@ -859,5 +861,58 @@ describe("turbopaseo TP3 protocol", () => {
     expect((got[1] as Buffer)[3]).toBe(9);
     peerA.terminate();
     peerB.terminate();
+  });
+
+  it("encodes stateless multi-viewer broadcasts (TP_FLAG_STATELESS_INTERN) and anonymous memfd + io_uring SHM rings", async () => {
+    const cache = new TurbopaseoBroadcastCache(8);
+    const native = loadNativeTp3Codec();
+    const frame = cache.encodeStatelessMessage(
+      {
+        type: "session",
+        message: {
+          type: "agent.queue.update",
+          payload: { agentId: "ag_multi", items: [{ id: "q1", text: "queued task" }] },
+        },
+      },
+      native,
+      deflate,
+    );
+    expect(frame[0]).toBe(TP_MAGIC);
+    expect(frame[1]! & TP_FLAG_V3).toBe(TP_FLAG_V3);
+    expect(frame[1]! & TP_FLAG_STATELESS_INTERN).toBe(TP_FLAG_STATELESS_INTERN);
+    expect(frame[1]! & TP_FLAG_STREAM_DICT).toBe(0);
+
+    // Verify native C terminal encoder path via encodeStatelessBinary
+    const term = new Uint8Array(2 + 2048);
+    term[0] = 0x01;
+    term[1] = 2;
+    term.fill(0x42, 2);
+    const encodedTerm = cache.encodeStatelessBinary(term, native);
+    expect(encodedTerm[0]).toBe(TP_MAGIC);
+    expect(encodedTerm[1]! & TP_COMP_MASK).toBe(TP_COMP_LZ4);
+
+    if (!native) return;
+    // Anonymous memfd + zero-poll io_uring/eventfd SHM ring (no file on disk!)
+    const srv = new Tp3ShmRing({ role: "server", create: true, memfd: true, enableDoorbell: true });
+    const fds = srv.getHandoffFds();
+    expect(fds.length).toBeGreaterThanOrEqual(1);
+    const cli = new Tp3ShmRing({
+      role: "client",
+      create: false,
+      fd: fds[0],
+      rxEventFd: fds[1],
+      txEventFd: fds[2],
+      pollIntervalMs: 0,
+    });
+    const received = new Promise<Buffer>((resolve) => {
+      cli.once("message", (d: Buffer) => resolve(Buffer.from(d)));
+    });
+    const payload = Buffer.from([TP_MAGIC, TP_FLAG_V3, TP_S2C.JOURNAL_SYNC, 77]);
+    expect(srv.trySendFrame(TP3_UNIX_FRAME_BINARY, payload)).toBe(true);
+    const got = await received;
+    expect(got.equals(payload)).toBe(true);
+    expect(typeof isIoUringAvailable()).toBe("boolean");
+    cli.terminate();
+    srv.terminate();
   });
 });

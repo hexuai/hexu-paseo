@@ -61,6 +61,42 @@ export interface Tp3NativeAddon {
   streamDecompress(handle: unknown, src: Uint8Array, expectedLen: number): Buffer;
   streamAppendHistory(handle: unknown, src: Uint8Array): void;
   mmapShared?(path: string, size: number, create?: boolean): ArrayBuffer;
+  mmapFd?(fd: number, size: number): ArrayBuffer;
+  createMemfdShm?(size: number): { fd: number; buffer: ArrayBuffer };
+  sendFdsOverUnix?(sockFd: number, fds: number[], tagByte?: number): boolean;
+  recvFdsOverUnix?(sockFd: number): { fds: number[]; tag: number } | null;
+  closeFd?(fd: number): void;
+  createEventFd?(): number;
+  signalEventFd?(fd: number): void;
+  ioUringAvailable?(): boolean;
+  createShmWatcher?(fd: number, onSignal: () => void, isEventFd?: boolean): unknown;
+  stopShmWatcher?(handle: unknown): void;
+  shmWriteFrame?(
+    shmAb: ArrayBuffer,
+    isServer: boolean,
+    kind: number,
+    payload: Uint8Array,
+    start?: number,
+    len?: number,
+    bellFd?: number,
+  ): boolean;
+  shmReadFrameInto?(
+    shmAb: ArrayBuffer,
+    isServer: boolean,
+    dst: Uint8Array,
+    metaInt32: Int32Array,
+  ): number;
+  encodeTerminalFrameInto?(
+    slot: number,
+    payload: Uint8Array,
+    dst: Uint8Array,
+    useLz4?: boolean,
+  ): number;
+}
+
+/** Check whether Linux `io_uring` zero-poll eventfd watching is supported on this host. */
+export function isIoUringAvailable(explicitPath?: string): boolean {
+  return loadNativeTp3Addon(explicitPath)?.ioUringAvailable?.() === true;
 }
 
 let cachedNativeAddon: Tp3NativeAddon | null | undefined;
@@ -131,6 +167,7 @@ export function loadNativeTp3Codec(explicitPath?: string): TpNativeLz4Codec | un
   if (!addon) return undefined;
   const blockInto = addon.lz4CompressBlockInto;
   const streamInto = addon.streamCompressInto;
+  const encodeTermInto = addon.encodeTerminalFrameInto;
 
   return {
     compressBlock(src: Uint8Array): Uint8Array {
@@ -140,6 +177,12 @@ export function loadNativeTp3Codec(explicitPath?: string): TpNativeLz4Codec | un
         if (written >= 0) return dst.subarray(0, written);
       }
       return addon.lz4CompressBlock(src);
+    },
+    encodeTerminalFrame(slot: number, payload: Uint8Array): Uint8Array | null {
+      if (!encodeTermInto) return null;
+      const dst = getNativeScratch(payload.byteLength + (payload.byteLength >>> 8) + 32);
+      const written = encodeTermInto(slot, payload, dst, true);
+      return written > 0 ? Buffer.from(dst.subarray(0, written)) : null;
     },
     decompressBlock(src: Uint8Array, expectedLen: number): Uint8Array {
       return addon.lz4DecompressBlock(src, expectedLen);
@@ -230,6 +273,12 @@ export class Tp3UnixSocketAdapter extends EventEmitter implements Tp3UnixSocketL
 
   get bufferedAmount(): number {
     return this.socket.writableLength;
+  }
+
+  /** Underlying POSIX file descriptor for Unix `SCM_RIGHTS` FD passing (null if closed/unsupported). */
+  getFd(): number | null {
+    const h = (this.socket as unknown as { _handle?: { fd?: number } })._handle;
+    return typeof h?.fd === "number" && h.fd >= 0 ? h.fd : null;
   }
 
   private scheduleUncork(): void {
@@ -390,6 +439,18 @@ export class Tp3UnixSocketAdapter extends EventEmitter implements Tp3UnixSocketL
     this.close(1002, "Unknown Unix TP3 frame kind");
     return false;
   }
+}
+
+/** Send POSIX file descriptors (e.g. anonymous memfd + eventfds) over a Unix TP3 socket via SCM_RIGHTS. */
+export function sendShmFdsOverUnix(
+  adapter: Tp3UnixSocketAdapter,
+  fds: number[],
+  tagByte = 0x53,
+): boolean {
+  const addon = loadNativeTp3Addon();
+  const sockFd = adapter.getFd();
+  if (!addon?.sendFdsOverUnix || sockFd === null) return false;
+  return addon.sendFdsOverUnix(sockFd, fds, tagByte);
 }
 
 /** Create a local Unix domain socket server accepting unmasked TP3 connections. */
@@ -614,6 +675,7 @@ const DOORBELL_BYTE = Buffer.from([1]);
 export class Tp3ShmRing extends EventEmitter implements Tp3UnixSocketLike {
   readonly path: string;
   readonly role: "server" | "client";
+  private readonly addon: Tp3NativeAddon;
   private readonly ab: ArrayBuffer;
   private readonly hdr: Int32Array;
   private readonly bytes: Buffer;
@@ -634,29 +696,68 @@ export class Tp3ShmRing extends EventEmitter implements Tp3UnixSocketLike {
   private readonly bellPath: string;
   private readonly hdrScratch = Buffer.allocUnsafe(5);
   private rxScratch: Buffer = Buffer.allocUnsafe(65536);
+  private readonly nativeMeta = new Int32Array(2);
   private readonly rxViewResult: { kind: number; payload: Buffer } = {
     kind: 0,
     payload: Buffer.allocUnsafe(0),
   };
+  private memfd = -1;
+  private rxEventFd = -1;
+  private txEventFd = -1;
+  private nativeWatcher: unknown = null;
 
   constructor(options: {
-    path: string;
+    path?: string;
     role: "server" | "client";
     create?: boolean;
+    memfd?: boolean;
+    fd?: number;
+    rxEventFd?: number;
+    txEventFd?: number;
     pollIntervalMs?: number;
     enableDoorbell?: boolean;
     nativeAddonPath?: string;
   }) {
     super();
     const addon = loadNativeTp3Addon(options.nativeAddonPath);
-    if (!addon || typeof addon.mmapShared !== "function") {
-      throw new Error("Tp3ShmRing requires native tp3_native.node addon with mmapShared()");
+    if (!addon || (typeof addon.mmapShared !== "function" && typeof addon.createMemfdShm !== "function")) {
+      throw new Error("Tp3ShmRing requires native tp3_native.node addon");
     }
-    this.path = options.path;
+    this.addon = addon;
+    this.path = options.path ?? "";
     this.role = options.role;
-    this.bellPath = `${options.path}.bell`;
+    this.bellPath = this.path ? `${this.path}.bell` : "";
     const create = options.create ?? options.role === "server";
-    this.ab = addon.mmapShared(options.path, TP3_SHM_TOTAL_BYTES, create);
+
+    if (options.memfd && create) {
+      if (typeof addon.createMemfdShm !== "function") {
+        throw new Error("createMemfdShm unavailable in native addon");
+      }
+      const created = addon.createMemfdShm(TP3_SHM_TOTAL_BYTES);
+      this.memfd = created.fd;
+      this.ab = created.buffer;
+      if (options.enableDoorbell !== false && typeof addon.createEventFd === "function") {
+        const s2cEfd = addon.createEventFd();
+        const c2sEfd = addon.createEventFd();
+        if (s2cEfd >= 0 && c2sEfd >= 0) {
+          this.txEventFd = this.role === "server" ? s2cEfd : c2sEfd;
+          this.rxEventFd = this.role === "server" ? c2sEfd : s2cEfd;
+        }
+      }
+    } else if (typeof options.fd === "number" && options.fd >= 0) {
+      if (typeof addon.mmapFd !== "function") {
+        throw new Error("mmapFd unavailable in native addon");
+      }
+      this.memfd = options.fd;
+      this.ab = addon.mmapFd(options.fd, TP3_SHM_TOTAL_BYTES);
+      this.rxEventFd = options.rxEventFd ?? -1;
+      this.txEventFd = options.txEventFd ?? -1;
+    } else {
+      if (!this.path || typeof addon.mmapShared !== "function") {
+        throw new Error("Tp3ShmRing requires path or memfd/fd");
+      }
+      this.ab = addon.mmapShared(this.path, TP3_SHM_TOTAL_BYTES, create);
+    }
     this.hdr = new Int32Array(this.ab, 0, TP3_SHM_HEADER_BYTES / 4);
     this.bytes = Buffer.from(this.ab);
 
@@ -699,14 +800,31 @@ export class Tp3ShmRing extends EventEmitter implements Tp3UnixSocketLike {
       this.rxOffset = TP3_SHM_HEADER_BYTES;
     }
 
-    if (options.enableDoorbell !== false) {
-      this.initDoorbell();
+    if (this.rxEventFd >= 0 && typeof addon.createShmWatcher === "function") {
+      // Zero-poll Linux io_uring / eventfd wakeup thread (0% idle CPU)
+      Atomics.store(this.hdr, this.rxArmedIdx, 1);
+      this.nativeWatcher = addon.createShmWatcher(this.rxEventFd, () => this.drainInbound(), true);
+    } else {
+      if (options.enableDoorbell !== false && this.bellPath) {
+        this.initDoorbell();
+      }
+      const pollMs = options.pollIntervalMs ?? 2;
+      if (pollMs > 0) {
+        this.pollTimer = setInterval(() => this.drainInbound(), pollMs);
+        (this.pollTimer as unknown as { unref?: () => void }).unref?.();
+      }
     }
-    const pollMs = options.pollIntervalMs ?? 2;
-    if (pollMs > 0) {
-      this.pollTimer = setInterval(() => this.drainInbound(), pollMs);
-      (this.pollTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  /** File descriptors to transfer to the local peer via `SCM_RIGHTS`: `[memfd, s2cBellFd, c2sBellFd]`. */
+  getHandoffFds(): number[] {
+    if (this.memfd < 0) return [];
+    if (this.txEventFd >= 0 && this.rxEventFd >= 0) {
+      return this.role === "server"
+        ? [this.memfd, this.txEventFd, this.rxEventFd]
+        : [this.memfd, this.rxEventFd, this.txEventFd];
     }
+    return [this.memfd];
   }
 
   private initDoorbell(): void {
@@ -737,9 +855,14 @@ export class Tp3ShmRing extends EventEmitter implements Tp3UnixSocketLike {
   }
 
   private ringPeerDoorbell(): void {
-    if (Atomics.load(this.hdr, this.txArmedIdx) !== 0 && this.bellSocket && !this.bellSocket.destroyed) {
-      Atomics.store(this.hdr, this.txArmedIdx, 0);
-      this.bellSocket.write(DOORBELL_BYTE);
+    if (Atomics.load(this.hdr, this.txArmedIdx) !== 0) {
+      if (this.txEventFd >= 0 && this.addon.signalEventFd) {
+        Atomics.store(this.hdr, this.txArmedIdx, 0);
+        this.addon.signalEventFd(this.txEventFd);
+      } else if (this.bellSocket && !this.bellSocket.destroyed) {
+        Atomics.store(this.hdr, this.txArmedIdx, 0);
+        this.bellSocket.write(DOORBELL_BYTE);
+      }
     }
   }
 
@@ -758,6 +881,20 @@ export class Tp3ShmRing extends EventEmitter implements Tp3UnixSocketLike {
 
   /** Lock-free single-producer write into the outgoing shared ring. Returns false if full. */
   trySendFrame(kind: number, payload: Uint8Array): boolean {
+    if (this.state !== 1) return false;
+    if (this.addon.shmWriteFrame) {
+      const ok = this.addon.shmWriteFrame(
+        this.ab,
+        this.role === "server",
+        kind,
+        payload,
+        0,
+        payload.byteLength,
+        this.txEventFd,
+      );
+      if (ok && this.txEventFd < 0) this.ringPeerDoorbell();
+      return ok;
+    }
     if (this.readyState !== 1) return false;
     const total = 5 + payload.byteLength;
     if (total > this.ringSize - 1) return false;
@@ -794,6 +931,31 @@ export class Tp3ShmRing extends EventEmitter implements Tp3UnixSocketLike {
 
   /** Zero-alloc lock-free single-consumer read into a reusable scratch buffer. */
   tryReadFrameInto(): { kind: number; payload: Buffer } | null {
+    if (this.addon.shmReadFrameInto) {
+      let rc = this.addon.shmReadFrameInto(
+        this.ab,
+        this.role === "server",
+        this.rxScratch,
+        this.nativeMeta,
+      );
+      if (rc === 0) return null;
+      if (rc === -1) {
+        const need = this.nativeMeta[1]!;
+        let cap = this.rxScratch.byteLength * 2;
+        while (cap < need) cap *= 2;
+        this.rxScratch = Buffer.allocUnsafe(cap);
+        rc = this.addon.shmReadFrameInto(
+          this.ab,
+          this.role === "server",
+          this.rxScratch,
+          this.nativeMeta,
+        );
+        if (rc !== 1) return null;
+      }
+      this.rxViewResult.kind = this.nativeMeta[0]!;
+      this.rxViewResult.payload = this.rxScratch.subarray(0, this.nativeMeta[1]!);
+      return this.rxViewResult;
+    }
     const head = Atomics.load(this.hdr, this.rxHeadIdx) >>> 0;
     const tail = Atomics.load(this.hdr, this.rxTailIdx) >>> 0;
     const avail = (head - tail) >>> 0;
@@ -918,6 +1080,24 @@ export class Tp3ShmRing extends EventEmitter implements Tp3UnixSocketLike {
   private finishClose(code: number, reason: Buffer): void {
     if (this.state === 3) return;
     this.state = 3;
+    if (this.nativeWatcher && this.addon.stopShmWatcher) {
+      this.addon.stopShmWatcher(this.nativeWatcher);
+      this.nativeWatcher = null;
+    }
+    if (this.addon.closeFd) {
+      if (this.memfd >= 0) {
+        this.addon.closeFd(this.memfd);
+        this.memfd = -1;
+      }
+      if (this.rxEventFd >= 0) {
+        this.addon.closeFd(this.rxEventFd);
+        this.rxEventFd = -1;
+      }
+      if (this.txEventFd >= 0) {
+        this.addon.closeFd(this.txEventFd);
+        this.txEventFd = -1;
+      }
+    }
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
