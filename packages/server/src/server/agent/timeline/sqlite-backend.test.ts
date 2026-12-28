@@ -1120,11 +1120,14 @@ describe("timeline write byte bounds", () => {
     database.close();
   });
 
-  it("tracks streamed byte counts incrementally without re-reading timeline_text per chunk", async () => {
+  it("tracks streamed byte counts incrementally without recounting timeline_text per chunk", async () => {
     const raw = openTestTimelineDatabase();
-    let textReads = 0;
-    const countTextRead = (query: string): void => {
-      if (/\bfrom\s+timeline_text\b/i.test(query)) textReads += 1;
+    let byteRecounts = 0;
+    // Compaction reads a row's chunks every 32 appends, so only the byte recount is counted.
+    const countByteRecount = (query: string): void => {
+      if (/\bsum\(octet_length\(text_json\)[^]*\bfrom\s+timeline_text\b/i.test(query)) {
+        byteRecounts += 1;
+      }
     };
     const instrumented: DaemonDatabase = {
       write: (fn) =>
@@ -1132,15 +1135,15 @@ describe("timeline write byte bounds", () => {
           fn({
             ...sql,
             get: (query, ...params) => {
-              countTextRead(query);
+              countByteRecount(query);
               return sql.get(query, ...params);
             },
             all: (query, ...params) => {
-              countTextRead(query);
+              countByteRecount(query);
               return sql.all(query, ...params);
             },
             iterate: (query, ...params) => {
-              countTextRead(query);
+              countByteRecount(query);
               return sql.iterate(query, ...params);
             },
           }),
@@ -1155,18 +1158,18 @@ describe("timeline write byte bounds", () => {
     for (let i = 0; i < 1_000; i += 1) {
       await timeline.append(scope, [entry({ type: "assistant_message", text: "x".repeat(16) })]);
     }
-    expect(textReads).toBe(0);
+    expect(byteRecounts).toBe(0);
     await timeline.close();
 
-    // A reopened backend reads timeline_text to recover once, then caches the count for later chunks.
+    // A reopened backend recounts timeline_text once, then caches the count for later chunks.
     const reopened = new AgentTimeline(new SqliteTimelineBackend(instrumented));
     await reopened.append(scope, [entry({ type: "assistant_message", text: "y".repeat(16) })]);
-    expect(textReads).toBeGreaterThan(0);
-    const afterReopen = textReads;
+    expect(byteRecounts).toBeGreaterThan(0);
+    const afterReopen = byteRecounts;
     for (let i = 0; i < 10; i += 1) {
       await reopened.append(scope, [entry({ type: "assistant_message", text: "z".repeat(16) })]);
     }
-    expect(textReads).toBe(afterReopen);
+    expect(byteRecounts).toBe(afterReopen);
     await reopened.close();
     raw.close();
   });
