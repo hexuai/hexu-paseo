@@ -14,9 +14,10 @@ export const NATIVE_PLUGIN_CACHE_ENV = "PASEO_NATIVE_PLUGIN_CACHE";
  */
 export function spawnNativeCompiler(stdio: StdioOptions): ChildProcess {
   const root = path.join(path.dirname(process.execPath), "plugin-runtime");
-  return spawnNativeSidecar(path.join(root, "paseo-plugin-compiler"), stdio, {
+  const exe = process.platform === "win32" ? ".exe" : "";
+  return spawnNativeSidecar(path.join(root, `paseo-plugin-compiler${exe}`), stdio, {
     ...process.env,
-    ESBUILD_BINARY_PATH: path.join(root, "esbuild"),
+    ESBUILD_BINARY_PATH: path.join(root, `esbuild${exe}`),
     [NATIVE_PLUGIN_CACHE_ENV]: path.join(resolvePaseoHome(), "native-plugins"),
   });
 }

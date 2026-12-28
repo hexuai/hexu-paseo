@@ -32,8 +32,10 @@ export async function compileNativePlugin(
 ): Promise<string> {
   if (!cache) throw new Error(`${NATIVE_PLUGIN_CACHE_ENV} is not set`);
   const revision = await readFile(path.join(runtime, "revision"), "utf8");
+  const isWin = process.platform === "win32";
+  const exe = isWin ? ".exe" : "";
   const key = createHash("sha256").update(revision).update("\0").update(bundle).digest("hex");
-  const executable = path.join(cache, `${key.slice(0, 32)}.plugin`);
+  const executable = path.join(cache, `${key.slice(0, 32)}.plugin${exe}`);
   if (await exists(executable)) return executable;
 
   // One fixed entry path: Porffor keys its object cache by it, so plugins share the SDK's objects.
@@ -44,15 +46,19 @@ export async function compileNativePlugin(
     await cp(path.join(runtime, "porffor-deps"), dependencies, { recursive: true });
   }
   await rm(path.join(work, "node_modules"), { force: true });
-  await symlink(path.join(runtime, "sdk", "node_modules"), path.join(work, "node_modules"));
+  await symlink(
+    path.join(runtime, "sdk", "node_modules"),
+    path.join(work, "node_modules"),
+    isWin ? "junction" : "dir",
+  );
   await writeFile(path.join(work, "plugin.mjs"), bundle);
   const runner = path.join(runtime, "sdk/packages/server/src/server/plugins/native-plugin.ts");
   await writeFile(
     path.join(work, "entry.mjs"),
     `import contribute from "./plugin.mjs";\nimport { runNativePlugin } from ${JSON.stringify(runner)};\nrunNativePlugin(contribute);\n`,
   );
-  const output = path.join(work, "plugin");
-  await runPorffor(path.join(runtime, "porf"), work, output);
+  const output = path.join(work, `plugin${exe}`);
+  await runPorffor(path.join(runtime, `porf${exe}`), work, output);
   await rename(output, executable);
   await pruneCache(cache, path.basename(executable));
   return executable;
@@ -65,7 +71,7 @@ function runPorffor(porffor: string, work: string, output: string): Promise<void
     const child = spawn(porffor, args, {
       cwd: work,
       // Porffor caches objects and dependencies under HOME.
-      env: { ...process.env, HOME: work, TMPDIR: work },
+      env: { ...process.env, HOME: work, USERPROFILE: work, TMPDIR: work },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let log = "";

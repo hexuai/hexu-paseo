@@ -76,19 +76,22 @@ for (const directory of directories) {
     if (error.code !== "ENOENT") throw error;
   });
 }
+const isWin = process.platform === "win32";
 await mkdir(path.join(sdkDir, "node_modules/@getpaseo"), { recursive: true });
 for (const name of ["client", "plugin", "protocol", "relay"]) {
   const link = path.join(sdkDir, "node_modules/@getpaseo", name);
-  await symlink(`../../packages/${name}`, link);
+  const target = isWin ? path.join(sdkDir, "packages", name) : `../../packages/${name}`;
+  await symlink(target, link, isWin ? "junction" : "dir");
 }
 await writeFile(path.join(outDir, "revision"), hash.digest("hex"));
 
 const esbuildPackage = createRequire(path.join(packageRoot, "package.json")).resolve(
   "esbuild/package.json",
 );
+const esbuildSubpath = isWin ? "esbuild.exe" : "bin/esbuild";
 await copyFile(
-  createRequire(esbuildPackage).resolve(`@esbuild/${process.platform}-${process.arch}/bin/esbuild`),
-  path.join(outDir, "esbuild"),
+  createRequire(esbuildPackage).resolve(`@esbuild/${process.platform}-${process.arch}/${esbuildSubpath}`),
+  path.join(outDir, isWin ? "esbuild.exe" : "esbuild"),
 );
 await cp(path.resolve(values["porffor-deps"]), path.join(outDir, "porffor-deps"), {
   recursive: true,
