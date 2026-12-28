@@ -331,6 +331,7 @@ export const MutableDaemonConfigSchema = z
       .object({
         maxProcessesPerSecond: z.number().int().positive(),
         maxProcessConcurrency: z.number().int().positive(),
+        useUgit: z.boolean().optional(),
       })
       .optional(),
     app: z.object({ baseUrl: z.string() }).optional(),
@@ -371,6 +372,13 @@ export const MutableDaemonConfigPatchSchema = z
     usage: z.object({ enabled: z.boolean() }).optional(),
     // COMPAT(legacyToolsConfig): added in v0.18.2, keep while older clients patch browserTools.enabled.
     browserTools: MutableBrowserToolsConfigSchema.partial().optional(),
+    git: z
+      .object({
+        maxProcessesPerSecond: z.number().int().positive().optional(),
+        maxProcessConcurrency: z.number().int().positive().optional(),
+        useUgit: z.boolean().optional(),
+      })
+      .optional(),
     providers: z
       .record(z.string(), MutableDaemonProviderConfigSchema.partial().passthrough())
       .optional(),

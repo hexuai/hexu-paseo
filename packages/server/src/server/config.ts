@@ -834,6 +834,9 @@ function resolveCoreDaemonOverridePaths(
   ) {
     paths.push("daemon.git.maxProcessConcurrency");
   }
+  if (parseBooleanEnv(env.PASEO_GIT_USE_UGIT) !== undefined) {
+    paths.push("daemon.git.useUgit");
+  }
   if (env.PASEO_APP_BASE_URL !== undefined) paths.push("app.baseUrl");
   if (env.PASEO_PASSWORD?.trim()) paths.push("daemon.auth.password");
   return paths;

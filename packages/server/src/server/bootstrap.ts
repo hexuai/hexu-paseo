@@ -410,6 +410,7 @@ export interface PaseoDaemonConfig {
   git?: {
     maxProcessesPerSecond: number;
     maxProcessConcurrency: number;
+    useUgit?: boolean;
   };
   autoArchiveAfterMerge?: boolean;
   enableTerminalAgentHooks?: boolean;
@@ -1226,6 +1227,10 @@ async function assemblePaseoDaemon({
     if (git) configureGitProcessPolicy(git);
   });
   daemonConfigStore.onFieldChange("git.maxProcessConcurrency", () => {
+    const git = daemonConfigStore.get().git;
+    if (git) configureGitProcessPolicy(git);
+  });
+  daemonConfigStore.onFieldChange("git.useUgit", () => {
     const git = daemonConfigStore.get().git;
     if (git) configureGitProcessPolicy(git);
   });

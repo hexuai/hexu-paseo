@@ -27,6 +27,7 @@ import { terminateWithTreeKill, type ProcessTerminator } from "./tree-kill.js";
 import {
   GitProcessScheduler,
   type GitProcessPriority,
+  resolveGitExecutable as resolveConfiguredGitBinary,
   resolveGitProcessPolicy,
   type GitProcessPolicy,
 } from "./git-process-scheduler.js";
@@ -47,13 +48,13 @@ export function __resetGitExecutableCacheForTests(): void {
   inFlightGitPathLookups.clear();
 }
 
-async function findGitInPosixPath(pathEnv: string): Promise<string | null> {
+async function findBinaryInPosixPath(pathEnv: string, binary: string): Promise<string | null> {
   const dirs = pathEnv.split(delimiter);
   for (let i = 0; i < dirs.length; i++) {
     const dir = dirs[i]!;
     // Empty or relative PATH entries depend on cwd; let the OS resolve those.
     if (!dir || !isAbsolute(dir)) return null;
-    const candidate = join(dir, "git");
+    const candidate = join(dir, binary);
     try {
       const info = await stat(candidate);
       if (!info.isFile()) continue;
@@ -83,31 +84,40 @@ async function resolveGitExecutable(
   env: ProcessEnvRecord | undefined,
   envOverlay: ProcessEnvRecord | undefined,
 ): Promise<string> {
-  if (process.platform === "win32") return "git";
+  const binary = getConfiguredGitExecutable();
+  if (process.platform === "win32") return binary;
   const pathEnv = getEffectivePathEnv(env, envOverlay);
-  if (!pathEnv) return "git";
-  const cached = resolvedGitPathCache.get(pathEnv);
+  if (!pathEnv) return binary;
+  const cacheKey = `${binary}\0${pathEnv}`;
+  const cached = resolvedGitPathCache.get(cacheKey);
   if (cached !== undefined) return cached;
-  const pending = inFlightGitPathLookups.get(pathEnv);
+  const pending = inFlightGitPathLookups.get(cacheKey);
   if (pending !== undefined) return pending;
   const generation = gitPathCacheGeneration;
-  const lookup = findGitInPosixPath(pathEnv)
+  const lookup = (async () => {
+    const primary = await findBinaryInPosixPath(pathEnv, binary);
+    if (primary !== null) return primary;
+    if (binary !== "git") {
+      const fallback = await findBinaryInPosixPath(pathEnv, "git");
+      if (fallback !== null) return fallback;
+    }
+    return "git";
+  })()
     .then((resolved) => {
-      if (resolved === null) return "git";
       if (generation === gitPathCacheGeneration) {
         if (resolvedGitPathCache.size >= MAX_GIT_PATH_CACHE_ENTRIES) {
           resolvedGitPathCache.clear();
         }
-        resolvedGitPathCache.set(pathEnv, resolved);
+        resolvedGitPathCache.set(cacheKey, resolved);
       }
       return resolved;
     })
     .finally(() => {
-      if (inFlightGitPathLookups.get(pathEnv) === lookup) {
-        inFlightGitPathLookups.delete(pathEnv);
+      if (inFlightGitPathLookups.get(cacheKey) === lookup) {
+        inFlightGitPathLookups.delete(cacheKey);
       }
     });
-  inFlightGitPathLookups.set(pathEnv, lookup);
+  inFlightGitPathLookups.set(cacheKey, lookup);
   return lookup;
 }
 
@@ -134,9 +144,24 @@ function createGitCommandRuntimeMetricsWindow(policy: GitProcessPolicy) {
   });
 }
 
-export function configureGitProcessPolicy(policy: GitProcessPolicy): void {
-  gitProcessScheduler = new GitProcessScheduler(policy);
-  gitRuntimeMetrics = createGitCommandRuntimeMetricsWindow(policy);
+export function getConfiguredGitExecutable(): "git" | "ugit" {
+  return resolveConfiguredGitBinary(gitProcessScheduler.policy);
+}
+
+export function configureGitProcessPolicy(policy: Partial<GitProcessPolicy>): void {
+  const prevUseUgit = gitProcessScheduler.policy.useUgit;
+  const merged: GitProcessPolicy = {
+    maxProcessesPerSecond:
+      policy.maxProcessesPerSecond ?? gitProcessScheduler.policy.maxProcessesPerSecond,
+    maxProcessConcurrency:
+      policy.maxProcessConcurrency ?? gitProcessScheduler.policy.maxProcessConcurrency,
+    useUgit: policy.useUgit ?? prevUseUgit,
+  };
+  if (merged.useUgit !== prevUseUgit) {
+    resetResolvedGitPathCache();
+  }
+  gitProcessScheduler = new GitProcessScheduler(merged);
+  gitRuntimeMetrics = createGitCommandRuntimeMetricsWindow(merged);
 }
 
 export interface GitCommandOptions {
@@ -438,7 +463,7 @@ function executeGitCommand<Output>(
       const logger = typeof options.logger?.trace === "function" ? options.logger : undefined;
       const traceContext = logger
         ? {
-            command: "git",
+            command: getConfiguredGitExecutable(),
             args,
             cwd: options.cwd,
             timeout,
@@ -821,7 +846,7 @@ export function runGitWithLiteralPaths(
 }
 
 function formatGitCommand(args: string[]): string {
-  return ["git", ...args].join(" ");
+  return [getConfiguredGitExecutable(), ...args].join(" ");
 }
 
 function getGitOperation(args: string[]): string {

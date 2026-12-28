@@ -19,6 +19,9 @@ const TIMESTAMP_HEADER_RE = /^(?:(?:Created At|Completed At): [^\r\n]*\r?\n)+/;
 const COMPLETED_AT_HEADER_RE = /^Completed At:\s*([^\r\n]+)/m;
 const CREATED_AT_HEADER_RE = /^Created At:\s*([^\r\n]+)/m;
 export const IDLE_NOTICE_RE = /^Subagent\s+([^\s]+)\s+has gone idle\.?$/;
+export const SWARM_BOARD_MESSAGE_RE = /^\[swarm\]\s+new board message\b/;
+export const SWARM_BOARD_WAKE_RE = /<SYSTEM_MESSAGE>\s*\[board\]\s+the latest message\b/;
+export const SWARM_MODEL_SWITCH_RE = /<SYSTEM_MESSAGE>\s*You switched to the model\b/;
 export const SENDER_RE = /\bsender=([^\s\]]+)/;
 const MESSAGE_TIMESTAMP_RE = /\btimestamp=([^\s\]]+)/;
 const SYSTEM_MESSAGE_CONTENT_RE =
@@ -39,6 +42,33 @@ const activeSubagentListSchema = z.array(
     state: z.string().optional(),
   }),
 );
+
+const swarmAddedSchema = z.object({
+  status: z.literal("added"),
+  conversation_id: z.string().min(1),
+  name: z.string().optional(),
+  model: z.string().optional(),
+  model_display_name: z.string().optional(),
+  workspace: z.string().optional(),
+});
+
+export interface SwarmAddedRecord {
+  conversationId: string;
+  name?: string;
+  model?: string;
+  workspace?: string;
+}
+
+const swarmStatusSchema = z.object({
+  members: z.array(
+    z.object({
+      name: z.string().min(1),
+      role: z.string().optional(),
+      state: z.string().optional(),
+      killed: z.boolean().optional(),
+    }),
+  ),
+});
 
 export interface RawTranscriptToolCall {
   name?: unknown;
@@ -443,6 +473,38 @@ export function parseManagedSubagentsList(
   try {
     const parsed = activeSubagentListSchema.safeParse(JSON.parse(jsonLine));
     return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseSwarmAdded(content: string): SwarmAddedRecord | null {
+  const jsonText = extractBraceJsonObject(content, 0);
+  if (!jsonText) return null;
+  try {
+    const parsed = swarmAddedSchema.safeParse(JSON.parse(jsonText));
+    if (!parsed.success || !isSafeSessionId(parsed.data.conversation_id)) return null;
+    return {
+      conversationId: parsed.data.conversation_id,
+      ...(trimmedString(parsed.data.name) ? { name: parsed.data.name!.trim() } : {}),
+      ...(trimmedString(parsed.data.model_display_name ?? parsed.data.model)
+        ? { model: (parsed.data.model_display_name ?? parsed.data.model)!.trim() }
+        : {}),
+      ...(trimmedString(parsed.data.workspace) ? { workspace: parsed.data.workspace!.trim() } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseSwarmStatus(
+  content: string,
+): z.infer<typeof swarmStatusSchema>["members"] | null {
+  const jsonText = extractBraceJsonObject(content, 0);
+  if (!jsonText) return null;
+  try {
+    const parsed = swarmStatusSchema.safeParse(JSON.parse(jsonText));
+    return parsed.success ? parsed.data.members : null;
   } catch {
     return null;
   }

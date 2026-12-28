@@ -370,6 +370,7 @@ export const PersistedConfigSchema = z
           .object({
             maxProcessesPerSecond: z.number().int().positive().optional(),
             maxProcessConcurrency: z.number().int().positive().optional(),
+            useUgit: z.boolean().optional(),
           })
           .strict()
           .optional(),

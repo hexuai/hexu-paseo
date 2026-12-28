@@ -165,6 +165,16 @@ export interface AntigravityManageSubagentsInput {
   conversationIds?: string[];
 }
 
+export interface AntigravitySwarmInput {
+  action?: string;
+  name?: string;
+  brief?: string;
+  model?: string;
+  workspace?: string;
+  title?: string;
+  fork?: string;
+}
+
 /** The ACP `rawOutput` as text for a plain-text detail, matching the unknown detail's output. */
 function toolOutputText(output: JsonValue): string | undefined {
   if (typeof output === "string") return nonEmpty(output);
@@ -234,6 +244,36 @@ export function parseManageSubagentsInput(
     action,
     ...(conversationIds && conversationIds.length > 0 ? { conversationIds } : {}),
   };
+}
+
+function optionalString(record: Record<string, JsonValue>, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === "string" ? nonEmpty(value) : undefined;
+}
+
+export function parseSwarmInput(input: JsonValue): AntigravitySwarmInput | undefined {
+  if (!isPlainRecord(input)) return undefined;
+  const result: AntigravitySwarmInput = {
+    action: optionalString(input, "action"),
+    name: optionalString(input, "name"),
+    brief: optionalString(input, "brief"),
+    model: optionalString(input, "model"),
+    workspace: optionalString(input, "workspace"),
+    title: optionalString(input, "title"),
+    fork: optionalString(input, "fork"),
+  };
+  if (
+    !result.action &&
+    !result.name &&
+    !result.brief &&
+    !result.model &&
+    !result.workspace &&
+    !result.title &&
+    !result.fork
+  ) {
+    return undefined;
+  }
+  return result;
 }
 
 export function buildSubAgentDetail(params: {
@@ -373,6 +413,87 @@ function defineSubagentPlainTextDetail(input: JsonValue): ProviderToolCallDetail
   };
 }
 
+function swarmPlainTextDetail(
+  input: JsonValue,
+  outputText?: string,
+): ProviderToolCallDetail | undefined {
+  const parsed = parseSwarmInput(input);
+  const trimmedOutput = nonEmpty(outputText);
+  if (!parsed && !trimmedOutput) return undefined;
+  const target = parsed?.name ?? parsed?.title;
+  const label = [parsed?.action, target].filter(Boolean).join(" ");
+  const headerLines = [
+    parsed?.action ? `Action: ${parsed.action}` : null,
+    parsed?.name ? `Name: ${parsed.name}` : null,
+    parsed?.title ? `Title: ${parsed.title}` : null,
+    parsed?.model ? `Model: ${parsed.model}` : null,
+    parsed?.workspace ? `Workspace: ${parsed.workspace}` : null,
+    parsed?.fork ? `Fork: ${parsed.fork}` : null,
+  ].filter(Boolean);
+  const sections = [headerLines.join("\n"), parsed?.brief, trimmedOutput].filter(Boolean);
+  return {
+    type: "plain_text",
+    icon: "bot",
+    ...(label ? { label } : {}),
+    ...(sections.length > 0 ? { text: sections.join("\n\n") } : {}),
+  };
+}
+
+function postMessagePlainTextDetail(input: JsonValue): ProviderToolCallDetail | undefined {
+  if (!isPlainRecord(input)) return undefined;
+  const text = optionalString(input, "text");
+  const channel = optionalString(input, "channel");
+  if (!text && !channel) return undefined;
+  return {
+    type: "plain_text",
+    icon: "bot",
+    label: channel ? `Post to #${channel}` : "Post to board",
+    ...(text ? { text } : {}),
+  };
+}
+
+function readBoardPlainTextDetail(
+  input: JsonValue,
+  outputText?: string,
+): ProviderToolCallDetail | undefined {
+  const record = isPlainRecord(input) ? input : undefined;
+  const channel = record ? optionalString(record, "channel") : undefined;
+  const since =
+    record && typeof record.since === "number" && Number.isFinite(record.since)
+      ? record.since
+      : undefined;
+  const trimmedOutput = nonEmpty(outputText);
+  const parts = [
+    "Read board",
+    channel ? `#${channel}` : null,
+    since !== undefined ? `since #${since}` : null,
+  ].filter(Boolean);
+  return {
+    type: "plain_text",
+    icon: "bot",
+    label: parts.join(" "),
+    ...(trimmedOutput ? { text: trimmedOutput } : {}),
+  };
+}
+
+function swarmWaitPlainTextDetail(
+  input: JsonValue,
+  outputText?: string,
+): ProviderToolCallDetail | undefined {
+  const since =
+    isPlainRecord(input) && typeof input.since === "number" && Number.isFinite(input.since)
+      ? input.since
+      : undefined;
+  const trimmedOutput = nonEmpty(outputText);
+  const label = since !== undefined ? `Wait after #${since}` : "Wait for board";
+  return {
+    type: "plain_text",
+    icon: "bot",
+    label,
+    ...(trimmedOutput ? { text: trimmedOutput } : {}),
+  };
+}
+
 function parseTranscriptCommandOutput(outputText: string | undefined): {
   output?: string;
   exitCode?: number;
@@ -410,6 +531,10 @@ const subagentToolDetails: Record<string, SubagentDetailMapper> = {
   send_message: sendMessagePlainTextDetail,
   manage_subagents: manageSubagentsPlainTextDetail,
   define_subagent: defineSubagentPlainTextDetail,
+  swarm: swarmPlainTextDetail,
+  post_message: postMessagePlainTextDetail,
+  read_board: readBoardPlainTextDetail,
+  swarm_wait: swarmWaitPlainTextDetail,
 };
 
 export function mapTranscriptToolDetail(
