@@ -2684,7 +2684,7 @@ describe.each(
       })),
     );
 
-    const first = await timeline.search(scope, { query: "target", batchSize: 50 });
+    const first = await timeline.search(scope, { query: "target" });
     expect(first.epoch).toBe("e-page");
     expect(first.retirementCount).toBe(0);
     expect(first.locations).toHaveLength(200);
@@ -2693,7 +2693,6 @@ describe.each(
     const second = await timeline.search(scope, {
       query: "target",
       cursor: first.nextCursor!,
-      batchSize: 50,
     });
     expect(second).toEqual({
       epoch: "e-page",
@@ -2727,7 +2726,7 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
         walked.push(row.seqStart);
       }
       expect(walked).toHaveLength(12);
-      const found = await timeline.search(scope, { query: "target", batchSize: 4 });
+      const found = await timeline.search(scope, { query: "target" });
       expect(found.locations).toHaveLength(12);
       expect(backend.fullHistoryReads).toBe(0);
     });
@@ -2736,16 +2735,13 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
       let batchesRead = 0;
       let triggerRewind: (() => void) | null = null;
       class MidSearchRewindBackend extends DeferredTimelineBackend {
-        override async rowsAfter(
-          scope: TimelineScope,
-          options: { afterSeq?: number; limit: number },
-        ) {
-          const rows = await super.rowsAfter(scope, options);
+        override async searchRows(...args: Parameters<DeferredTimelineBackend["searchRows"]>) {
+          const page = await super.searchRows(...args);
           batchesRead += 1;
           if (batchesRead === 1) {
             triggerRewind?.();
           }
-          return rows;
+          return page;
         }
       }
       const backend = new MidSearchRewindBackend(create());
@@ -2754,7 +2750,7 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
       await timeline.create(scope, { epoch: "e-rw" });
       await timeline.append(
         scope,
-        Array.from({ length: 20 }, (_, index) => ({
+        Array.from({ length: 600 }, (_, index) => ({
           item: {
             type: "user_message" as const,
             text: "target",
@@ -2762,7 +2758,7 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
           },
         })),
       );
-      const intent = await timeline.beginRewind(scope, "u-15");
+      const intent = await timeline.beginRewind(scope, "u-550");
       await timeline.recordRewindCut(scope, intent.id, { kind: "at_target" });
 
       // Queue completeRewind while batch 1 is still inside `this.run`, so the per-agent queue
@@ -2772,7 +2768,7 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
         rewindCompletion = timeline.completeRewind(scope, intent.id);
       };
 
-      const searchPromise = timeline.search(scope, { query: "target", batchSize: 5 });
+      const searchPromise = timeline.search(scope, { query: "absent" });
       await expect(searchPromise).rejects.toThrow(TimelineHistoryChangedError);
       await expect(searchPromise).rejects.toThrow("History changed; search again");
 

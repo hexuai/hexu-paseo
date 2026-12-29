@@ -11,6 +11,7 @@ import { createTestLogger } from "../../test-utils/test-logger.js";
 import { openDaemonDatabase, type DaemonDatabase } from "../database/index.js";
 import { interceptDatabase, queryPlan, type RecordedQuery } from "../test-utils/database.js";
 import {
+  agentListIndexesSchema,
   agentStorageSchema,
   parseStoredAgentRecord,
   type StoredAgentRecord,
@@ -40,7 +41,7 @@ describe("AgentStorage", () => {
   function openDatabase(): DaemonDatabase {
     const database = openDaemonDatabase({
       path: ":memory:",
-      modules: [agentStorageSchema],
+      modules: [agentStorageSchema, agentListIndexesSchema],
       logger,
     });
     opened.push(database);
@@ -261,6 +262,44 @@ describe("AgentStorage", () => {
     expect(
       await storage.lastUserMessageAtByWorkspace(["one"], { excludeAgentIds: ["old"] }),
     ).toEqual(new Map());
+  });
+
+  test("prompt times of a few workspaces read those workspaces, matching a full scan", async () => {
+    const database = openDatabase();
+    const queries: RecordedQuery[] = [];
+    const observed = openStorage(
+      interceptDatabase(database, { onQuery: (query) => queries.push(query) }),
+    );
+    // Seeded mix: archived, internal, background, tied and missing prompt times.
+    const at = (i: number) => new Date(Date.UTC(2026, 0, 1, 0, i % 11)).toISOString();
+    for (let i = 0; i < 400; i++) {
+      await observed.upsert({
+        ...storedRecord(`agent-${i}`),
+        workspaceId: i % 97 === 0 ? undefined : `ws-${(i * 7) % 90}`,
+        lastUserMessageAt: i % 4 === 0 ? null : at(i),
+        archivedAt: i % 3 === 0 ? at(i) : null,
+        internal: i % 13 === 0,
+        background: i % 17 === 0,
+      });
+    }
+    const ids = Array.from({ length: 90 }, (_, i) => `ws-${(i * 37) % 90}`);
+    const excluded = ["agent-1", "agent-2", "agent-2", "unknown"];
+    for (const excludeAgentIds of [[], excluded]) {
+      const all = await observed.lastUserMessageAtByWorkspace(undefined, { excludeAgentIds });
+      for (const size of [0, 1, 2, 9, 63, 64, 65, 90]) {
+        const requested = new Set([...ids.slice(0, size), ...(size === 2 ? ["absent"] : [])]);
+        queries.length = 0;
+        const times = await observed.lastUserMessageAtByWorkspace(requested, {
+          excludeAgentIds,
+          workspaceOrder: "storage",
+        });
+        expect(Array.from(times)).toEqual(Array.from(all).filter(([id]) => requested.has(id)));
+        expect(queries).toHaveLength(1);
+        expect(queries[0]!.sql.includes("workspace_id IN"), `${requested.size} ids`).toBe(
+          requested.size <= 64,
+        );
+      }
+    }
   });
 
   test("single-agent lookups keep allocations bounded with a large stored history", async () => {
@@ -1359,6 +1398,25 @@ describe("AgentStorage", () => {
         expect(plan).not.toContain("TEMP B-TREE");
       }
       expect(sql).not.toContain("record_json");
+    }
+  });
+
+  test("reads a page in creation order off its index", async () => {
+    const database = openDatabase();
+    const queries: RecordedQuery[] = [];
+    const observed = openStorage(
+      interceptDatabase(database, { onQuery: (query) => queries.push(query) }),
+    );
+    await observed.upsert({ ...storedRecord("a"), workspaceId: "w" });
+    for (const direction of ["asc", "desc"] as const) {
+      queries.length = 0;
+      await observed.listOrdered({ key: "created_at", direction, archived: "include", limit: 1 });
+      expect(queries).not.toEqual([]);
+      for (const query of queries) {
+        const plan = queryPlan(database, query).join("; ");
+        expect(plan).toContain("USING INDEX idx_agents_created");
+        expect(plan).not.toContain("TEMP B-TREE");
+      }
     }
   });
 

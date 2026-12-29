@@ -1,11 +1,6 @@
 import type MarkdownIt from "markdown-it";
 import { setImmediate } from "node:timers/promises";
-import type { AgentTimelineRow } from "../../agent-timeline-store-types.js";
-import {
-  projectTimelineRows,
-  type ProjectedTimelineRow,
-  type TimelineSearchPage,
-} from "../../timeline-projection.js";
+import type { TimelineSearchPage } from "../../timeline-projection.js";
 import { normalizeSearchText, stripSearchCarriageReturns } from "./search-text.js";
 
 let loadedMarkdown: MarkdownIt | undefined;
@@ -29,10 +24,12 @@ export interface TimelineSearchLocation {
 
 export type SearchLocation = TimelineSearchLocation;
 
-type SearchInput = { query: string; cursor?: number; pageSize?: number } & (
-  | { rows: readonly AgentTimelineRow[] }
-  | { batches: AsyncIterable<TimelineSearchPage["rows"]> }
-);
+interface SearchInput {
+  query: string;
+  cursor?: number;
+  /** Rows in ascending `seqStart` order. */
+  batches: AsyncIterable<TimelineSearchPage["rows"]>;
+}
 
 /** A merged reply is searchable once its last source sequence is in the page's coverage. */
 export async function* readSearchBatches(
@@ -213,28 +210,8 @@ function countMessageMatches(
   return countMatches(raw, compiled);
 }
 
-export async function matchTimelineSearchRow(
-  entry: ProjectedTimelineRow,
-  compiled: CompiledSearchQuery,
-): Promise<TimelineSearchLocation | null> {
-  const item = entry.item;
-  if (item.type !== "user_message" && item.type !== "assistant_message") return null;
-  const raw = stripSearchCarriageReturns(item.text);
-  if (!mayContainQuery(raw, compiled.terms)) return null;
-  const resolvedMarkdown = resolveMessageMarkdown(raw, item.type);
-  const markdown =
-    resolvedMarkdown instanceof Promise ? await resolvedMarkdown : resolvedMarkdown;
-  const count = countMessageMatches(raw, compiled, markdown);
-  if (!count) return null;
-  return {
-    seq: entry.seqEnd,
-    role: item.type === "user_message" ? "user" : "assistant",
-    count,
-  };
-}
-
 export async function searchTimeline(input: SearchInput) {
-  const { query, cursor = 0, pageSize = TIMELINE_SEARCH_PAGE_SIZE } = input;
+  const { query, cursor = 0, batches } = input;
   const locations: TimelineSearchLocation[] = [];
   const trimmedQuery = query.trim();
   if (!trimmedQuery) return { locations, nextCursor: null };
@@ -242,18 +219,13 @@ export async function searchTimeline(input: SearchInput) {
   const { terms } = compiled;
   let lastYield = performance.now();
   let inspected = 0;
-  const batches =
-    "batches" in input
-      ? input.batches
-      : [projectTimelineRows({ rows: input.rows, mode: "projected" })];
+  // A reply that grows between pages is read again, and must be reported once.
+  let searched = cursor;
   for await (const batch of batches) {
     for (const entry of batch) {
       const item = entry.item;
-      const text =
-        entry.seqEnd > cursor && (item.type === "user_message" || item.type === "assistant_message")
-          ? item.text
-          : undefined;
-      const raw = text === undefined ? undefined : stripSearchCarriageReturns(text);
+      const raw = entry.seqStart > searched ? stripSearchCarriageReturns(item.text) : undefined;
+      if (raw !== undefined) searched = entry.seqStart;
       const candidate = raw !== undefined && mayContainQuery(raw, terms);
       // Check the clock before parsing Markdown and periodically while scanning misses.
       if ((candidate || (++inspected & 31) === 0) && performance.now() - lastYield >= 8) {
@@ -266,8 +238,8 @@ export async function searchTimeline(input: SearchInput) {
         resolvedMarkdown instanceof Promise ? await resolvedMarkdown : resolvedMarkdown;
       const count = countMessageMatches(raw, compiled, markdown);
       if (!count) continue;
-      if (locations.length === pageSize) {
-        return { locations, nextCursor: locations[pageSize - 1]!.seq };
+      if (locations.length === TIMELINE_SEARCH_PAGE_SIZE) {
+        return { locations, nextCursor: locations[TIMELINE_SEARCH_PAGE_SIZE - 1]!.seq };
       }
       locations.push({
         seq: entry.seqEnd,

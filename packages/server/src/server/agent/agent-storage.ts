@@ -11,15 +11,19 @@ import {
   AgentStatusSchema,
 } from "../messages.js";
 import { toStoredAgentRecord } from "./agent-projections.js";
+import { importPreviousForkAgents } from "../previous-fork-import.js";
 import { importLegacyAgentRecords } from "./agent-storage-legacy.js";
 import {
   AgentStorageTable,
+  agentListIndexesSchema,
   agentStorageSchema,
   encodeAgentRecord,
   isMidTurn,
   type ImportHoldings,
   providerSessionHandles,
   type AgentHead,
+  type AgentCount,
+  type AgentListQuery,
   type AgentOrderBatch,
   type AgentOrderQuery,
 } from "./agent-storage-table.js";
@@ -902,9 +906,11 @@ function parseStoredAgentRecordFast(value: unknown): StoredAgentRecord | typeof 
   return out;
 }
 
-export { agentStorageSchema, isMidTurn, providerSessionHandles };
+export { agentListIndexesSchema, agentStorageSchema, isMidTurn, providerSessionHandles };
 export type {
   AgentHead,
+  AgentCount,
+  AgentListQuery,
   AgentListRow,
   AgentOrderKey,
   AgentOrderPosition,
@@ -1113,6 +1119,15 @@ export class AgentStorage {
     return table.readOrdered(query);
   }
 
+  /** How many agents `listOrdered` would list, without reading their records. */
+  async countListed(
+    query: AgentListQuery,
+    excludeAgentIds: readonly string[],
+  ): Promise<AgentCount[]> {
+    const table = await this.load();
+    return table.readCounts(query, excludeAgentIds);
+  }
+
   /** Archived records that still say a turn was under way, for startup to close. */
   async listArchivedMidTurn(): Promise<StoredAgentRecord[]> {
     const table = await this.load();
@@ -1192,7 +1207,8 @@ export class AgentStorage {
     if (workspaceIds === undefined) {
       return table.readLastUserMessageTimes({ workspaceIds: undefined, excludeAgentIds });
     }
-    if (workspaceIds instanceof Set && (options?.workspaceOrder === "storage" || workspaceIds.size > 64)) {
+    // Both queries return workspaces in id order. One scan is cheaper than looking up many.
+    if (workspaceIds instanceof Set && workspaceIds.size > 64) {
       const allTimes = table.readLastUserMessageTimes({ workspaceIds: undefined, excludeAgentIds });
       const filtered = new Map<string, string>();
       for (const [workspaceId, at] of allTimes) {
@@ -1435,6 +1451,13 @@ export class AgentStorage {
     const table = new AgentStorageTable(this.database, (json, agentId) =>
       this.decodeRecord(json, agentId),
     );
+    await importPreviousForkAgents({
+      database: this.database,
+      table,
+      directory: this.baseDir,
+      parse: parseStoredAgentRecord,
+      logger: this.logger,
+    });
     const imported =
       table.readLegacyImport() ??
       (await importLegacyAgentRecords({

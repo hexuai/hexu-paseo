@@ -9,18 +9,20 @@ it("keeps every matching page after normalizing projected text", async () => {
   const pages: TimelineSearchPage["rows"][] = [
     [
       {
+        seqStart: 1,
         seqEnd: 1,
         item: { type: "assistant_message", text: "KELVIN &amp; BREA\rK and **split** words" },
       },
     ],
-    [{ seqEnd: 2, item: { type: "user_message", text: "before\0marker 1234567" } }],
+    [{ seqStart: 2, seqEnd: 2, item: { type: "user_message", text: "before\0marker 1234567" } }],
     [
       {
+        seqStart: 3,
         seqEnd: 3,
         item: { type: "assistant_message", text: "emoji 🧪 and a surrogate \uD800 suffix" },
       },
     ],
-    [{ seqEnd: 4, item: { type: "assistant_message", text: "before\t\tlast" } }],
+    [{ seqStart: 4, seqEnd: 4, item: { type: "assistant_message", text: "before\t\tlast" } }],
   ];
   async function* scan(candidates: TimelineSearchPage["rows"][]) {
     yield* candidates;
@@ -122,6 +124,7 @@ it("learns completed SQLite pages and preserves matches after append, rewind, an
 it("matches reference bloom bits across ASCII, CR, HTML entities, Unicode, and roles", () => {
   const rows: TimelineSearchPage["rows"] = [
     {
+      seqStart: 1,
       seqEnd: 1,
       item: {
         type: "user_message",
@@ -129,6 +132,7 @@ it("matches reference bloom bits across ASCII, CR, HTML entities, Unicode, and r
       },
     },
     {
+      seqStart: 2,
       seqEnd: 2,
       item: {
         type: "assistant_message",
@@ -136,6 +140,7 @@ it("matches reference bloom bits across ASCII, CR, HTML entities, Unicode, and r
       },
     },
     {
+      seqStart: 3,
       seqEnd: 3,
       item: {
         type: "user_message",
@@ -143,6 +148,7 @@ it("matches reference bloom bits across ASCII, CR, HTML entities, Unicode, and r
       },
     },
     {
+      seqStart: 4,
       seqEnd: 4,
       item: {
         type: "assistant_message",
