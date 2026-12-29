@@ -201,14 +201,17 @@ function deriveOpencodeTaskDetail(
     return null;
   }
 
-  const subAgentType = normalizeSubAgentText(input.subagent_type ?? input.subAgentType);
-  const description = normalizeSubAgentText(input.description);
+  const subAgentType = normalizeSubAgentText(
+    input.subagent_type ?? input.subAgentType ?? input.agent ?? input.subagent,
+  );
+  const description = normalizeSubAgentText(input.description ?? input.prompt);
   if (!subAgentType && !description) {
     return null;
   }
 
   const childSessionId =
-    normalizeSubAgentText(metadata?.sessionId) ?? extractOpenCodeTaskSessionId(output);
+    normalizeSubAgentText(metadata?.sessionId ?? metadata?.sessionID) ??
+    extractOpenCodeTaskSessionId(output);
   return {
     type: "sub_agent",
     ...(subAgentType ? { subAgentType } : {}),

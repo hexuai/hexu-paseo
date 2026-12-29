@@ -526,11 +526,35 @@ type SubagentDetailMapper = (
   outputText?: string,
 ) => ProviderToolCallDetail | undefined;
 
+function runWorkflowPlainTextDetail(
+  input: JsonValue,
+  outputText?: string,
+): ProviderToolCallDetail | undefined {
+  const record = isPlainRecord(input) ? input : undefined;
+  const description = record ? optionalString(record, "Description") : undefined;
+  const scriptPath = record ? optionalString(record, "ScriptPath") : undefined;
+  const cwd = record ? optionalString(record, "Cwd") : undefined;
+  const trimmedOutput = nonEmpty(outputText);
+  if (!description && !scriptPath && !trimmedOutput) return undefined;
+  const headerLines = [
+    scriptPath ? `Script: ${scriptPath}` : null,
+    cwd ? `Cwd: ${cwd}` : null,
+  ].filter(Boolean);
+  const sections = [headerLines.join("\n"), description, trimmedOutput].filter(Boolean);
+  return {
+    type: "plain_text",
+    icon: "bot",
+    label: description ?? scriptPath ?? "Run workflow",
+    ...(sections.length > 0 ? { text: sections.join("\n\n") } : {}),
+  };
+}
+
 const subagentToolDetails: Record<string, SubagentDetailMapper> = {
   invoke_subagent: invokeSubagentPlainTextDetail,
   send_message: sendMessagePlainTextDetail,
   manage_subagents: manageSubagentsPlainTextDetail,
   define_subagent: defineSubagentPlainTextDetail,
+  run_workflow: runWorkflowPlainTextDetail,
   swarm: swarmPlainTextDetail,
   post_message: postMessagePlainTextDetail,
   read_board: readBoardPlainTextDetail,

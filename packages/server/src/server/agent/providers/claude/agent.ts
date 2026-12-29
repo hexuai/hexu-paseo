@@ -8041,7 +8041,8 @@ function readClaudeReplayResume(
   ) {
     return null;
   }
-  const target = readNonEmptyString(toObjectRecord(block.input)?.to);
+  const input = toObjectRecord(block.input);
+  const target = readNonEmptyString(input?.to) ?? readNonEmptyString(input?.recipient);
   return target ? { id: block.id, target } : null;
 }
 

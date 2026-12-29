@@ -170,9 +170,23 @@ interface CodexCollabAgentToolCallItem {
   status?: string;
   error?: unknown;
   prompt?: string | null;
+  message?: string | null;
   tool?: string;
+  agentType?: string | null;
+  agent_type?: string | null;
+  nickname?: string | null;
+  agentNickname?: string | null;
+  agent_nickname?: string | null;
+  agentRole?: string | null;
+  agent_role?: string | null;
+  newThreadId?: string | null;
+  new_thread_id?: string | null;
+  threadId?: string | null;
+  thread_id?: string | null;
   receiverThreadIds?: string[];
+  receiver_thread_ids?: string[];
   agentsStates?: Record<string, unknown>;
+  agents_states?: Record<string, unknown>;
 }
 
 interface CodexSubAgentActivityItem {
@@ -256,6 +270,7 @@ function validateCollabAgentToolCallItem(
   if (
     !isOptionalString(item.status) ||
     !isNullishString(item.prompt) ||
+    !isNullishString(item.message) ||
     !isOptionalString(item.tool)
   ) {
     return null;
@@ -263,10 +278,19 @@ function validateCollabAgentToolCallItem(
   if (item.receiverThreadIds !== undefined && !isStringArray(item.receiverThreadIds)) {
     return null;
   }
+  if (item.receiver_thread_ids !== undefined && !isStringArray(item.receiver_thread_ids)) {
+    return null;
+  }
   if (item.agentsStates !== undefined && !isRecord(item.agentsStates)) {
     return null;
   }
-  return item as unknown as CodexCollabAgentToolCallItem;
+  if (item.agents_states !== undefined && !isRecord(item.agents_states)) {
+    return null;
+  }
+  return {
+    ...(item as unknown as CodexCollabAgentToolCallItem),
+    type: "collabAgentToolCall",
+  };
 }
 
 function validateSubAgentActivityItem(
@@ -304,6 +328,7 @@ function parseCodexThreadItem(item: unknown): CodexThreadItem | null {
         ? (item as unknown as CodexWebSearchItem)
         : null;
     case "collabAgentToolCall":
+    case "collab_agent_tool_call":
       return validateCollabAgentToolCallItem(item);
     case "subAgentActivity":
       return validateSubAgentActivityItem(item);
@@ -825,21 +850,49 @@ function readStatus(value: unknown): string | undefined {
   return typeof value.status === "string" ? value.status : undefined;
 }
 
+export function normalizeCodexCollabToolName(
+  tool: string | undefined,
+): "spawnAgent" | "sendInput" | "wait" | "closeAgent" | "resumeAgent" | undefined {
+  switch (tool?.trim()) {
+    case "spawnAgent":
+    case "spawn_agent":
+      return "spawnAgent";
+    case "sendInput":
+    case "send_input":
+      return "sendInput";
+    case "wait":
+    case "waitAgent":
+    case "wait_agent":
+      return "wait";
+    case "closeAgent":
+    case "close_agent":
+      return "closeAgent";
+    case "resumeAgent":
+    case "resume_agent":
+      return "resumeAgent";
+    default:
+      return undefined;
+  }
+}
+
 export function normalizeCollabAgentChildStatus(
   status: string,
   tool?: string,
 ): ToolCallTimelineItem["status"] {
+  const normalizedTool = normalizeCodexCollabToolName(tool);
   const normalized = status.trim().toLowerCase();
   switch (normalized) {
     case "error":
     case "errored":
-      return tool === "wait" || tool === "closeAgent" ? "failed" : "running";
+      return normalizedTool === "wait" || normalizedTool === "closeAgent" ? "failed" : "running";
     case "running":
     case "pendinginit":
-      return tool === "closeAgent" ? "canceled" : "running";
+    case "pending_init":
+      return normalizedTool === "closeAgent" ? "canceled" : "running";
     case "shutdown":
       return "canceled";
     case "notfound":
+    case "not_found":
       return "failed";
     default:
       return normalizeToolCallStatus(status, null, null);
@@ -858,12 +911,13 @@ function resolveCollabAgentStatus(
     return "failed";
   }
 
+  const normalizedTool = normalizeCodexCollabToolName(item.tool);
   // Sending input completes the submission, not the child's new turn.
-  if (item.tool === "sendInput") {
+  if (normalizedTool === "sendInput") {
     return parentStatus;
   }
 
-  const states = item.agentsStates;
+  const states = item.agentsStates ?? item.agents_states;
   if (states) {
     let hasChild = false;
     let hasCanceled = false;
@@ -877,7 +931,7 @@ function resolveCollabAgentStatus(
         continue;
       }
       hasChild = true;
-      const normalized = normalizeCollabAgentChildStatus(rawStatus, item.tool);
+      const normalized = normalizeCollabAgentChildStatus(rawStatus, normalizedTool);
       if (normalized === "failed") {
         return "failed";
       }
@@ -1361,8 +1415,14 @@ function mapWebSearchItem(item: CodexWebSearchItem): CodexNormalizedToolCallEnve
   };
 }
 
-function collabAgentSubAgentType(tool: string | undefined): string {
-  switch (tool) {
+function nonEmptyCollabString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function collabAgentSubAgentType(item: CodexCollabAgentToolCallItem): string {
+  switch (normalizeCodexCollabToolName(item.tool)) {
     case "wait":
       return "Wait for sub-agent";
     case "sendInput":
@@ -1372,25 +1432,41 @@ function collabAgentSubAgentType(tool: string | undefined): string {
     case "resumeAgent":
       return "Resume sub-agent";
     default:
-      return "Sub-agent";
+      return (
+        nonEmptyCollabString(item.nickname) ??
+        nonEmptyCollabString(item.agentNickname) ??
+        nonEmptyCollabString(item.agent_nickname) ??
+        nonEmptyCollabString(item.agentRole) ??
+        nonEmptyCollabString(item.agent_role) ??
+        nonEmptyCollabString(item.agentType) ??
+        nonEmptyCollabString(item.agent_type) ??
+        "Sub-agent"
+      );
   }
 }
 
 function mapCollabAgentToolCallItem(item: CodexCollabAgentToolCallItem): ToolCallTimelineItem {
   const status = resolveCollabAgentStatus(item);
-  const subAgentType = collabAgentSubAgentType(item.tool);
+  const normalizedTool = normalizeCodexCollabToolName(item.tool);
+  const subAgentType = collabAgentSubAgentType(item);
   const isControl =
-    item.tool === "wait" ||
-    item.tool === "sendInput" ||
-    item.tool === "closeAgent" ||
-    item.tool === "resumeAgent";
-  const receiverIds = item.receiverThreadIds?.filter((id) => id.length > 0) ?? [];
-  const childCount = Math.max(
-    receiverIds.length,
-    item.agentsStates ? Object.keys(item.agentsStates).length : 0,
+    normalizedTool === "wait" ||
+    normalizedTool === "sendInput" ||
+    normalizedTool === "closeAgent" ||
+    normalizedTool === "resumeAgent";
+  const rawReceivers = item.receiverThreadIds ?? item.receiver_thread_ids ?? [];
+  const extraIds = [item.newThreadId, item.new_thread_id, item.threadId, item.thread_id]
+    .map(nonEmptyCollabString)
+    .filter((id): id is string => id !== undefined);
+  const receiverIds = Array.from(
+    new Set([...rawReceivers.filter((id) => id.length > 0), ...extraIds]),
   );
+  const states = item.agentsStates ?? item.agents_states;
+  const childCount = Math.max(receiverIds.length, states ? Object.keys(states).length : 0);
   const description =
-    item.prompt || (isControl && childCount > 1 ? `${childCount} sub-agents` : undefined);
+    nonEmptyCollabString(item.prompt) ??
+    nonEmptyCollabString(item.message) ??
+    (isControl && childCount > 1 ? `${childCount} sub-agents` : undefined);
   const childSessionId = isControl && receiverIds.length === 1 ? receiverIds[0] : undefined;
   const detail: ToolCallTimelineItem["detail"] = {
     type: "sub_agent",

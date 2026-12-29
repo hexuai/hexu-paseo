@@ -7099,16 +7099,36 @@ it("steers one turn twice without cancelling its running tool", async () => {
         timeout: 3_000,
       })
       .toMatchObject({ turnId: "acp:m1", state: "completed" });
-    expect(
-      events.some(
-        (e) =>
-          e.type === "timeline.item" &&
-          e.item.type === "assistant_message" &&
-          e.item.text.includes("cancels=0"),
-      ),
-    ).toBe(true);
+    expect(events.some((e) => e.type === "timeline.item" && e.item.type === "assistant_message" && e.item.text.includes("cancels=0"))).toBe(true);
     expect(events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(false);
   } finally {
     await connection.close();
   }
+});
+
+it("maps run_workflow tool calls with bot icon and workflow metadata", async () => {
+  const { mapToolCall } = await import("./tool-calls.js");
+  const mapped = mapToolCall(
+    {
+      id: "call-wf-1",
+      name: "run_workflow",
+      title: "Run workflow",
+      kind: "other",
+      status: "completed",
+      input: {
+        Description: "Fan out audit across providers",
+        ScriptPath: "/tmp/audit.py",
+        Cwd: "/tmp/repo",
+      },
+      output: "All 4 workers succeeded",
+      locations: [],
+    },
+    {},
+  );
+  expect(mapped.detail).toEqual({
+    type: "plain_text",
+    icon: "bot",
+    label: "Fan out audit across providers",
+    text: "Script: /tmp/audit.py\nCwd: /tmp/repo\n\nFan out audit across providers\n\nAll 4 workers succeeded",
+  });
 });

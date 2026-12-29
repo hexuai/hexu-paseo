@@ -1545,6 +1545,7 @@ export class ACPAgentClient implements AgentClient {
     historyDeadline: number,
     signal: AbortSignal,
   ): Promise<ImportableProviderSession | null> {
+    if (isAcpSubagentSession(session)) return null;
     const loadedPreviews = canLoadHistory
       ? await this.loadImportPromptPreviews(probe, history, session, historyDeadline, signal)
       : null;
@@ -4981,7 +4982,7 @@ function mapPlanToTimeline(plan: Plan): AgentTimelineItem {
   };
 }
 
-function mapToolSnapshotToTimeline(
+export function mapToolSnapshotToTimeline(
   snapshot: ACPToolSnapshot,
   terminals: Map<string, TerminalEntry>,
 ): ToolCallTimelineItem {
@@ -5201,6 +5202,154 @@ function buildFetchToolDetail(context: MapToolDetailContext): ToolCallDetail {
   };
 }
 
+export function isAcpSubagentSession(session: ListSessionsResponse["sessions"][number]): boolean {
+  const meta = readRecord((session as { _meta?: unknown })._meta);
+  if (!meta) return false;
+  if (meta.isSubagent === true || meta.is_subagent === true || meta.nonTopLevel === true) {
+    return true;
+  }
+  return Boolean(
+    readString(meta, [
+      "parentSessionId",
+      "parent_session_id",
+      "parentConversationId",
+      "parent_conversation_id",
+      "spawnerConversationId",
+      "spawner_conversation_id",
+      "parentThreadId",
+      "parent_thread_id",
+    ]),
+  );
+}
+
+const ACP_INTERNAL_SUBAGENT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "subagent",
+  "sub_agent",
+  "subagents",
+  "invoke_subagent",
+  "spawn_agent",
+  "spawn_subagent",
+  "run_subagent",
+  "delegate",
+  "delegate_task",
+  "delegate_to_agent",
+  "agent_spawn",
+  "subagent_spawn",
+]);
+
+function normalizeAcpToolIdentity(value: string | undefined): string {
+  if (!value) return "";
+  return value
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function isPaseoMcpSnapshot(snapshot: ACPToolSnapshot): boolean {
+  if (snapshot.mcp?.server === "paseo") return true;
+  const rawName = (snapshot.name ?? snapshot.title).trim().toLowerCase();
+  return rawName.startsWith("paseo.") || rawName.startsWith("mcp__paseo__");
+}
+
+function buildInternalSubagentToolDetail(context: MapToolDetailContext): ToolCallDetail | null {
+  const { snapshot, textContent, rawInput, rawOutput } = context;
+  if (isPaseoMcpSnapshot(snapshot)) return null;
+
+  const normalizedName = normalizeAcpToolIdentity(snapshot.name);
+  const normalizedTitle = normalizeAcpToolIdentity(snapshot.title);
+  const candidate = normalizedName || normalizedTitle;
+  const isDirectSubagent =
+    ACP_INTERNAL_SUBAGENT_TOOL_NAMES.has(normalizedName) ||
+    ACP_INTERNAL_SUBAGENT_TOOL_NAMES.has(normalizedTitle);
+  const isSubagentTask =
+    (candidate === "task" || candidate === "agent") &&
+    rawInput !== null &&
+    Boolean(
+      readString(rawInput, [
+        "subagent_type",
+        "subAgentType",
+        "agent_type",
+        "agentType",
+        "agent",
+        "role",
+        "Role",
+        "typeName",
+        "TypeName",
+        "prompt",
+        "Prompt",
+      ]),
+    );
+  if (!isDirectSubagent && !isSubagentTask) return null;
+
+  const subAgentType =
+    readString(rawInput, [
+      "role",
+      "Role",
+      "subagent_type",
+      "subAgentType",
+      "agent_type",
+      "agentType",
+      "agent_role",
+      "agentRole",
+      "typeName",
+      "TypeName",
+      "agent",
+      "name",
+      "Name",
+    ]) ?? (snapshot.title.trim() || "Sub-agent");
+  const description = readString(rawInput, [
+    "description",
+    "Description",
+    "prompt",
+    "Prompt",
+    "task",
+    "objective",
+    "message",
+    "Message",
+  ]);
+  const childSessionId =
+    readString(rawOutput, [
+      "childSessionId",
+      "child_session_id",
+      "sessionId",
+      "session_id",
+      "sessionID",
+      "conversationId",
+      "conversation_id",
+      "new_thread_id",
+      "newThreadId",
+      "thread_id",
+      "threadId",
+      "agentId",
+      "agent_id",
+      "taskId",
+      "task_id",
+    ]) ??
+    readString(rawInput, [
+      "childSessionId",
+      "child_session_id",
+      "sessionId",
+      "session_id",
+      "sessionID",
+      "conversationId",
+      "conversation_id",
+      "thread_id",
+      "threadId",
+      "agentId",
+      "agent_id",
+      "resume",
+    ]);
+
+  return {
+    type: "sub_agent",
+    ...(subAgentType ? { subAgentType } : {}),
+    ...(description ? { description } : {}),
+    ...(childSessionId ? { childSessionId } : {}),
+    log: textContent ?? "",
+  };
+}
+
 function buildDefaultToolDetail(context: MapToolDetailContext): ToolCallDetail {
   const { snapshot, textContent, terminalContent } = context;
   if (terminalContent) {
@@ -5211,6 +5360,10 @@ function buildDefaultToolDetail(context: MapToolDetailContext): ToolCallDetail {
       output: terminalContent.output,
       exitCode: terminalContent.exitCode,
     };
+  }
+  const subAgentDetail = buildInternalSubagentToolDetail(context);
+  if (subAgentDetail) {
+    return subAgentDetail;
   }
   if (textContent) {
     return {
