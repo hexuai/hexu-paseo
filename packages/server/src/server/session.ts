@@ -1093,7 +1093,7 @@ function isPlacementListed(
 
 export class Session {
   private readonly connectedHostSession: ConnectedHostSession | null;
-  private readonly lanPairingSession: LanPairingSession | null;
+  private readonly lanPairingSession: LanPairingSession;
   private readonly tunnelSession: TunnelSession | null;
   private readonly mcpServerSession: McpServerSession | null;
   private readonly accessSession: AccessSession | null;
@@ -3813,7 +3813,7 @@ export class Session {
   private dispatchDomainSessionMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     return (
       this.connectedHostSession?.dispatch(msg) ??
-      this.lanPairingSession?.dispatch(msg) ??
+      this.lanPairingSession.dispatch(msg) ??
       this.tunnelSession?.dispatch(msg) ??
       this.mcpServerSession?.dispatch(msg) ??
       this.accessSession?.dispatch(msg)
@@ -12817,13 +12817,9 @@ function createHostSession(options: SessionOptions, session: Session): Connected
   );
 }
 
-function createLanPairingSession(
-  options: SessionOptions,
-  session: Session,
-): LanPairingSession | null {
-  if (!options.lanRuntime) return null;
+function createLanPairingSession(options: SessionOptions, session: Session): LanPairingSession {
   return new LanPairingSession(
-    options.lanRuntime,
+    options.lanRuntime ?? null,
     session.delivery,
     () => session.getHostSourceId(),
     () => session.getPermissions(),

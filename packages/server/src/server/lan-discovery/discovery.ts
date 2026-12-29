@@ -8,6 +8,7 @@ import {
   listLocalIPv4Interfaces,
   normalizeRemoteAddress,
   sanitizeLanLabel,
+  type LocalLanInterface,
 } from "./network.js";
 
 const BEACON_MAGIC = "paseo-lan-v1";
@@ -15,6 +16,7 @@ const MAX_PACKET_BYTES = 1024;
 const MAX_TRACKED_PEERS = 64;
 const PEER_TTL_MS = 45_000;
 const ANNOUNCE_INTERVAL_MS = 12_000;
+const STARTUP_REPEAT_MS = 1_000;
 const SWEEP_INTERVAL_MS = 10_000;
 const MIN_QUERY_REPLY_INTERVAL_MS = 2_000;
 const MIN_PROBE_INTERVAL_MS = 2_000;
@@ -44,6 +46,62 @@ interface TrackedPeer {
   lastSeenMs: number;
 }
 
+/** A change in any of these is reported to listeners. */
+const PEER_FIELDS = [
+  "label",
+  "machineKind",
+  "version",
+  "keyFingerprint",
+  "address",
+  "pairingPort",
+  "relayEnabled",
+] as const satisfies ReadonlyArray<keyof TrackedPeer>;
+
+interface ReceivedBeacon {
+  type: LanBeaconPacket["type"];
+  discoveryId: string;
+  fields: Record<string, unknown>;
+}
+
+function parseBeacon(raw: Buffer): ReceivedBeacon | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const fields = parsed as Record<string, unknown>;
+  const { magic, type, discoveryId } = fields;
+  if (magic !== BEACON_MAGIC) return null;
+  if (type !== "announce" && type !== "query" && type !== "bye") return null;
+  if (typeof discoveryId !== "string" || !/^[0-9a-f]{32}$/.test(discoveryId)) return null;
+  return { type, discoveryId, fields };
+}
+
+function readShortLabel(value: unknown): string | null {
+  return typeof value === "string" && value.length <= 32
+    ? sanitizeLanLabel(value, "") || null
+    : null;
+}
+
+function parseAnnouncement({
+  fields,
+}: ReceivedBeacon): Omit<TrackedPeer, "discoveryId" | "address" | "lastSeenMs"> | null {
+  const { keyFingerprint, pairingPort, label } = fields;
+  if (typeof keyFingerprint !== "string" || !/^[0-9a-f]{16}$/.test(keyFingerprint)) return null;
+  if (typeof pairingPort !== "number" || !Number.isInteger(pairingPort)) return null;
+  if (pairingPort < 1 || pairingPort > 65535) return null;
+  return {
+    label: sanitizeLanLabel(typeof label === "string" ? label : null),
+    machineKind: readShortLabel(fields.machineKind),
+    version: readShortLabel(fields.version),
+    keyFingerprint,
+    pairingPort,
+    relayEnabled: fields.relayEnabled === true,
+  };
+}
+
 export interface LanDiscoveryOptions {
   discoveryId: string;
   keyFingerprint: string;
@@ -56,6 +114,7 @@ export interface LanDiscoveryOptions {
   multicastGroup?: string;
   port?: number;
   allowLoopback?: boolean;
+  listInterfaces?: () => LocalLanInterface[];
   logger?: pino.Logger;
 }
 
@@ -71,12 +130,14 @@ export class LanDiscoveryService {
   private readonly multicastGroup: string;
   private readonly port: number;
   private readonly allowLoopback: boolean;
+  private readonly listInterfaces: () => LocalLanInterface[];
   private readonly logger?: pino.Logger;
 
   private socket: Socket | null = null;
   private readonly joinedInterfaces = new Set<string>();
   private readonly peers = new Map<string, TrackedPeer>();
   private readonly listeners = new Set<() => void>();
+  private startupTimer: ReturnType<typeof setTimeout> | null = null;
   private announceTimer: ReturnType<typeof setInterval> | null = null;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private queryReplyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -96,6 +157,7 @@ export class LanDiscoveryService {
     this.multicastGroup = options.multicastGroup ?? DEFAULT_LAN_DISCOVERY_GROUP;
     this.port = options.port ?? DEFAULT_LAN_DISCOVERY_PORT;
     this.allowLoopback = options.allowLoopback ?? true;
+    this.listInterfaces = options.listInterfaces ?? (() => listLocalIPv4Interfaces());
     this.logger = options.logger?.child({ module: "lan-discovery" });
   }
 
@@ -105,7 +167,13 @@ export class LanDiscoveryService {
 
   public async start(): Promise<void> {
     if (!this.enabled || this.stopped || this.socket) return;
-    const sock = dgram.createSocket({ type: "udp4", reuseAddr: true });
+    const sock = dgram.createSocket({
+      type: "udp4",
+      reuseAddr: true,
+      // The default lookup defers each send, even to an IP address. sendRaw would then send every
+      // copy through the last interface it selected, and stop() would close before its "bye".
+      lookup: (address, _options, callback) => callback(null, address, 4),
+    });
     sock.on("error", (err) => {
       this.logger?.debug({ err }, "lan_discovery_socket_error");
     });
@@ -146,6 +214,13 @@ export class LanDiscoveryService {
     this.joinMulticastInterfaces();
     this.sendAnnounce();
     this.probe();
+    // UDP can lose the first packets; without a repeat, peers would wait for the next interval.
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = null;
+      this.sendAnnounce();
+      this.sendQuery();
+    }, STARTUP_REPEAT_MS);
+    this.startupTimer.unref();
 
     this.announceTimer = setInterval(() => {
       this.joinMulticastInterfaces();
@@ -161,6 +236,10 @@ export class LanDiscoveryService {
 
   public async stop(): Promise<void> {
     this.stopped = true;
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
     if (this.announceTimer) {
       clearInterval(this.announceTimer);
       this.announceTimer = null;
@@ -201,16 +280,19 @@ export class LanDiscoveryService {
   }
 
   public probe(): void {
+    if (Date.now() - this.lastProbeSentMs < MIN_PROBE_INTERVAL_MS) return;
+    this.sendQuery();
+  }
+
+  private sendQuery(): void {
     if (!this.socket || this.stopped) return;
-    const now = Date.now();
-    if (now - this.lastProbeSentMs < MIN_PROBE_INTERVAL_MS) return;
-    this.lastProbeSentMs = now;
+    this.lastProbeSentMs = Date.now();
     this.joinMulticastInterfaces();
     this.sendRaw(this.socket, {
       magic: BEACON_MAGIC,
       type: "query",
       discoveryId: this.discoveryId,
-      ts: now,
+      ts: this.lastProbeSentMs,
     });
   }
 
@@ -256,7 +338,7 @@ export class LanDiscoveryService {
     const sock = this.socket;
     if (!sock) return;
     const candidates = new Set<string>(["0.0.0.0"]);
-    for (const iface of listLocalIPv4Interfaces()) {
+    for (const iface of this.listInterfaces()) {
       if (!iface.internal || this.allowLoopback) {
         candidates.add(iface.address);
       }
@@ -298,7 +380,7 @@ export class LanDiscoveryService {
   private sendRaw(sock: Socket, packet: LanBeaconPacket): void {
     const buf = Buffer.from(JSON.stringify(packet), "utf8");
     if (buf.length > MAX_PACKET_BYTES) return;
-    const targets = listLocalIPv4Interfaces()
+    const targets = this.listInterfaces()
       .filter((iface) => !iface.internal || this.allowLoopback)
       .map((iface) => iface.address);
     if (targets.length === 0) {
@@ -324,24 +406,14 @@ export class LanDiscoveryService {
     const sourceAddress = normalizeRemoteAddress(rinfo.address);
     if (!isAllowedLanAddress(sourceAddress, { allowLoopback: this.allowLoopback })) return;
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw.toString("utf8"));
-    } catch {
-      return;
-    }
-    if (!parsed || typeof parsed !== "object") return;
-    const msg = parsed as Record<string, unknown>;
-    if (msg.magic !== BEACON_MAGIC) return;
-
-    const discoveryId = typeof msg.discoveryId === "string" ? msg.discoveryId : "";
-    if (!/^[0-9a-f]{32}$/.test(discoveryId) || discoveryId === this.discoveryId) return;
+    const msg = parseBeacon(raw);
+    if (!msg || msg.discoveryId === this.discoveryId) return;
+    const { discoveryId } = msg;
 
     if (msg.type === "query") {
       this.scheduleQueryReply();
       return;
     }
-
     if (msg.type === "bye") {
       if (this.peers.delete(discoveryId)) {
         this.notify();
@@ -349,67 +421,28 @@ export class LanDiscoveryService {
       return;
     }
 
-    if (msg.type !== "announce") return;
-    const keyFingerprint = typeof msg.keyFingerprint === "string" ? msg.keyFingerprint : "";
-    if (!/^[0-9a-f]{16}$/.test(keyFingerprint)) return;
-    const pairingPort =
-      typeof msg.pairingPort === "number" &&
-      Number.isInteger(msg.pairingPort) &&
-      msg.pairingPort >= 1 &&
-      msg.pairingPort <= 65535
-        ? msg.pairingPort
-        : null;
-    if (pairingPort === null) return;
-
-    const label = sanitizeLanLabel(typeof msg.label === "string" ? msg.label : null);
-    const machineKind =
-      typeof msg.machineKind === "string" && msg.machineKind.length <= 32
-        ? sanitizeLanLabel(msg.machineKind, "") || null
-        : null;
-    const version =
-      typeof msg.version === "string" && msg.version.length <= 32
-        ? sanitizeLanLabel(msg.version, "") || null
-        : null;
-    const relayEnabled = msg.relayEnabled === true;
-    const now = Date.now();
-
-    const existing = this.peers.get(discoveryId);
-    const changed =
-      !existing ||
-      existing.label !== label ||
-      existing.machineKind !== machineKind ||
-      existing.version !== version ||
-      existing.keyFingerprint !== keyFingerprint ||
-      existing.address !== sourceAddress ||
-      existing.pairingPort !== pairingPort ||
-      existing.relayEnabled !== relayEnabled;
-
-    if (!existing && this.peers.size >= MAX_TRACKED_PEERS) {
-      let oldestKey: string | null = null;
-      let oldestMs = Infinity;
-      for (const [id, peer] of this.peers) {
-        if (peer.lastSeenMs < oldestMs) {
-          oldestMs = peer.lastSeenMs;
-          oldestKey = id;
-        }
-      }
-      if (oldestKey) this.peers.delete(oldestKey);
-    }
-
-    this.peers.set(discoveryId, {
+    const announced = parseAnnouncement(msg);
+    if (!announced) return;
+    const peer: TrackedPeer = {
+      ...announced,
       discoveryId,
-      label,
-      machineKind,
-      version,
-      keyFingerprint,
       address: sourceAddress,
-      pairingPort,
-      relayEnabled,
-      lastSeenMs: now,
-    });
-    if (changed) {
+      lastSeenMs: Date.now(),
+    };
+    const existing = this.peers.get(discoveryId);
+    if (!existing && this.peers.size >= MAX_TRACKED_PEERS) this.evictOldestPeer();
+    this.peers.set(discoveryId, peer);
+    if (!existing || PEER_FIELDS.some((field) => existing[field] !== peer[field])) {
       this.notify();
     }
+  }
+
+  private evictOldestPeer(): void {
+    let oldest: TrackedPeer | null = null;
+    for (const peer of this.peers.values()) {
+      if (!oldest || peer.lastSeenMs < oldest.lastSeenMs) oldest = peer;
+    }
+    if (oldest) this.peers.delete(oldest.discoveryId);
   }
 
   private scheduleQueryReply(): void {

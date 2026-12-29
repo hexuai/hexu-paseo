@@ -83,6 +83,8 @@ function isolateEnvInPlace(targetEnv, home) {
   }
   targetEnv.HOME = home;
   targetEnv.USERPROFILE = home;
+  // LAN pairing is on by default; a test daemon must not listen or announce on the real network.
+  targetEnv.PASEO_LAN_DISCOVERY = "0";
 }
 
 /**
@@ -102,7 +104,12 @@ export function createIsolatedTestDaemonEnv(baseEnv, home) {
  * function that restores every modified key to its previous state.
  */
 export function applyIsolatedTestHomeToProcessEnv(home, targetEnv = process.env) {
-  const trackedKeys = ["HOME", "USERPROFILE", ...ISOLATED_TEST_CLEARED_ENV_KEYS];
+  const trackedKeys = [
+    "HOME",
+    "USERPROFILE",
+    "PASEO_LAN_DISCOVERY",
+    ...ISOLATED_TEST_CLEARED_ENV_KEYS,
+  ];
   const previous = new Map();
   for (const key of trackedKeys) {
     previous.set(key, targetEnv[key]);

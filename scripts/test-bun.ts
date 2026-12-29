@@ -64,6 +64,7 @@ for (const command of ["git", "bash", "sh", "env", "ps", "kill", "uname", "which
 const env = {
   HOME: temporary,
   PASEO_HOME: home,
+  PASEO_LAN_DISCOVERY: "0",
   PATH: systemBin,
   SHELL: "/bin/bash",
   NODE_ENV: "production",

@@ -192,6 +192,7 @@ function run(
 ): Promise<RunResult> {
   const env = {
     ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("PASEO_"))),
+    PASEO_LAN_DISCOVERY: "0",
     HOME: cliHome,
     USERPROFILE: cliHome,
     PASEO_HOME: paseoHome,
