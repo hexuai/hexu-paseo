@@ -206,6 +206,34 @@ async function mountWorkspaceCard(initial: WorkspaceCardProps) {
 }
 
 describe("PluginTimelineItemView", () => {
+  it("renders saved speed and skips an empty suggestion without either plugin", async () => {
+    const container = document.createElement("div");
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const speed = {
+      ...timelineItem,
+      pluginId: "turn-speed",
+      itemKind: "turn-speed",
+      data: { tokensPerSecond: 8.3, outputTokens: 19 },
+    };
+    const suggestion = {
+      ...timelineItem,
+      pluginId: "next-input",
+      itemKind: "next-input",
+      data: { agentId: "agent-1", token: "t", status: "idle", text: "" },
+    };
+    await act(async () =>
+      root.render(
+        <>
+          <PluginTimelineItemView serverId="host-1" agentId="agent-1" item={speed} />
+          <PluginTimelineItemView serverId="host-1" agentId="agent-1" item={suggestion} />
+        </>,
+      ),
+    );
+    expect(container.textContent).toBe("8.3 tok/s · 19 output tokens");
+  });
+
   it("validates and renders the matching plugin component", async () => {
     pluginRegistry.installCatalog(
       "host-1",
