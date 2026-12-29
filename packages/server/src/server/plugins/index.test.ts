@@ -758,6 +758,51 @@ export default function contribute(server) {
     await service.stopAllPlugins();
   });
 
+  it("publishes ready providers and status changes while other plugins are still starting", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
+    roots.push(home);
+    const gated = createGatedRuntime({
+      builtin: [{ id: "builtin-agent", label: "Built-in agent" }],
+      later: [{ id: "later-agent", label: "Later agent" }],
+    });
+    const service = createService(
+      home,
+      {
+        later: { source: "directory", path: "/plugins/later" },
+        last: { source: "directory", path: "/plugins/last" },
+      },
+      {
+        runtime: gated.runtime,
+        startupGraceMs: 1,
+        builtinPlugins: new BuiltinPluginLoader("/builtin", ["builtin"]),
+      },
+    );
+    const providerUpdates: ReadonlyArray<{ id: string }>[] = [];
+    const pluginUpdates: string[] = [];
+    service.subscribeProviderRegistrations(() => {
+      providerUpdates.push(service.getProviderRegistrations());
+    });
+    service.subscribe((pluginId) => pluginUpdates.push(pluginId));
+    gated.finish("builtin");
+    await service.start();
+    const pending = service.pendingStarts;
+    expect(pending).not.toBeNull();
+    expect(providerUpdates).toMatchObject([[{ id: "builtin-agent" }]]);
+
+    gated.finish("later");
+    await expect.poll(() => pluginUpdates).toEqual(["later"]);
+    expect(providerUpdates).toMatchObject([
+      [{ id: "builtin-agent" }],
+      [{ id: "builtin-agent" }, { id: "later-agent" }],
+    ]);
+    expect(service.pendingStarts).toBe(pending);
+
+    gated.finish("last");
+    await pending;
+    expect(pluginUpdates).toEqual(["later", "last"]);
+    await service.stopAllPlugins();
+  });
+
   it("waits for required plugins past the grace period", async () => {
     const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
     roots.push(home);
