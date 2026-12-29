@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,6 +14,29 @@ function isRealOrLocalE2ETest(): boolean {
   return typeof testPath === "string" && /\.(?:real|local)\.e2e\.test\.tsx?$/u.test(testPath);
 }
 
+function isE2ETest(): boolean {
+  const testPath = expect.getState().testPath;
+  return typeof testPath === "string" && /\.e2e\.test\.tsx?$/u.test(testPath);
+}
+
+/**
+ * Puts an `opencode` that only fails first on PATH. OpenCode servers are detached, so one that a
+ * unit test starts from the installed OpenCode outlives the test run.
+ */
+function shadowInstalledOpenCode(home: string): void {
+  const bin = path.join(home, "unit-test-bin");
+  const message = "Unit tests must not start the installed OpenCode";
+  mkdirSync(bin);
+  if (process.platform === "win32") {
+    writeFileSync(path.join(bin, "opencode.cmd"), `@echo ${message} 1>&2\r\n@exit /b 1\r\n`);
+  } else {
+    writeFileSync(path.join(bin, "opencode"), `#!/bin/sh\necho "${message}" >&2\nexit 1\n`, {
+      mode: 0o755,
+    });
+  }
+  process.env.PATH = [bin, process.env.PATH].filter(Boolean).join(path.delimiter);
+}
+
 let isolatedHome: string | null = null;
 let restoreIsolatedEnv: (() => void) | null = null;
 
@@ -25,6 +48,7 @@ if (isRealOrLocalE2ETest()) {
 } else {
   isolatedHome = mkdtempSync(path.join(tmpdir(), "paseo-server-test-home-"));
   restoreIsolatedEnv = applyIsolatedTestHomeToProcessEnv(isolatedHome);
+  if (!isE2ETest()) shadowInstalledOpenCode(isolatedHome);
 }
 
 process.env.PASEO_SUPERVISED = "0";
