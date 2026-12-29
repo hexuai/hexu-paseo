@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import type { Logger } from "pino";
 import { createPrivateFileIfMissing, ensurePrivateFile } from "../../private-files.js";
@@ -36,6 +37,25 @@ export interface SchemaModule {
   migrations: readonly Migration[];
 }
 
+export type DaemonDatabaseCompactMode = "checkpoint" | "vacuum";
+
+export interface CompactDatabaseOptions {
+  mode?: DaemonDatabaseCompactMode;
+}
+
+export interface CompactDatabaseResult {
+  mode: DaemonDatabaseCompactMode;
+  walTruncated: boolean;
+  walBusy: boolean;
+  beforeBytes: number;
+  afterBytes: number;
+  walBeforeBytes: number;
+  walAfterBytes: number;
+  freeBeforeBytes: number;
+  freeAfterBytes: number;
+  durationMs: number;
+}
+
 /**
  * The daemon's SQLite database. Calls are synchronous and run on the caller's thread, so
  * transactions never interleave. A callback must not be asynchronous: a transaction never spans
@@ -51,6 +71,11 @@ export interface DaemonDatabase {
    * but not a power cut, so call this before retiring the files that imported records came from.
    */
   flush(): void;
+  /**
+   * Runs safe SQLite maintenance: bounded incremental vacuum (or full `VACUUM`), `PRAGMA optimize`,
+   * and `PRAGMA wal_checkpoint(TRUNCATE)`.
+   */
+  compact?(options?: CompactDatabaseOptions): CompactDatabaseResult;
   /** Checkpoints the WAL and closes the file. Later calls throw `DatabaseClosedError`. */
   close(): void;
 }
@@ -96,6 +121,7 @@ const SQLITE_DEFAULT_AUTOCHECKPOINT_PAGES = 1000;
 const OFF_THREAD_AUTOCHECKPOINT_BACKSTOP_PAGES = 10_000;
 const STATEMENT_CACHE_MAX_ENTRIES = 256;
 const STATEMENT_CACHE_MAX_PARAM_BYTES = 64 * 1024;
+const INCREMENTAL_VACUUM_COMPACT_PAGES = 4096;
 
 /**
  * Opens the database at `path`, creating the file when absent in a directory that must exist, and
@@ -141,7 +167,7 @@ export function openDaemonDatabase(input: {
         `PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES}`,
       ].join(";"),
     );
-    const database = new SqliteDaemonDatabase(connection, input.logger);
+    const database = new SqliteDaemonDatabase(connection, input.logger, isFile ? input.path : null);
     if (!schemaStatus.upToDate) {
       migrate({ database, file: input.path, modules: input.modules });
       connection.exec("PRAGMA temp_store = MEMORY");
@@ -358,6 +384,7 @@ export class SqliteDaemonDatabase implements DaemonDatabase {
   constructor(
     private readonly connection: DatabaseSync,
     private readonly logger: Logger,
+    private readonly filePath: string | null = null,
   ) {}
 
   write<T>(fn: (sql: WriteSql) => T): T {
@@ -382,6 +409,105 @@ export class SqliteDaemonDatabase implements DaemonDatabase {
       | { busy: number }
       | undefined;
     if (result?.busy) throw new Error("Database WAL checkpoint was blocked; nothing was flushed");
+  }
+
+  compact(options?: CompactDatabaseOptions): CompactDatabaseResult {
+    this.assertOpen();
+    if (this.state !== "none") throw new Error("Cannot compact the database inside a transaction");
+    const mode: DaemonDatabaseCompactMode = options?.mode === "vacuum" ? "vacuum" : "checkpoint";
+    const startedAt = Date.now();
+    const before = this.measureFootprint();
+
+    if (mode === "vacuum") {
+      this.statements.clear();
+      this.connection.exec("VACUUM");
+    } else if (before.autoVacuum === 2 && before.freelistCount > 0) {
+      this.connection.exec(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_COMPACT_PAGES})`);
+    }
+    this.connection.exec("PRAGMA optimize");
+    const checkpoint = this.connection.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+      | { busy?: number }
+      | undefined;
+    const walBusy = Boolean(checkpoint?.busy);
+    const walTruncated = !walBusy;
+    if (this.filePath) {
+      ensurePrivateDatabaseFiles(this.filePath);
+    }
+
+    const after = this.measureFootprint();
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    return {
+      mode,
+      walTruncated,
+      walBusy,
+      beforeBytes: before.totalBytes,
+      afterBytes: after.totalBytes,
+      walBeforeBytes: before.walBytes,
+      walAfterBytes: after.walBytes,
+      freeBeforeBytes: before.freeBytes,
+      freeAfterBytes: after.freeBytes,
+      durationMs,
+    };
+  }
+
+  private measureFootprint(): {
+    totalBytes: number;
+    walBytes: number;
+    freeBytes: number;
+    freelistCount: number;
+    autoVacuum: number;
+  } {
+    const pageSize = Math.max(
+      0,
+      Number(
+        (this.connection.prepare("PRAGMA page_size").get() as { page_size?: number } | undefined)
+          ?.page_size ?? 0,
+      ),
+    );
+    const pageCount = Math.max(
+      0,
+      Number(
+        (this.connection.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined)
+          ?.page_count ?? 0,
+      ),
+    );
+    const freelistCount = Math.max(
+      0,
+      Number(
+        (
+          this.connection.prepare("PRAGMA freelist_count").get() as
+            | { freelist_count?: number }
+            | undefined
+        )?.freelist_count ?? 0,
+      ),
+    );
+    const autoVacuum = Number(
+      (
+        this.connection.prepare("PRAGMA auto_vacuum").get() as
+          | { auto_vacuum?: number }
+          | undefined
+      )?.auto_vacuum ?? 0,
+    );
+    const freeBytes = freelistCount * pageSize;
+    if (!this.filePath) {
+      return {
+        totalBytes: pageCount * pageSize,
+        walBytes: 0,
+        freeBytes,
+        freelistCount,
+        autoVacuum,
+      };
+    }
+    const mainBytes = fileSizeOrZero(this.filePath);
+    const walBytes = fileSizeOrZero(`${this.filePath}-wal`);
+    const shmBytes = fileSizeOrZero(`${this.filePath}-shm`);
+    return {
+      totalBytes: mainBytes + walBytes + shmBytes,
+      walBytes,
+      freeBytes,
+      freelistCount,
+      autoVacuum,
+    };
   }
 
   /**
@@ -678,6 +804,14 @@ function isThenable(value: unknown): boolean {
     value !== null &&
     typeof (value as { then?: unknown }).then === "function"
   );
+}
+
+function fileSizeOrZero(filePath: string): number {
+  try {
+    return Math.max(0, statSync(filePath).size);
+  } catch {
+    return 0;
+  }
 }
 
 function describeError(error: unknown): string {

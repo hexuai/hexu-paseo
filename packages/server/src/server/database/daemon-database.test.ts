@@ -894,3 +894,56 @@ it("keeps flushed commits through a power cut and refuses to flush inside a tran
   expect(count(afterPowerCut([notes]), "notes_items")).toBe(1);
   expect(() => database.write(() => database.flush())).toThrow("inside a transaction");
 });
+
+describe("compact", () => {
+  it("checkpoints and truncates the WAL and incrementally reclaims free pages", () => {
+    const database = open([notes]);
+    const bigPayload = "x".repeat(64 * 1024);
+    database.write((sql) => {
+      for (let i = 0; i < 16; i += 1) {
+        sql.run("INSERT INTO notes_items (text) VALUES (?)", `${i}:${bigPayload}`);
+      }
+    });
+    database.write((sql) => {
+      sql.run("DELETE FROM notes_items WHERE id > 1");
+    });
+
+    const result = database.compact!();
+    expect(result.mode).toBe("checkpoint");
+    expect(result.walTruncated).toBe(true);
+    expect(result.walBusy).toBe(false);
+    expect(result.walAfterBytes).toBe(0);
+    expect(result.freeAfterBytes).toBeLessThanOrEqual(result.freeBeforeBytes);
+    expect(result.afterBytes).toBeLessThan(result.beforeBytes);
+    expect(count(database, "notes_items")).toBe(1);
+  });
+
+  it("runs full VACUUM when requested and preserves live rows", () => {
+    const database = open([notes]);
+    const bigPayload = "y".repeat(64 * 1024);
+    database.write((sql) => {
+      for (let i = 0; i < 12; i += 1) {
+        sql.run("INSERT INTO notes_items (text) VALUES (?)", `${i}:${bigPayload}`);
+      }
+    });
+    database.write((sql) => {
+      sql.run("DELETE FROM notes_items WHERE id > 2");
+    });
+
+    const result = database.compact!({ mode: "vacuum" });
+    expect(result.mode).toBe("vacuum");
+    expect(result.walTruncated).toBe(true);
+    expect(result.walBusy).toBe(false);
+    expect(result.walAfterBytes).toBe(0);
+    expect(result.freeAfterBytes).toBe(0);
+    expect(result.afterBytes).toBeLessThan(result.beforeBytes);
+    expect(count(database, "notes_items")).toBe(2);
+  });
+
+  it("refuses to compact inside a transaction or after close", () => {
+    const database = open([notes]);
+    expect(() => database.write(() => database.compact!())).toThrow("inside a transaction");
+    database.close();
+    expect(() => database.compact!()).toThrow(DatabaseClosedError);
+  });
+});

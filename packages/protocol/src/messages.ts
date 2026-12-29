@@ -2030,6 +2030,14 @@ export const DaemonConfigReloadRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const DaemonDatabaseCompactModeSchema = z.enum(["checkpoint", "vacuum"]);
+
+export const DaemonDatabaseCompactRequestSchema = z.object({
+  type: z.literal("daemon.database.compact.request"),
+  requestId: z.string(),
+  mode: DaemonDatabaseCompactModeSchema.optional(),
+});
+
 export const DaemonAuthPasswordSetRequestSchema = z.object({
   type: z.literal("daemon.auth.password.set.request"),
   requestId: z.string(),
@@ -4577,6 +4585,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   LanPairingSubmitPinRequestSchema,
   LanPairingCancelRequestSchema,
   DaemonConfigReloadRequestSchema,
+  DaemonDatabaseCompactRequestSchema,
   DaemonAuthPasswordSetRequestSchema,
   HubManagementDaemonConnectRequestSchema,
   HubManagementDaemonGetStatusRequestSchema,
@@ -5048,6 +5057,8 @@ export const ServerInfoStatusPayloadSchema = z
         connectedClients: z.boolean().optional(),
         // COMPAT(daemonConfigReload): added in v0.4.0, remove gate after 2027-02-14.
         daemonConfigReload: z.boolean().optional(),
+        // COMPAT(databaseCompaction): added in v0.23.0-tp, remove gate after 2027-06-30.
+        databaseCompaction: z.boolean().optional(),
         // COMPAT(daemonPasswordManagement): added in v0.19.x, remove gate after 2027-06-15.
         daemonPasswordManagement: z.boolean().optional(),
         // COMPAT(speechSettings): added in v0.12.0, remove gate after 2027-04-18.
@@ -7079,6 +7090,25 @@ export const DaemonConfigReloadResponseSchema = z.object({
       appliedPaths: z.array(z.string()),
       restartRequiredPaths: z.array(z.string()),
       overrideControlledPaths: z.array(z.string()),
+    })
+    .passthrough(),
+});
+
+export const DaemonDatabaseCompactResponseSchema = z.object({
+  type: z.literal("daemon.database.compact.response"),
+  payload: z
+    .object({
+      requestId: z.string(),
+      mode: DaemonDatabaseCompactModeSchema,
+      walTruncated: z.boolean(),
+      walBusy: z.boolean(),
+      beforeBytes: z.number().int().nonnegative(),
+      afterBytes: z.number().int().nonnegative(),
+      walBeforeBytes: z.number().int().nonnegative(),
+      walAfterBytes: z.number().int().nonnegative(),
+      freeBeforeBytes: z.number().int().nonnegative(),
+      freeAfterBytes: z.number().int().nonnegative(),
+      durationMs: z.number().int().nonnegative(),
     })
     .passthrough(),
 });
@@ -9604,6 +9634,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   LanPairingSubmitPinResponseSchema,
   LanPairingCancelResponseSchema,
   DaemonConfigReloadResponseSchema,
+  DaemonDatabaseCompactResponseSchema,
   DaemonAuthPasswordSetResponseSchema,
   HubManagementDaemonConnectResponseSchema,
   HubManagementDaemonGetStatusResponseSchema,
@@ -9917,6 +9948,9 @@ export type LanPairingSubmitPinResponse = z.infer<typeof LanPairingSubmitPinResp
 export type LanPairingCancelRequest = z.infer<typeof LanPairingCancelRequestSchema>;
 export type LanPairingCancelResponse = z.infer<typeof LanPairingCancelResponseSchema>;
 export type DaemonConfigReloadResponse = z.infer<typeof DaemonConfigReloadResponseSchema>;
+export type DaemonDatabaseCompactMode = z.infer<typeof DaemonDatabaseCompactModeSchema>;
+export type DaemonDatabaseCompactRequest = z.infer<typeof DaemonDatabaseCompactRequestSchema>;
+export type DaemonDatabaseCompactResponse = z.infer<typeof DaemonDatabaseCompactResponseSchema>;
 export type DaemonAuthPasswordSetRequest = z.infer<typeof DaemonAuthPasswordSetRequestSchema>;
 export type DaemonAuthPasswordSetResponse = z.infer<typeof DaemonAuthPasswordSetResponseSchema>;
 export type DiagnosticsResponse = z.infer<typeof DiagnosticsResponseSchema>;

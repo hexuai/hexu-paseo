@@ -14,6 +14,7 @@ import type { ProviderAvailability } from "../../agent/agent-manager.js";
 import type { HubRelationshipManagement } from "../../hub/relationship-controller.js";
 import type { SessionOutboundMessage } from "../../messages.js";
 import type { DaemonConfigReloadResult } from "../../daemon-config-store.js";
+import type { CompactDatabaseOptions, CompactDatabaseResult } from "../../database/index.js";
 import {
   OWNER_PERMISSIONS,
   PermissionCeilingError,
@@ -53,6 +54,9 @@ function makeSubsystem(overrides: {
   getPermissions?: () => readonly DaemonPermission[];
   hubRelationships?: HubRelationshipManagement;
   reloadConfig?: () => Promise<DaemonConfigReloadResult>;
+  compactDatabase?: (
+    options?: CompactDatabaseOptions,
+  ) => CompactDatabaseResult | Promise<CompactDatabaseResult>;
 }) {
   const emitted: SessionOutboundMessage[] = [];
   const restartIntents: Parameters<DaemonSessionHost["emitLifecycleIntent"]>[0][] = [];
@@ -83,12 +87,100 @@ function makeSubsystem(overrides: {
         restartRequiredPaths: [],
         overrideControlledPaths: [],
       })),
+    compactDatabase: overrides.compactDatabase,
     logger: pino({ level: "silent" }),
   });
   return { subsystem, emitted, paseoHome, restartIntents };
 }
 
 describe("DaemonSession", () => {
+  test("database compact forwards mode and returns compaction metrics", async () => {
+    const seenModes: Array<CompactDatabaseOptions["mode"]> = [];
+    const { subsystem, emitted } = makeSubsystem({
+      compactDatabase: (options) => {
+        seenModes.push(options?.mode);
+        return {
+          mode: options?.mode === "vacuum" ? "vacuum" : "checkpoint",
+          walTruncated: true,
+          walBusy: false,
+          beforeBytes: 100_000,
+          afterBytes: 40_000,
+          walBeforeBytes: 60_000,
+          walAfterBytes: 0,
+          freeBeforeBytes: 16_384,
+          freeAfterBytes: 0,
+          durationMs: 12,
+        };
+      },
+    });
+
+    await subsystem.handleDatabaseCompactRequest({
+      type: "daemon.database.compact.request",
+      requestId: "compact-1",
+      mode: "vacuum",
+    });
+
+    expect(seenModes).toEqual(["vacuum"]);
+    expect(emitted).toEqual([
+      {
+        type: "daemon.database.compact.response",
+        payload: {
+          requestId: "compact-1",
+          mode: "vacuum",
+          walTruncated: true,
+          walBusy: false,
+          beforeBytes: 100_000,
+          afterBytes: 40_000,
+          walBeforeBytes: 60_000,
+          walAfterBytes: 0,
+          freeBeforeBytes: 16_384,
+          freeAfterBytes: 0,
+          durationMs: 12,
+        },
+      },
+    ]);
+  });
+
+  test("database compact reports unavailable and handler errors as correlated RPC errors", async () => {
+    const unavailable = makeSubsystem({});
+    await unavailable.subsystem.handleDatabaseCompactRequest({
+      type: "daemon.database.compact.request",
+      requestId: "compact-unavail",
+    });
+    expect(unavailable.emitted).toEqual([
+      {
+        type: "rpc_error",
+        payload: {
+          requestId: "compact-unavail",
+          requestType: "daemon.database.compact.request",
+          error: "Database compaction is unavailable on this daemon",
+          code: "unavailable",
+        },
+      },
+    ]);
+
+    const failing = makeSubsystem({
+      compactDatabase: () => {
+        throw new Error("disk full");
+      },
+    });
+    await failing.subsystem.handleDatabaseCompactRequest({
+      type: "daemon.database.compact.request",
+      requestId: "compact-fail",
+    });
+    expect(failing.emitted).toEqual([
+      {
+        type: "rpc_error",
+        payload: {
+          requestId: "compact-fail",
+          requestType: "daemon.database.compact.request",
+          error: "disk full",
+          code: "handler_error",
+        },
+      },
+    ]);
+  });
+
   test("config reload returns the daemon-owned classification", async () => {
     const { subsystem, emitted } = makeSubsystem({
       reloadConfig: async () => ({
