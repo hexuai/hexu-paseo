@@ -130,6 +130,7 @@ import { AgentProcessStore } from "./agent/agent-process/agent-process-store.js"
 import { AgentManager } from "./agent/agent-manager.js";
 import {
   discoverAvailableAgentShells,
+  findDefaultAgentShell,
   hasExplicitProviderShell,
   normalizeAgentShell,
   resolveInheritedAgentShell,
@@ -835,9 +836,11 @@ async function assemblePaseoDaemon({
   const bootstrapStart = performance.now();
   const elapsed = () => `${(performance.now() - bootstrapStart).toFixed(0)}ms`;
   const daemonVersion = config.daemonVersion ?? resolveDaemonVersion(import.meta.url);
+  const availableAgentShells = await discoverAvailableAgentShells();
+  const defaultAgentShell = findDefaultAgentShell(availableAgentShells);
   const agentShellMetadata: AgentShellHostMetadata = {
-    defaultAgentShell: resolveInheritedAgentShell(),
-    availableAgentShells: await discoverAvailableAgentShells(),
+    defaultAgentShell: defaultAgentShell ?? resolveInheritedAgentShell(),
+    availableAgentShells,
   };
   const initialMutableConfig = createInitialMutableDaemonConfig(config, agentShellMetadata);
   const speechService =
@@ -1485,6 +1488,7 @@ async function assemblePaseoDaemon({
     appendSystemPrompt: config.appendSystemPrompt,
     defaultSystemPromptEnabled: config.defaultSystemPrompt,
     agentShell: normalizeAgentShell(config.agentShell),
+    defaultAgentShell,
     hasExplicitProviderShell: (provider) =>
       hasExplicitProviderShell(provider, daemonConfigStore.get().providers),
     resolvePaseoToolsConfig: () => resolveDaemonToolsFromMutableConfig(daemonConfigStore.get()),

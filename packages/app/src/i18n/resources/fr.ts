@@ -4125,8 +4125,8 @@ export const fr: TranslationResources = {
           hint: "Shell utilisé au démarrage des agents. Les terminaux gardent votre shell par défaut.",
           hintExplicit:
             "Les agents démarrent avec {{shell}}. Les terminaux gardent votre shell par défaut.",
-          systemDefault: "Par défaut du système",
-          systemDefaultWithPath: "Par défaut du système ({{shell}})",
+          systemDefault: "Par défaut",
+          systemDefaultWithPath: "Par défaut ({{shell}})",
           searchPlaceholder: "Rechercher un shell ou saisir un chemin...",
           customPrefix: "Utiliser le chemin",
         },

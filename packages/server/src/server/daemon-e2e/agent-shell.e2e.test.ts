@@ -1,6 +1,7 @@
 import { expect, onTestFinished, test } from "vitest";
 
 import type { AgentLaunchContext } from "../agent/agent-sdk-types.js";
+import { findDefaultAgentShell } from "../agent/agent-shell.js";
 import { createTempDirSync } from "../../test-utils/temp-dir.js";
 import { loadPersistedConfig, savePersistedConfig } from "../persisted-config.js";
 import { createDaemonTestContext } from "../test-utils/daemon-test-context.js";
@@ -29,7 +30,10 @@ test("configured agent shell applies live to launched agents, persists, and relo
   expect(initialConfig.agentShell).toBeNull();
   expect(Array.isArray(initialConfig.availableAgentShells)).toBe(true);
 
-  expect((await launch()).shell).toBeUndefined();
+  // Without a configured shell, agents start with bash where it is installed.
+  const bash = findDefaultAgentShell(initialConfig.availableAgentShells ?? []);
+  if (bash) expect(initialConfig.defaultAgentShell).toBe(bash);
+  expect((await launch()).shell).toBe(bash ?? undefined);
 
   await client.patchDaemonConfig({ agentShell: "/bin/bash" });
   expect((await client.getDaemonConfig()).config.agentShell).toBe("/bin/bash");
@@ -44,7 +48,7 @@ test("configured agent shell applies live to launched agents, persists, and relo
   await client.patchDaemonConfig({ agentShell: null });
   expect((await client.getDaemonConfig()).config.agentShell).toBeNull();
   expect(loadPersistedConfig(daemon.paseoHome).agents?.shell).toBeUndefined();
-  expect((await launch()).shell).toBeUndefined();
+  expect((await launch()).shell).toBe(bash ?? undefined);
 
   const edited = loadPersistedConfig(daemon.paseoHome);
   savePersistedConfig(daemon.paseoHome, {

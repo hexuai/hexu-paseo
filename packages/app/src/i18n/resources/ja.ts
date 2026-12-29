@@ -4022,8 +4022,8 @@ export const ja: TranslationResources = {
           hint: "エージェント起動時に使用するシェル。ターミナルはデフォルトのシェルを維持します。",
           hintExplicit:
             "エージェントは {{shell}} で起動します。ターミナルはデフォルトのシェルを維持します。",
-          systemDefault: "システムデフォルト",
-          systemDefaultWithPath: "システムデフォルト ({{shell}})",
+          systemDefault: "デフォルト",
+          systemDefaultWithPath: "デフォルト ({{shell}})",
           searchPlaceholder: "シェルを検索またはパスを入力...",
           customPrefix: "パスを使用",
         },
