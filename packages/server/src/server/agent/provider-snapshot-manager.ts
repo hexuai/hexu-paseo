@@ -1467,7 +1467,7 @@ export class ProviderSnapshotManager {
     return this;
   }
 
-  async shutdown(): Promise<void> {
+  async shutdown(options?: { keepServerPids?: ReadonlySet<number> }): Promise<void> {
     this.stop();
     // A running probe stops at its next activity boundary and cleans up what it started, so no
     // provider starts work after its client shuts down.
@@ -1483,7 +1483,7 @@ export class ProviderSnapshotManager {
     // a given provider hasn't been touched yet during this daemon's lifetime.
     this.getAgentManagerProviderState();
     await Promise.all([
-      shutdownAgentClients(this.ownedClients, this.logger),
+      shutdownAgentClients(this.ownedClients, this.logger, options),
       this.catalogCache?.flush(),
     ]);
   }

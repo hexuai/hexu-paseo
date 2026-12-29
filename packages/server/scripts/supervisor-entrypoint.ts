@@ -16,6 +16,7 @@ import { loadPersistedConfig } from "../src/server/persisted-config.js";
 import { terminateAgentProcesses } from "../src/server/agent/agent-process/leftover-processes.js";
 import { reapTerminalWorkers } from "../src/terminal/terminal-worker-reaper.js";
 import { sourceLoaderExecArgv } from "../src/server/source-loader.js";
+import { resolveNativeWorkerBinary } from "./native-worker-resolution.js";
 import { runSupervisor } from "./supervisor.js";
 import { resolveSupervisorLogFile } from "./supervisor-log-config.js";
 
@@ -103,19 +104,14 @@ function resolvePackagedNodeEntrypointRunnerPath(currentScriptPath: string): str
 
 async function main(): Promise<void> {
   const config = parseConfig(process.argv.slice(2));
-  const nativeWorker =
-    process.versions.v8 === "0.0.0"
-      ? path.join(
-          path.dirname(process.execPath),
-          process.platform === "win32" ? "paseo-worker.exe" : "paseo-worker",
-        )
-      : null;
-  if (nativeWorker && !existsSync(nativeWorker)) {
-    throw new Error(`Paseo daemon worker is missing: ${nativeWorker}`);
+  const isNative = process.versions.v8 === "0.0.0";
+  const initialNativeWorker = isNative ? resolveNativeWorkerBinary() : null;
+  if (initialNativeWorker && !existsSync(initialNativeWorker)) {
+    throw new Error(`Paseo daemon worker is missing: ${initialNativeWorker}`);
   }
   const workerEntry =
-    nativeWorker ?? (config.devMode ? resolveDevWorkerEntry() : resolveWorkerEntry());
-  const workerExecArgv = nativeWorker ? [] : resolveWorkerExecArgv(workerEntry, config.devMode);
+    initialNativeWorker ?? (config.devMode ? resolveDevWorkerEntry() : resolveWorkerEntry());
+  const workerExecArgv = isNative ? [] : resolveWorkerExecArgv(workerEntry, config.devMode);
   const workerEnv = withDefaultThreadpoolSize({ env: process.env });
   const packagedNodeEntrypointRunner =
     process.env.ELECTRON_RUN_AS_NODE === "1"
@@ -161,8 +157,11 @@ async function main(): Promise<void> {
   };
 
   let resolveWorkerSpawnSpec: Parameters<typeof runSupervisor>[0]["resolveWorkerSpawnSpec"];
-  if (nativeWorker) {
-    resolveWorkerSpawnSpec = () => ({ command: nativeWorker, args: config.workerArgs });
+  if (isNative) {
+    resolveWorkerSpawnSpec = (resolvedWorkerEntry) => ({
+      command: resolvedWorkerEntry,
+      args: config.workerArgs,
+    });
   } else if (packagedNodeEntrypointRunner) {
     resolveWorkerSpawnSpec = (resolvedWorkerEntry) => ({
       command: process.execPath,
@@ -182,7 +181,14 @@ async function main(): Promise<void> {
   const supervisor = runSupervisor({
     name: "DaemonRunner",
     startupMessage: "Starting daemon worker (IPC restart and crash restart enabled)",
-    resolveWorkerEntry: () => workerEntry,
+    resolveWorkerEntry: () => {
+      if (!isNative) return workerEntry;
+      const resolved = resolveNativeWorkerBinary();
+      if (!existsSync(resolved)) {
+        throw new Error(`Paseo daemon worker is missing: ${resolved}`);
+      }
+      return resolved;
+    },
     workerArgs: config.workerArgs,
     workerEnv,
     workerExecArgv,

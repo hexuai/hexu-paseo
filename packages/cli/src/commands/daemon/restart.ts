@@ -25,6 +25,7 @@ export function daemonRestartCommand(): Command {
     .allowExcessArguments(false)
     .option("--timeout <seconds>", "Replacement readiness deadline (default: 600)")
     .option("--kill-terminals", "Close every terminal instead of keeping them across the restart")
+    .option("--kill-agents", "Stop running agent processes instead of keeping them across the restart")
     .action(withOutput(runRestartCommand));
 }
 
@@ -35,6 +36,7 @@ export async function runRestartCommand(options: CommandOptions, _command: Comma
   const deadline = Date.now() + parseTimeoutMs(options.timeout);
   const remaining = () => Math.max(1, deadline - Date.now());
   const killTerminals = options.killTerminals === true;
+  const killAgents = options.killAgents === true;
   // The supervisor reaps before the respawn and the replacement retries what that left;
   // anything still named by a closing record survived both. A local caller retries once more
   // itself; a remote one has only what the replacement reports.
@@ -78,6 +80,7 @@ export async function runRestartCommand(options: CommandOptions, _command: Comma
       await client.restartServer("cli_restart", undefined, {
         timeout: remaining(),
         killTerminals,
+        killAgents,
       });
       acknowledged = true;
     } catch (error) {

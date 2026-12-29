@@ -260,10 +260,18 @@ export class V2Runtime {
     };
   }
 
-  async shutdown(): Promise<void> {
+  async shutdown(options?: { keepServerPids?: ReadonlySet<number> }): Promise<void> {
     this.closed = true;
     await Promise.allSettled(this.starts);
-    await Promise.all([...this.generations].map((generation) => generation.stop()));
+    const keepServerPids = options?.keepServerPids;
+    await Promise.all(
+      [...this.generations].map((generation) => {
+        if (generation.server?.pid && keepServerPids?.has(generation.server.pid)) {
+          return Promise.resolve();
+        }
+        return generation.stop();
+      }),
+    );
     this.generations.clear();
     this.current = null;
   }
