@@ -27,6 +27,7 @@ import { toCheckoutError, type CheckoutErrorPayload } from "../../checkout-git-u
 import {
   buildCheckoutPrStatusPayloadFromSnapshot,
   buildCheckoutStatusPayloadFromSnapshot,
+  SHORT_SHA_LENGTH,
 } from "../../checkout/status-projection.js";
 import type {
   WorkspaceGitRuntimeSnapshot,
@@ -1644,11 +1645,48 @@ function matchesEmittedGitStatus(
   if (!prev.isGit) return false;
   return (
     matchesGitCoreFields(prev, git) &&
+    headShortShaEquals(prev.headShortSha, git.headSha) &&
+    conflictsEqual(prev, git.conflictedCount) &&
+    fetchStateEqual(prev.fetchState, snapshot.fetchState) &&
     matchesGitRefFields(prev, git) &&
     matchesGitRemoteFields(prev, git) &&
     aheadBehindEqual(prev.aheadBehind, git.aheadBehind ?? null) &&
     baseRefBranchEqual(prev.baseRefBranch, git.baseRefBranch) &&
     forgeWebEqual(prev.forgeWeb, snapshot.forgeWeb)
+  );
+}
+
+function headShortShaEquals(
+  prevShortSha: string | null | undefined,
+  nextHeadSha: string | null | undefined,
+): boolean {
+  if (nextHeadSha == null) return prevShortSha === null;
+  if (prevShortSha == null) return false;
+  return (
+    prevShortSha.length === Math.min(nextHeadSha.length, SHORT_SHA_LENGTH) &&
+    nextHeadSha.startsWith(prevShortSha)
+  );
+}
+
+function conflictsEqual(
+  prev: GitCheckoutStatusPayload,
+  conflictedCount: number | undefined,
+): boolean {
+  const hasConflicts = conflictedCount === undefined ? undefined : conflictedCount > 0;
+  return (
+    prev.hasConflicts === hasConflicts &&
+    jsonOptionalNumberEquals(prev.conflictedCount, conflictedCount)
+  );
+}
+
+function fetchStateEqual(
+  a: GitCheckoutStatusPayload["fetchState"],
+  b: WorkspaceGitRuntimeSnapshot["fetchState"],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return !a && !b;
+  return (
+    a.status === b.status && a.lastFetchedAt === b.lastFetchedAt && a.lastError === b.lastError
   );
 }
 
@@ -1663,7 +1701,8 @@ function matchesGitCoreFields(
     prev.isDirty === git.isDirty &&
     prev.currentBranch === (git.currentBranch ?? null) &&
     prev.repoRoot === git.repoRoot &&
-    prev.mainRepoRoot === git.mainRepoRoot
+    prev.mainRepoRoot === git.mainRepoRoot &&
+    prev.worktreeRelativeCwd === git.worktreeRelativeCwd
   );
 }
 

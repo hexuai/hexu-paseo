@@ -18,7 +18,7 @@ type CheckoutPrStatusWireStatus = Omit<CheckoutPrStatusPayloadStatus, "forge"> &
   forge?: string;
 };
 
-const SHORT_SHA_LENGTH = 7;
+export const SHORT_SHA_LENGTH = 7;
 
 function projectHeadConflictsAndFetch({ git, fetchState }: WorkspaceGitLocalSnapshot) {
   const { headSha, conflictedCount } = git;
