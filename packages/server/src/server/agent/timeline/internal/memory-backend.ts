@@ -293,6 +293,23 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
     return row ? { ...row } : null;
   }
 
+  listRunningToolCalls(
+    scope: TimelineScope,
+    options?: { turnId?: string },
+  ): ProjectedTimelineRow[] {
+    const state = this.states.get(scopeKey(scope));
+    if (!state) return [];
+    return state.projection
+      .getRows()
+      .filter(
+        (row) =>
+          row.item.type === "tool_call" &&
+          row.item.status === "running" &&
+          (options?.turnId === undefined || row.turnId === options.turnId),
+      )
+      .map(cloneRow);
+  }
+
   findSubmittedPrompt(scope: TimelineScope, clientMessageId: string): AgentTimelineRow | null {
     const row = this.requireState(scope)
       .projection.getRows()

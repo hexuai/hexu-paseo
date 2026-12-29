@@ -65,6 +65,12 @@ export type AcpConnector = () => AcpStream | Promise<AcpStream>;
 export interface AcpOptions {
   protocol?: "auto" | "v1";
   startupTimeoutMs?: number;
+  /** How long `session/new` waits before timing out. Defaults to 30_000ms. */
+  sessionSetupTimeoutMs?: number;
+  /** How long `session/load` waits without progress before timing out. Defaults to 60_000ms. */
+  sessionLoadTimeoutMs?: number;
+  /** How long control RPCs (`setSessionMode`, `setSessionConfigOption`, `extMethod`) wait before timing out. Defaults to 30_000ms. */
+  controlRequestTimeoutMs?: number;
   /** How long Stop waits for an in-flight prompt to settle after `session/cancel` before retiring the process. Defaults to 10_000ms. */
   interruptGraceMs?: number;
   /** How long forced process termination waits after SIGTERM before sending SIGKILL. Defaults to 2_000ms. */

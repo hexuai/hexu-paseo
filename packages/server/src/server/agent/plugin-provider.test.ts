@@ -6069,3 +6069,85 @@ test("cold listing surfaces status() failures and does not block shutdown", asyn
   await expect(hangingListing).rejects.toThrow("Provider runtime is closed");
   expect(hangingConnects).toBe(0);
 });
+
+test("times out hung session.open and session.configure and sends request.cancel", async () => {
+  const canceledRequestIds: string[] = [];
+  let hangOpen = true;
+  let listener: ((event: ProviderEvent) => void) | undefined;
+  const registry = new PluginAgentClientRegistry(createTestLogger());
+  registry.replace([
+    {
+      id: "hang-plugin",
+      label: "Hang plugin",
+      async connect() {
+        return {
+          version: 1,
+          capabilities: ["session.persistence", "session.configure", "request.cancel"],
+          async send(input) {
+            if (input.type === "request.cancel") {
+              canceledRequestIds.push(input.requestId);
+              return;
+            }
+            if (input.type === "session.open") {
+              if (hangOpen) return;
+              listener?.({
+                type: "session.opened",
+                sessionId: input.sessionId,
+                restoration: "core",
+                cwd: "/tmp/hang-plugin",
+                capabilities: ["session.persistence", "session.configure"],
+                persistence: { version: 1, data: { id: "s1" } },
+              });
+              listener?.({
+                type: "session.ready",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+              });
+              return;
+            }
+            if (input.type === "session.close") {
+              listener?.({
+                type: "session.closed",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+              });
+              return;
+            }
+            // Leave session.configure unanswered to verify timeout + cancel.
+          },
+          onEvent(nextListener) {
+            listener = nextListener;
+            return () => {
+              listener = undefined;
+            };
+          },
+          async close() {},
+        };
+      },
+    },
+  ]);
+
+  try {
+    const client = registry.clients()["hang-plugin"]!;
+    const runtime = (client as unknown as { runtime: { sessionOpenTimeoutMs: number; sessionConfigureTimeoutMs: number } }).runtime;
+    runtime.sessionOpenTimeoutMs = 80;
+    runtime.sessionConfigureTimeoutMs = 80;
+
+    await expect(
+      client.createSession({ provider: "hang-plugin", cwd: "/tmp/hang-plugin" }),
+    ).rejects.toThrow(/timed out opening session/);
+    expect(canceledRequestIds.length).toBe(1);
+
+    // After open recovers, hung session.configure also times out and sends request.cancel.
+    hangOpen = false;
+    const session = await client.createSession({ provider: "hang-plugin", cwd: "/tmp/hang-plugin" });
+    try {
+      await expect(session.setModel!("model-next")).rejects.toThrow(/timed out configuring session/);
+      expect(canceledRequestIds.length).toBe(2);
+    } finally {
+      await session.close();
+    }
+  } finally {
+    await registry.shutdown();
+  }
+});

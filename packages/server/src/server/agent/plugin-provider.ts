@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { readFileStamp } from "../../utils/file-stamp.js";
+import { withTimeout } from "../../utils/promise-timeout.js";
 import { stripAgentIdentityEnv } from "../paseo-env.js";
 import { InterruptedOutputGate } from "./agent-process/interrupted-output-gate.js";
 import { FORMER_ACP_PROVIDER_IDS } from "./former-acp-providers.js";
@@ -217,9 +218,18 @@ function userLocalBinDirs(env: Readonly<Record<string, string>>): string[] {
   return dirs;
 }
 
+const PLUGIN_SESSION_OPEN_TIMEOUT_MS = 90_000;
+const PLUGIN_SESSION_CONFIGURE_TIMEOUT_MS = 45_000;
+const PLUGIN_SESSION_INTERRUPT_TIMEOUT_MS = 30_000;
+const PLUGIN_SESSION_CLOSE_TIMEOUT_MS = 10_000;
+
 class ProviderRuntime {
   private connection: ProviderConnection | null = null;
   connectedLaunch: ProviderLaunch | undefined;
+  sessionOpenTimeoutMs = PLUGIN_SESSION_OPEN_TIMEOUT_MS;
+  sessionConfigureTimeoutMs = PLUGIN_SESSION_CONFIGURE_TIMEOUT_MS;
+  sessionInterruptTimeoutMs = PLUGIN_SESSION_INTERRUPT_TIMEOUT_MS;
+  sessionCloseTimeoutMs = PLUGIN_SESSION_CLOSE_TIMEOUT_MS;
   private connecting: Promise<ProviderConnection> | null = null;
   private listingConnect: Promise<ProviderConnection | null> | null = null;
   private closed = false;
@@ -246,6 +256,10 @@ class ProviderRuntime {
     private readonly registration: ProviderRegistration,
     private readonly runtimeSettings?: ProviderRuntimeSettings,
   ) {}
+
+  get providerId(): string {
+    return this.registration.id;
+  }
 
   /** The launch after overrides, and where its executable resolves. */
   private async resolveConfiguredLaunch(options?: { probe?: boolean }) {
@@ -502,12 +516,28 @@ class ProviderRuntime {
     this.providerSessions.set(input.sessionId, session);
     const { requestId } = open;
     const ready = session.beginOpen(requestId);
+    // Attach a no-op handler so rejections while send() is still pending never surface as unhandled.
+    ready.catch(() => undefined);
     this.sessionRequests.set(requestId, input.sessionId);
     try {
       await connection.send(open);
-      await ready;
+      const openTimeoutMs = this.sessionOpenTimeoutMs;
+      await withTimeout(
+        ready,
+        openTimeoutMs,
+        `Plugin provider '${this.registration.id}' timed out opening session after ${openTimeoutMs}ms`,
+      );
       return session;
     } catch (error) {
+      if (session.hasPendingOpen()) {
+        session.cancelOpen(error instanceof Error ? error : new Error(String(error)));
+        if (connection.capabilities.includes("request.cancel")) {
+          void connection
+            .send({ type: "request.cancel", requestId })
+            .catch(() => undefined);
+        }
+        await session.process?.close().catch(() => undefined);
+      }
       this.sessionRequests.delete(requestId);
       this.discardPendingOpenDescendants(session);
       this.sessions.delete(input.sessionId);
@@ -985,7 +1015,18 @@ class ProviderRuntimeSession {
       changes,
     };
     requireProviderCapabilities(this.capabilities, input);
-    await this.runtime.complete(input);
+    const timeoutMs = this.runtime.sessionConfigureTimeoutMs;
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+      await this.runtime.complete(input, signal);
+    } catch (error) {
+      if (signal.aborted) {
+        throw new Error(
+          `Plugin provider '${this.runtime.providerId}' timed out configuring session after ${timeoutMs}ms`,
+        );
+      }
+      throw error;
+    }
   }
 
   async respondToPermission(
@@ -1009,11 +1050,25 @@ class ProviderRuntimeSession {
   }
 
   async interrupt(): Promise<void> {
-    await this.runtime.complete({
-      type: "session.interrupt",
-      requestId: randomUUID(),
-      sessionId: this.providerSessionId,
-    });
+    const timeoutMs = this.runtime.sessionInterruptTimeoutMs;
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+      await this.runtime.complete(
+        {
+          type: "session.interrupt",
+          requestId: randomUUID(),
+          sessionId: this.providerSessionId,
+        },
+        signal,
+      );
+    } catch (error) {
+      if (signal.aborted) {
+        throw new Error(
+          `Plugin provider '${this.runtime.providerId}' timed out interrupting session after ${timeoutMs}ms`,
+        );
+      }
+      throw error;
+    }
   }
 
   async close(): Promise<void> {
@@ -1044,14 +1099,28 @@ class ProviderRuntimeSession {
   }
 
   private async closeNativeSession(): Promise<void> {
+    const timeoutMs = this.runtime.sessionCloseTimeoutMs;
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
-      await this.runtime.complete({
-        type: "session.close",
-        requestId: randomUUID(),
-        sessionId: this.providerSessionId,
-      });
+      await this.runtime.complete(
+        {
+          type: "session.close",
+          requestId: randomUUID(),
+          sessionId: this.providerSessionId,
+        },
+        signal,
+      );
     } catch (error) {
-      if (!this.runtime.isClosed) {
+      if (signal.aborted) {
+        await this.process?.close().catch(() => undefined);
+        const timeoutError = new Error(
+          `Plugin provider '${this.runtime.providerId}' timed out closing session after ${timeoutMs}ms`,
+        );
+        if (!this.runtime.isClosed) {
+          this.closeFailure = timeoutError;
+          throw timeoutError;
+        }
+      } else if (!this.runtime.isClosed) {
         this.closeFailure = error instanceof Error ? error : new Error(String(error));
         throw error;
       }
@@ -1118,6 +1187,17 @@ class ProviderRuntimeSession {
 
   hasPendingOpen(): boolean {
     return this.openRequest !== null;
+  }
+
+  cancelOpen(error: Error): void {
+    const openRequest = this.openRequest;
+    this.openRequest = null;
+    if (openRequest) {
+      openRequest.deferred.promise.catch(() => undefined);
+      openRequest.deferred.reject(error);
+    }
+    this.terminal = true;
+    this.runtime.discardPendingOpenDescendants(this);
   }
 
   connectionClosed(error = new Error("Provider connection closed")): void {

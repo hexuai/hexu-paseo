@@ -789,6 +789,9 @@ const MAX_RECENT_STDERR_CHARS = 4000;
 const STDERR_FLUSH_WAIT_MS = 150;
 const STDERR_FLUSH_POLL_INTERVAL_MS = 10;
 const STOP_SETTLEMENT_TIMEOUT_MS = 3_000;
+const CLAUDE_INIT_TIMEOUT_MS = 60_000;
+const CLAUDE_CONTROL_TIMEOUT_MS = 30_000;
+const CLAUDE_EXIT_PUMP_GRACE_MS = 2_000;
 
 function summarizeClaudeOptionsForLog(options: ClaudeOptions): ClaudeOptionsLogSummary {
   const systemPromptRaw = options.systemPrompt;
@@ -3408,7 +3411,11 @@ class ClaudeAgentSession implements AgentSession {
       throw error;
     }
     try {
-      await activeQuery.setPermissionMode(normalized);
+      await withTimeout(
+        activeQuery.setPermissionMode(normalized),
+        CLAUDE_CONTROL_TIMEOUT_MS,
+        `Claude setPermissionMode timed out after ${CLAUDE_CONTROL_TIMEOUT_MS}ms`,
+      );
     } catch (error) {
       this.invalidModeId = previousInvalidModeId;
       // The query was launched in the rejected mode; relaunch in the current mode next time.
@@ -3448,7 +3455,11 @@ class ClaudeAgentSession implements AgentSession {
     try {
       activeQuery = await this.ensureQuery();
       if (activeQuery === previousQuery) {
-        await activeQuery.setModel(normalizedModelId ?? undefined);
+        await withTimeout(
+          activeQuery.setModel(normalizedModelId ?? undefined),
+          CLAUDE_CONTROL_TIMEOUT_MS,
+          `Claude setModel timed out after ${CLAUDE_CONTROL_TIMEOUT_MS}ms`,
+        );
       }
     } catch (error) {
       this.config.model = previousModel;
@@ -3467,11 +3478,19 @@ class ClaudeAgentSession implements AgentSession {
     }
     const ultracode = this.resolveUltracodeSetting();
     if (previousUltracode !== ultracode && this.config.providerOptions.ultracode !== undefined) {
-      await activeQuery.applyFlagSettings({ ultracode: ultracode ?? false });
+      await withTimeout(
+        activeQuery.applyFlagSettings({ ultracode: ultracode ?? false }),
+        CLAUDE_CONTROL_TIMEOUT_MS,
+        `Claude applyFlagSettings timed out after ${CLAUDE_CONTROL_TIMEOUT_MS}ms`,
+      );
     }
     if (this.config.providerOptions.fast_mode) {
       const supported = this.catalog.resolveCapabilities(this.config.model).supportsFastMode;
-      await activeQuery.applyFlagSettings({ fastMode: supported });
+      await withTimeout(
+        activeQuery.applyFlagSettings({ fastMode: supported }),
+        CLAUDE_CONTROL_TIMEOUT_MS,
+        `Claude applyFlagSettings timed out after ${CLAUDE_CONTROL_TIMEOUT_MS}ms`,
+      );
       if (!supported) {
         // Fast cannot run on this model. Reporting it off rather than removed keeps a
         // `config.json` default of `fast_mode: true` from filling it back in.
@@ -3569,10 +3588,14 @@ class ClaudeAgentSession implements AgentSession {
     }
     try {
       const ultracode = this.resolveUltracodeSetting();
-      await this.query.applyFlagSettings({
-        effortLevel: effort,
-        ...(ultracode === undefined ? {} : { ultracode }),
-      });
+      await withTimeout(
+        this.query.applyFlagSettings({
+          effortLevel: effort,
+          ...(ultracode === undefined ? {} : { ultracode }),
+        }),
+        CLAUDE_CONTROL_TIMEOUT_MS,
+        `Claude applyFlagSettings timed out after ${CLAUDE_CONTROL_TIMEOUT_MS}ms`,
+      );
       return true;
     } catch (error) {
       this.logger.warn({ err: error, effort }, "Claude did not take a live effort change");
@@ -3609,10 +3632,16 @@ class ClaudeAgentSession implements AgentSession {
     const ultracodeChanged = providerOptions.ultracode !== this.config.providerOptions.ultracode;
     if (ultracodeChanged) this.assertUltracodeChangeSupported(providerOptions.ultracode);
     if (fastModeChanged || ultracodeChanged) {
-      await this.query?.applyFlagSettings({
-        ...(fastModeChanged ? { fastMode: providerOptions.fast_mode === true } : {}),
-        ...(ultracodeChanged ? { ultracode: providerOptions.ultracode ?? false } : {}),
-      });
+      if (this.query) {
+        await withTimeout(
+          this.query.applyFlagSettings({
+            ...(fastModeChanged ? { fastMode: providerOptions.fast_mode === true } : {}),
+            ...(ultracodeChanged ? { ultracode: providerOptions.ultracode ?? false } : {}),
+          }),
+          CLAUDE_CONTROL_TIMEOUT_MS,
+          `Claude applyFlagSettings timed out after ${CLAUDE_CONTROL_TIMEOUT_MS}ms`,
+        );
+      }
       this.cachedRuntimeInfo = null;
     }
     // Held until the runtime accepts, so a rejected change is retried instead of skipped.
@@ -4496,7 +4525,11 @@ class ClaudeAgentSession implements AgentSession {
 
   private async initializeLaunchedQuery(query: Query, hasExternalMcp: boolean): Promise<void> {
     if (hasExternalMcp && typeof query.initializationResult === "function") {
-      await query.initializationResult();
+      await withTimeout(
+        query.initializationResult(),
+        CLAUDE_INIT_TIMEOUT_MS,
+        `Claude initializationResult timed out after ${CLAUDE_INIT_TIMEOUT_MS}ms`,
+      );
       if (this.closed) {
         throw new Error("Claude session is closed");
       }
@@ -4504,10 +4537,14 @@ class ClaudeAgentSession implements AgentSession {
     const fastMode = this.resolveFastModeSetting();
     const ultracode = this.independentUltracode ? this.resolveUltracodeSetting() : undefined;
     if (fastMode !== null || ultracode !== undefined) {
-      await query.applyFlagSettings({
-        ...(fastMode === null ? {} : { fastMode }),
-        ...(ultracode === undefined ? {} : { ultracode }),
-      });
+      await withTimeout(
+        query.applyFlagSettings({
+          ...(fastMode === null ? {} : { fastMode }),
+          ...(ultracode === undefined ? {} : { ultracode }),
+        }),
+        CLAUDE_CONTROL_TIMEOUT_MS,
+        `Claude applyFlagSettings timed out after ${CLAUDE_CONTROL_TIMEOUT_MS}ms`,
+      );
     }
   }
 
@@ -4589,6 +4626,7 @@ class ClaudeAgentSession implements AgentSession {
           preparedProcess,
           onChildProcess: (child) => {
             this.childProcess = child;
+            child.once("error", () => this.handleRuntimeExit(child, null, null));
             child.once("exit", (code, signal) => this.handleRuntimeExit(child, code, signal));
           },
         },
@@ -5439,9 +5477,19 @@ class ClaudeAgentSession implements AgentSession {
     );
     if (this.activeForegroundTurnId || this.autonomousTurn) {
       this.failRunningRuntimeTasks();
-      // The pump is about to throw. It waits for stderr to flush and reports the
-      // real cause; reporting here first would replace that with a bare exit code
-      // and detach this.query, which is how the pump recognizes its own stream.
+      // The pump normally throws within milliseconds with full stderr; keep a bounded
+      // fallback in case a grandchild holds stdout open or the pump has not started yet.
+      const exitedQuery = this.query;
+      const exitedTurnId = this.activeForegroundTurnId;
+      const reason = `Claude stopped unexpectedly (${signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`}).`;
+      const timer = setTimeout(() => {
+        if (this.closed || this.query !== exitedQuery) return;
+        if (exitedTurnId && this.activeForegroundTurnId !== exitedTurnId) return;
+        if (!this.activeForegroundTurnId && !this.autonomousTurn) return;
+        this.detachQuery();
+        this.failActiveTurns(reason);
+      }, CLAUDE_EXIT_PUMP_GRACE_MS);
+      timer.unref?.();
       return;
     }
     // Drop the dead handles so the next write spawns a fresh process instead of

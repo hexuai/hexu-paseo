@@ -519,6 +519,14 @@ export class AgentTimeline {
     return this.run(scope, () => this.backendFor(scope).stampTurnMetrics(scope, metrics, options));
   }
 
+  /** Lists active `tool_call` rows whose status is still `"running"`. */
+  listRunningToolCalls(
+    scope: TimelineScope,
+    options?: { turnId?: string },
+  ): Promise<ProjectedTimelineRow[]> {
+    return this.run(scope, () => this.backendFor(scope).listRunningToolCalls(scope, options));
+  }
+
   findSubmittedPrompt(
     scope: TimelineScope,
     clientMessageId: string,

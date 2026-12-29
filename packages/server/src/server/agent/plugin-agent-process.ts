@@ -136,6 +136,11 @@ export class PluginAgentProcess {
   turnEnded(): void {
     this.agent?.saveSettledTurn();
   }
+
+  /** Terminates the hosted agent process if one was started. */
+  async close(): Promise<void> {
+    await this.agent?.end();
+  }
 }
 
 interface HostedAcpAgentOptions {
@@ -514,7 +519,7 @@ class HostedAcpAgent {
     void this.end().catch(() => undefined);
   }
 
-  private async end(): Promise<void> {
+  async end(): Promise<void> {
     this.released.resolve();
     const child = await this.child.catch(() => null);
     if (!child) return;

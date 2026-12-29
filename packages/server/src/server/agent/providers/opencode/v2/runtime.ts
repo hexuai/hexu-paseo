@@ -356,15 +356,21 @@ export class V2Runtime {
       await output.unlink();
     }
     let failure: Error | null = null;
-    process.once("error", (error) => {
-      failure = error;
-    });
-    const exited = new Promise<Error>((resolve) =>
+    const exited = new Promise<Error>((resolve) => {
+      let settled = false;
+      const done = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        failure = error;
+        resolve(error);
+      };
+      process.once("error", (error) => {
+        done(error instanceof Error ? error : new Error(String(error)));
+      });
       process.once("exit", (code) => {
-        failure = new Error(`OpenCode helper server exited (${code})`);
-        resolve(failure);
-      }),
-    );
+        done(new Error(`OpenCode helper server exited (${code})`));
+      });
+    });
     const recorded = managedProcesses
       ? waitForSpawnedPid(process).then((pid) =>
           pid === null
