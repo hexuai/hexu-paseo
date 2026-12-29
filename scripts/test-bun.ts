@@ -6,6 +6,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  statSync,
   symlinkSync,
   rmSync,
   writeFileSync,
@@ -32,6 +33,9 @@ const extracted = spawnSync("tar", ["-xzf", archive, "-C", temporary], { encodin
 assert.equal(extracted.status, 0, extracted.stderr);
 const bundle = path.join(temporary, "paseo-bun");
 const binary = path.join(temporary, "bin/paseo-bun");
+// OpenCode sessions cannot be listed without the file that the v2 bridge imports.
+const openCodeV2 = "packages/server/dist/server/server/agent/providers/opencode/v2";
+assert.ok(statSync(path.join(bundle, openCodeV2, "state.mjs")).size > 0);
 const home = path.join(temporary, "home");
 mkdirSync(home);
 const socket = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
