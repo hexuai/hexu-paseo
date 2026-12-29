@@ -409,6 +409,7 @@ function createConformanceDeps(options?: {
     createAgent: async () => targetAgent,
     applyAgentConfig: async () => null,
     updateAgentMetadata: async () => {},
+    setMetadata: async () => ({}),
     getActiveCaller: () => null,
     archiveAgentForClient: async () => ({ archivedAt: NOW_ISO }),
     cancelAgentRun: async () => ({ status: "settled" }),
@@ -442,6 +443,7 @@ function createConformanceDeps(options?: {
     | "createAgent"
     | "applyAgentConfig"
     | "updateAgentMetadata"
+    | "setMetadata"
     | "getActiveCaller"
     | "archiveAgentForClient"
     | "cancelAgentRun"
@@ -752,6 +754,11 @@ const TOOL_INPUTS: Record<string, Record<string, unknown>> = {
   kill_agent: { agentId: TARGET_AGENT_ID },
   update_agent: { agentId: TARGET_AGENT_ID, name: "Renamed Agent" },
   set_agent_mode: { agentId: TARGET_AGENT_ID, modeId: "default" },
+  set_agent_progress: {
+    agentId: TARGET_AGENT_ID,
+    percent: 45,
+    status: "Running verification",
+  },
   list_pending_permissions: {},
   respond_to_permission: {
     agentId: TARGET_AGENT_ID,

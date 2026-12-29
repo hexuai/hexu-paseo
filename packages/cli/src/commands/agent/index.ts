@@ -13,6 +13,7 @@ import { addAttachOptions, runAttachCommand } from "./attach.js";
 import { addReloadOptions, runReloadCommand } from "./reload.js";
 import { addImportOptions, runImportCommand } from "./import.js";
 import { runUpdateCommand } from "./update.js";
+import { runProgressCommand } from "./progress.js";
 import { runDetachCommand } from "./detach.js";
 import { addOpenOptions, runOpenCommand } from "./open.js";
 import { withOutput } from "../../output/index.js";
@@ -108,6 +109,16 @@ export function createAgentCommand(): Command {
         [],
       ),
   ).action(withOutput(runUpdateCommand));
+
+  addJsonAndDaemonHostOptions(
+    agent
+      .command("progress")
+      .description("Report or clear an agent's work progress percentage")
+      .argument("[percent]", "Completion percentage from 0 to 100")
+      .argument("[status]", "Optional short status label for current work")
+      .option("--agent <id>", "Target agent ID or prefix (defaults to PASEO_AGENT_ID)")
+      .option("--clear", "Clear the agent's progress indicator"),
+  ).action(withOutput(runProgressCommand));
 
   return agent;
 }

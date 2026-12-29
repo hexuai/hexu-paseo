@@ -16,6 +16,8 @@ const BASE =
   "You are running in Paseo, a graphical user interface for agents. Paseo supports Markdown with Mermaid diagrams, images, links, and tables.";
 const ORCHESTRATION =
   "Paseo orchestration tools are enabled for managing agents, workspaces, worktrees, and terminals. For details on using them, read the `paseo` skill.";
+const PROGRESS =
+  "Use `set_agent_progress` to report your completion percentage (0-100) and a short status label for the task you are currently working on; Paseo displays it in the Overview card.";
 const BROWSER =
   "Paseo browser tools are enabled. You can open a browser tab that the user can view and share with you.";
 
@@ -73,9 +75,17 @@ function toolsOf(group: "orchestration" | "browser"): string[] {
 describe("default system prompt", () => {
   test.each([
     { orchestration: false, browser: false, expected: BASE },
-    { orchestration: true, browser: false, expected: `${BASE}\n\n${ORCHESTRATION}` },
+    {
+      orchestration: true,
+      browser: false,
+      expected: `${BASE}\n\n${ORCHESTRATION}\n\n${PROGRESS}`,
+    },
     { orchestration: false, browser: true, expected: `${BASE}\n\n${BROWSER}` },
-    { orchestration: true, browser: true, expected: `${BASE}\n\n${ORCHESTRATION}\n\n${BROWSER}` },
+    {
+      orchestration: true,
+      browser: true,
+      expected: `${BASE}\n\n${ORCHESTRATION}\n\n${PROGRESS}\n\n${BROWSER}`,
+    },
   ])(
     "names the enabled tool groups: orchestration $orchestration, browser $browser",
     async ({ orchestration, browser, expected }) => {
@@ -112,7 +122,10 @@ describe("default system prompt", () => {
   });
 
   test("drops the orchestration section only once every one of its tools is disabled", async () => {
-    let policy: ProviderPaseoToolsPolicy = { disabledTools: toolsOf("orchestration").slice(1) };
+    const orchestrationTools = toolsOf("orchestration");
+    let policy: ProviderPaseoToolsPolicy = {
+      disabledTools: orchestrationTools.filter((name) => name !== "list_agents"),
+    };
     const host = createHost({
       resolvePaseoToolsConfig: toolGroups({ orchestration: true, browser: true }),
       resolvePaseoToolPolicy: () => policy,
@@ -120,8 +133,17 @@ describe("default system prompt", () => {
 
     expect(await launchPrompt(host)).toBe(`${BASE}\n\n${ORCHESTRATION}\n\n${BROWSER}`);
 
-    policy = { disabledTools: toolsOf("orchestration") };
+    policy = { disabledTools: orchestrationTools };
     expect(await launchPrompt(host)).toBe(`${BASE}\n\n${BROWSER}`);
+  });
+
+  test("omits progress instructions when set_agent_progress is disabled", async () => {
+    const host = createHost({
+      resolvePaseoToolsConfig: toolGroups({ orchestration: true, browser: false }),
+      resolvePaseoToolPolicy: () => ({ disabledTools: ["set_agent_progress"] }),
+    });
+
+    expect(await launchPrompt(host)).toBe(`${BASE}\n\n${ORCHESTRATION}`);
   });
 
   test("promises a browser tab only when the agent can open one", async () => {
@@ -144,7 +166,7 @@ describe("default system prompt", () => {
 
     expect(host.launched.at(-1)).toMatchObject({
       systemPrompt: "Saved instructions.",
-      daemonAppendSystemPrompt: `${BASE}\n\n${ORCHESTRATION}\n\nHost instructions.`,
+      daemonAppendSystemPrompt: `${BASE}\n\n${ORCHESTRATION}\n\n${PROGRESS}\n\nHost instructions.`,
     });
     const record = await host.storage.get(agent.id);
     expect(record?.config?.systemPrompt).toBe("Saved instructions.");
@@ -186,7 +208,7 @@ describe("launches that carry no daemon prompt", () => {
     await host.manager.ensureInteractiveSession(agent.id);
 
     expect(host.launched.at(-1)?.daemonAppendSystemPrompt).toBe(
-      `${BASE}\n\n${ORCHESTRATION}\n\nHost instructions.`,
+      `${BASE}\n\n${ORCHESTRATION}\n\n${PROGRESS}\n\nHost instructions.`,
     );
   });
 });
