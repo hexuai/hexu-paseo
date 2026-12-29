@@ -11,6 +11,7 @@ import { createTestLogger } from "../../test-utils/test-logger.js";
 import { openDaemonDatabase, type DaemonDatabase } from "../database/index.js";
 import { interceptDatabase, queryPlan, type RecordedQuery } from "../test-utils/database.js";
 import {
+  agentListIndexesSchema,
   agentStorageSchema,
   parseStoredAgentRecord,
   type StoredAgentRecord,
@@ -40,7 +41,7 @@ describe("AgentStorage", () => {
   function openDatabase(): DaemonDatabase {
     const database = openDaemonDatabase({
       path: ":memory:",
-      modules: [agentStorageSchema],
+      modules: [agentStorageSchema, agentListIndexesSchema],
       logger,
     });
     opened.push(database);

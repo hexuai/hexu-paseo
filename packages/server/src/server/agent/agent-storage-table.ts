@@ -215,8 +215,7 @@ CREATE INDEX IF NOT EXISTS idx_agents_history
   WHERE internal = 0;
 `;
 
-// Indexes only, so not a breaking step either. The second lets `readCounts` skip the records.
-const SCHEMA_V3 = `
+const LIST_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_agents_created
   ON agents (${ORDER_EXPRESSIONS.created_at})
   WHERE internal = 0;
@@ -229,11 +228,16 @@ CREATE INDEX IF NOT EXISTS idx_agents_listed
 
 export const agentStorageSchema: SchemaModule = {
   name: "agents",
-  migrations: [
-    { up: (sql) => sql.exec(SCHEMA_V1) },
-    { up: (sql) => sql.exec(SCHEMA_V2) },
-    { up: (sql) => sql.exec(SCHEMA_V3) },
-  ],
+  migrations: [{ up: (sql) => sql.exec(SCHEMA_V1) }, { up: (sql) => sql.exec(SCHEMA_V2) }],
+};
+
+/**
+ * Indexes for paged listings; the second lets `readCounts` skip the records. Listed after
+ * `agentStorageSchema`, and separate from it because its version numbers belong to upstream.
+ */
+export const agentListIndexesSchema: SchemaModule = {
+  name: "agent_list_indexes",
+  migrations: [{ up: (sql) => sql.exec(LIST_INDEXES) }],
 };
 
 const LEGACY_IMPORT_KEY = "legacy_json_import_v1";

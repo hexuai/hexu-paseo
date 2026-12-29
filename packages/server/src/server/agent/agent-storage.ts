@@ -15,6 +15,7 @@ import { importPreviousForkAgents } from "../previous-fork-import.js";
 import { importLegacyAgentRecords } from "./agent-storage-legacy.js";
 import {
   AgentStorageTable,
+  agentListIndexesSchema,
   agentStorageSchema,
   encodeAgentRecord,
   isMidTurn,
@@ -905,7 +906,7 @@ function parseStoredAgentRecordFast(value: unknown): StoredAgentRecord | typeof 
   return out;
 }
 
-export { agentStorageSchema, isMidTurn, providerSessionHandles };
+export { agentListIndexesSchema, agentStorageSchema, isMidTurn, providerSessionHandles };
 export type {
   AgentHead,
   AgentCount,
