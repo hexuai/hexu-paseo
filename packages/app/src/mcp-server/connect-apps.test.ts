@@ -7,7 +7,7 @@ import {
   type ConnectAppId,
   type ConnectGuideMode,
 } from "./connect-apps";
-import { credentialAccess, localMcpUrl, mcpUrlKind } from "./presentation";
+import { credentialAccess, customUrlOrigin, localMcpUrl, mcpUrlKind } from "./presentation";
 import { fakeCredential, fakeStatus, fakeTunnelStatus } from "./test-fixtures";
 
 function app(id: ConnectAppId) {
@@ -220,6 +220,28 @@ describe("setup snippets", () => {
 });
 
 describe("settings presentation", () => {
+  it("accepts origins and MCP endpoints, including the host's HTTP loopback addresses", () => {
+    expect(customUrlOrigin(" https://EXAMPLE.org:8443/mcp ")).toBe("https://example.org:8443");
+    expect(customUrlOrigin("https://example.org/")).toBe("https://example.org");
+    for (const host of ["localhost", "127.0.0.1", "[::1]"]) {
+      expect(customUrlOrigin(`http://${host}:3000`)).toBe(`http://${host}:3000`);
+    }
+  });
+
+  it("rejects invalid custom addresses without silently dropping credentials or paths", () => {
+    for (const value of [
+      "example.org",
+      "https://",
+      "http://192.168.1.2",
+      "https://user:password@example.org",
+      "https://example.org/other",
+      "https://example.org/mcp?key=value",
+      "https://example.org/#fragment",
+    ]) {
+      expect(customUrlOrigin(value), value).toBeNull();
+    }
+  });
+
   it("labels each MCP URL by the address it uses", () => {
     const status = fakeStatus({
       publicUrl: "https://mcp.example.com",

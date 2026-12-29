@@ -347,13 +347,21 @@ test.describe("MCP Server settings", () => {
     });
   }
 
-  test("renders on a compact mobile viewport", async ({ page }) => {
+  test("previews and saves a pasted MCP URL on a compact mobile viewport", async ({ page }) => {
     await resetMcpServerState({ enabled: true });
 
     await openMcpServerSettings(page);
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.getByTestId("mcp-server-enabled")).toBeVisible();
     await captureMcpScreenshot(page, "compact-mcp-settings");
+    const url = "https://mcp.example.com/mcp";
+    await page.getByTestId("mcp-server-public-url-add").click();
+    await page.getByTestId("mcp-server-public-url-input").fill(url);
+    await expect(page.getByTestId("mcp-server-public-url-preview")).toContainText(url);
+    await captureMcpScreenshot(page, "compact-mcp-custom-url");
+    await page.getByTestId("mcp-server-public-url-save").click();
+    await expect(page.getByTestId("mcp-server-public-url")).toContainText(url);
+    await expect(page.getByTestId("mcp-server-public-url-copy")).toHaveAccessibleDescription(url);
   });
 
   test("hides MCP Server for a host without the feature", async ({ page, outdatedDaemon }) => {
