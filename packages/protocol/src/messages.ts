@@ -373,7 +373,11 @@ const MutableRelayConfigSchema = z
   })
   .passthrough();
 
-const WorktreesRootSchema = z.string().trim().min(1).refine((root) => !root.includes("\0"));
+const WorktreesRootSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((root) => !root.includes("\0"));
 
 export const MutableDaemonConfigSchema = z
   .object({
@@ -396,7 +400,9 @@ export const MutableDaemonConfigSchema = z
       .passthrough()
       .optional(),
     trustedProxies: z.union([z.literal(true), z.array(z.string())]).optional(),
-    worktrees: z.object({ root: WorktreesRootSchema.nullable(), restartRequired: z.boolean() }).optional(),
+    worktrees: z
+      .object({ root: WorktreesRootSchema.nullable(), restartRequired: z.boolean() })
+      .optional(),
     git: z
       .object({
         maxProcessesPerSecond: z.number().int().positive(),
@@ -6897,6 +6903,16 @@ export const ResourcePsiSchema = z.object({
   fullAvg300: z.number(),
 });
 
+export const ResourceGpuSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  driver: z.string(),
+  pciSlot: z.string().optional(),
+  utilization: z.number().nullable().optional(),
+  vramUsed: z.number().nullable().optional(),
+  vramTotal: z.number().nullable().optional(),
+});
+
 export const ResourceProcessSchema = z.object({
   pid: z.number().int(),
   parent: z.number().int(),
@@ -6912,6 +6928,12 @@ export const ResourceProcessSchema = z.object({
   memory: z.number(),
   diskRead: z.number(),
   diskWrite: z.number(),
+  netRx: z.number().optional(),
+  netTx: z.number().optional(),
+  gpu: z.number().optional(),
+  vram: z.number().optional(),
+  threads: z.number().int().optional(),
+  openFds: z.number().int().optional(),
   listeningPorts: z.array(z.number().int()).optional(),
 });
 
@@ -6975,6 +6997,8 @@ export const ResourcesSnapshotResponseSchema = z.object({
       netTotalRxBps: z.number(),
       netTotalTxBps: z.number(),
       netIfaces: z.array(ResourceNetIfaceSchema),
+      hasNetIo: z.boolean().optional(),
+      gpus: z.array(ResourceGpuSchema).optional(),
       nvme: z.array(ResourceNvmeSchema),
       mounts: z.array(ResourceMountSchema),
       processes: z.array(ResourceProcessSchema),
