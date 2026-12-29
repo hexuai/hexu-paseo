@@ -14,6 +14,8 @@ import {
   WorkspaceSandboxManager,
   WorkspaceSandboxUnavailableError,
 } from "./index.js";
+import { LinuxCgroupBackend } from "./linux-cgroup.js";
+import { isTerminatedLinuxProcess } from "./posix-process-group.js";
 import { createTempDirSync } from "../../test-utils/temp-dir.js";
 
 function makeTempDir(prefix = "paseo-ws-sandbox-"): string {
@@ -23,7 +25,8 @@ function makeTempDir(prefix = "paseo-ws-sandbox-"): string {
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
+    if (process.platform !== "linux") return true;
+    return !isTerminatedLinuxProcess(readFileSync(`/proc/${pid}/stat`, "utf8"));
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
   }
@@ -51,6 +54,23 @@ async function waitForPidDead(pid: number, timeoutMs = 5_000): Promise<boolean> 
 }
 
 describe("workspace-sandbox config validation", () => {
+  it.each([
+    ["memory cpu io pids", "+memory +cpu +io +pids"],
+    ["memory cpu pids", "+memory +cpu +pids"],
+  ])("enables only delegated controllers for %s", (available, enabled) => {
+    const root = makeTempDir();
+    writeFileSync(path.join(root, "cgroup.controllers"), available);
+    const backend = new LinuxCgroupBackend(root);
+    expect(backend.controllers).toEqual(available.split(" "));
+    expect(readFileSync(path.join(root, "cgroup.subtree_control"), "utf8")).toBe(enabled);
+  });
+
+  it("recognizes terminated Linux tasks even when the process name contains parentheses", () => {
+    expect(isTerminatedLinuxProcess("42 (child (shell)) Z 1 42")).toBe(true);
+    expect(isTerminatedLinuxProcess("42 (child) X 1 42")).toBe(true);
+    expect(isTerminatedLinuxProcess("42 (child) Z fake) S 1 42")).toBe(false);
+  });
+
   it("accepts valid daemon.workspaceSandbox settings and normalizes units", () => {
     const parsed = PersistedConfigSchema.parse({
       daemon: {
@@ -386,7 +406,7 @@ describe.skipIf(!hasDelegatedSystemdScope())(
         "cg=\"/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)\"",
         'mkdir -p "$cg/daemon" "$cg/workspaces"',
         'printf "0\\n" > "$cg/daemon/cgroup.procs"',
-        "for c in memory cpu pids; do",
+        "for c in memory cpu io pids; do",
         '  grep -qw "$c" "$cg/cgroup.controllers" && printf "+%s\\n" "$c" > "$cg/cgroup.subtree_control" || true',
         '  grep -qw "$c" "$cg/workspaces/cgroup.controllers" && printf "+%s\\n" "$c" > "$cg/workspaces/cgroup.subtree_control" || true',
         "done",

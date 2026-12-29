@@ -72,12 +72,26 @@ async function readProcessGroupId(pid: number): Promise<number | null> {
   }
 }
 
-function isPidAlive(pid: number): boolean {
+// A zombie still answers kill(pid, 0). Linux appends the state after the last
+// closing parenthesis because the process name itself can contain parentheses.
+export function isTerminatedLinuxProcess(stat: string): boolean {
+  const end = stat.lastIndexOf(")");
+  if (end < 0) return false;
+  const state = stat.slice(end + 1).trimStart()[0];
+  return state === "Z" || state === "X";
+}
+
+async function isPidAlive(pid: number): Promise<boolean> {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+  if (process.platform !== "linux") return true;
+  try {
+    return !isTerminatedLinuxProcess(await readFile(`/proc/${pid}/stat`, "utf8"));
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
   }
 }
 
@@ -206,7 +220,7 @@ export class PosixProcessGroupBackend {
       for (const line of raw.split(/\s+/)) {
         const pid = Number.parseInt(line, 10);
         if (!Number.isInteger(pid) || pid <= 1 || protectedPids.has(pid)) continue;
-        if (!isPidAlive(pid)) continue;
+        if (!(await isPidAlive(pid))) continue;
         targetPids.add(pid);
         const pgid = await readProcessGroupId(pid);
         if (pgid !== null && pgid !== selfPgid && !protectedPids.has(pgid)) {
@@ -245,7 +259,7 @@ export class PosixProcessGroupBackend {
       sendSignal("SIGTERM");
       const deadline = Date.now() + GRACE_WAIT_MS;
       while (Date.now() < deadline) {
-        if ([...targetPids].every((pid) => !isPidAlive(pid))) break;
+        if (!(await Promise.all([...targetPids].map(isPidAlive))).some(Boolean)) break;
         await new Promise((resolve) => setTimeout(resolve, POLL_MS));
       }
       // Second sweep for any process forked during SIGTERM grace.

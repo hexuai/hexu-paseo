@@ -89,11 +89,10 @@ function collectSelfAndAncestors(): Set<number> {
 }
 
 function enableAvailableControllers(cgroupDir: string): string[] {
-  const available = (readTextSync(path.join(cgroupDir, "cgroup.controllers")) ?? "")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  const desired = ["memory", "cpu", "pids"].filter((controller) => available.includes(controller));
+  const available = new Set(
+    (readTextSync(path.join(cgroupDir, "cgroup.controllers")) ?? "").trim().split(/\s+/),
+  );
+  const desired = ["memory", "cpu", "io", "pids"].filter((controller) => available.has(controller));
   if (desired.length === 0) return [];
   try {
     writeFileSync(
