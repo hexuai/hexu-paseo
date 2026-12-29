@@ -869,6 +869,8 @@ const WS_CLOSE_SERVER_SHUTDOWN = 1001;
 const WS_CLOSE_RELAY_LEFT = 1012;
 const WS_PROTOCOL_VERSION = 1;
 const WS_RUNTIME_METRICS_FLUSH_MS = 30_000;
+/** Clients and plugins that approve requests by themselves answer within this time. */
+const PERMISSION_PUSH_DELAY_MS = 5_000;
 
 export class MissingDaemonVersionError extends Error {
   constructor() {
@@ -6432,6 +6434,8 @@ export class VoiceAssistantWebSocketServer {
     if (!agent?.workspaceId) {
       return;
     }
+    // Read before the first wait: the request may be answered during it.
+    const permissionRequest = findLatestPermissionRequest(agent.pendingPermissions);
     const candidates: Array<[WebSocketLike, SessionConnection]> = [];
     for (const [ws, connection] of this.sessions) {
       if (
@@ -6454,7 +6458,7 @@ export class VoiceAssistantWebSocketServer {
       workspaceId: agent.workspaceId,
       agentId: params.agentId,
       assistantMessage,
-      permissionRequest: findLatestPermissionRequest(agent.pendingPermissions),
+      permissionRequest,
     });
     const timestamp = new Date().toISOString();
     const event = {
@@ -6484,8 +6488,18 @@ export class VoiceAssistantWebSocketServer {
       event,
       clients,
       unreadSinceMs: params.attentionTimestamp?.getTime(),
+      ...(params.reason === "permission" && permissionRequest
+        ? { isPushStillDue: () => this.staysUnanswered(params.agentId, permissionRequest.id) }
+        : {}),
     });
     await pushed;
+  }
+
+  private async staysUnanswered(agentId: string, requestId: string): Promise<boolean> {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, PERMISSION_PUSH_DELAY_MS).unref();
+    });
+    return this.agentManager.getAgent(agentId)?.pendingPermissions.has(requestId) ?? false;
   }
 
   public evictAgentNotificationState(agentId: string): void {

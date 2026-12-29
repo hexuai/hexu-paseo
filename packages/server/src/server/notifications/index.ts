@@ -44,6 +44,8 @@ export interface NotificationRequest {
   clients: readonly NotificationClient[];
   /** Since when the agent has waited to be read. Each account hears of one unread finish once. */
   unreadSinceMs?: number;
+  /** Asked before anything is pushed. False drops the pushes; clients are told regardless. */
+  isPushStillDue?: () => Promise<boolean>;
 }
 
 export interface NotificationOutcome {
@@ -123,7 +125,7 @@ export class Notifications {
     const phones = this.allowedPhones(candidates, event).then((allowed) =>
       unreadFinish ? this.takeUnheard(allowed, unreadFinish) : allowed,
     );
-    const pushed = phones.then((allowed) => this.pushTo(allowed, content));
+    const pushed = phones.then((allowed) => this.pushTo(allowed, content, request.isPushStillDue));
     return {
       suppressedByFocus: someoneWatching && notified.size === 0 && (await phones).length === 0,
       pushed,
@@ -329,9 +331,11 @@ export class Notifications {
   private async pushTo(
     phones: readonly PushRegistration[],
     { push, kind }: ReturnType<typeof notificationContentOf>,
+    isStillDue: NotificationRequest["isPushStillDue"],
   ): Promise<void> {
     if (phones.length === 0) return;
     try {
+      if (isStillDue && !(await isStillDue())) return;
       await this.push.send(phones, push, kind);
     } catch (err) {
       this.logger.warn({ err, kind }, "Failed to send push notification");
