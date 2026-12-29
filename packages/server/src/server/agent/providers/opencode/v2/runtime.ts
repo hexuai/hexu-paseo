@@ -104,7 +104,6 @@ export interface V2RuntimeAcquireOptions {
   shell?: string | null;
 }
 
-// The runtime owns a credential for each subprocess; sessions only receive its authenticated client.
 /** Settings a started server gets before provider settings and its launch override them. */
 function inheritedLaunchEnv(shell: string | undefined): Record<string, string> {
   const inheritedConfig = globalThis.process.env.OPENCODE_CONFIG_CONTENT;
@@ -114,6 +113,7 @@ function inheritedLaunchEnv(shell: string | undefined): Record<string, string> {
   };
 }
 
+// The runtime owns a credential for each subprocess; sessions only receive its authenticated client.
 export class V2Runtime {
   private current: Promise<Generation> | null = null;
   private currentShell: string | null = null;
