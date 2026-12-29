@@ -62,7 +62,7 @@ API 密钥认证没有订阅配额，所以使用 API 密钥时，Antigravity �
 
 - Paseo 可以导入 CLI 会话，并在重新打开聊天时恢复对话历史。
 - Antigravity 提供斜杠命令和技能、接收图片附件，也会使用为 Agent 配置的 MCP 服务器。
-- 你可以在当前轮次结束后发送后续消息，也可以中断当前轮次来改变方向。
+- 默认情况下，Antigravity 会将在轮次运行期间发送的消息排队，等待当前轮次结束后再处理。打开 **设置 → Providers → Antigravity** 并将 **Queued messages** 设为 **Send immediately**（或在 `~/.paseo/config.json` 中将 `agents.providers.antigravity.instanceSettings.queuedMessages` 设为 `"send-immediately"`），即可在当前步骤结束后立即送达后续消息，与 Claude 和 Codex 一致。
 - 本地 Antigravity 会话会从 `agy` 的本地转录日志中把派生的子 Agent（包括嵌套子 Agent）显示在 Paseo 的 **Subagents** 轨道中；启用 wrap 或 `--remote-agent` 的会话则以内联卡片显示子 Agent 调用。
 
 升级 Paseo 后，较早的 Hub 触发器可能会提示其 Antigravity 模型不可用。请在 Hub 中打开该触发器，并重新选择模型和思考级别。

@@ -64,7 +64,7 @@ API-key authentication has no subscription quota, so with an API key the Antigra
 
 - Paseo can import CLI sessions and restore conversation history when it reopens a chat.
 - Antigravity publishes slash commands and skills, accepts image attachments, and receives the MCP servers configured for the agent.
-- Send a follow-up after the current turn finishes, or interrupt the turn to change direction.
+- By default, Antigravity queues messages sent during an active turn until the turn finishes. Open **Settings → Providers → Antigravity** and set **Queued messages** to **Send immediately** (or set `agents.providers.antigravity.instanceSettings.queuedMessages` to `"send-immediately"` in `~/.paseo/config.json`) to deliver follow-ups after the active step, like Claude and Codex.
 - Local Antigravity sessions surface spawned subagents (including nested subagents) in Paseo's **Subagents** track from `agy`'s local transcripts. Wrapped or `--remote-agent` sessions show subagent calls inline.
 
 After an upgrade, an older Hub trigger can report that its Antigravity model is unavailable. Open the trigger in Hub and select the model and thinking level again.
