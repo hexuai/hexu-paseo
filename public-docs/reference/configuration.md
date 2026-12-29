@@ -50,6 +50,7 @@ Stored at `$PASEO_HOME/config.json` (`~/.paseo/config.json` by default). The dae
 | `daemon.terminalProfiles`                  | `TerminalProfile[]`  | Built-in defaults                            | Named terminal launch commands. Each item accepts `{ id, name, command, args?, icon? }`. An explicit `[]` removes built-in defaults.                          |
 | `daemon.agentProfiles`                     | `AgentProfile[]`     | —                                            | Named agent launch bundles. Each item accepts `{ id, name, provider, icon?, color?, model?, modeId?, thinkingOptionId?, options?, systemPrompt?, notes? }`.   |
 | `daemon.cors.allowedOrigins`               | `string[]`           | `["https://app.paseo.sh"]`                   | Allowed CORS origins for browser requests.                                                                                                                    |
+| `daemon.lanPairing.enabled`                | `boolean`            | `true`                                       | Announce the daemon on the local network and accept PIN pairing from it. See [LAN pairing](#lan-pairing).                                                     |
 | `daemon.relay.enabled`                     | `boolean`            | `false` (new homes)                          | Enable outbound connection to the Paseo relay. Older homes that omitted this field at startup retain legacy enabled-by-default behavior until set explicitly. |
 | `daemon.relay.requireProtectedSecurity`    | `boolean`            | `true`                                       | Admit only relay clients that negotiate protected endpoint security (replay protection). Set `false` only for legacy relay clients.                           |
 | `daemon.relay.endpoint`                    | `string`             | `"relay.paseo.sh:443"`                       | Relay server the daemon connects to. Accepts `host`, `host:port`, or a `wss://`, `https://`, `ws://`, or `http://` address.                                   |
@@ -63,6 +64,17 @@ Stored at `$PASEO_HOME/config.json` (`~/.paseo/config.json` by default). The dae
 | `daemon.mcpServer.auth.bearerTokens`       | `boolean`            | `true`                                       | Accept Bearer tokens created in Paseo. When both `bearerTokens` and `oauth` are `false`, `/mcp` accepts unauthenticated requests with `defaultPermissions`.   |
 | `daemon.mcpServer.auth.oauth`              | `boolean`            | `false`                                      | Accept OAuth 2.1 sign-ins approved from a connected device.                                                                                                   |
 | `daemon.mcpServer.auth.defaultPermissions` | `DaemonPermission[]` | —                                            | Permissions granted to unauthenticated `/mcp` requests when both `bearerTokens` and `oauth` are `false`.                                                      |
+
+### LAN pairing {#lan-pairing}
+
+LAN pairing is on by default, even when `daemon.listen` is a loopback address. While it is on, the daemon opens two ports on all network interfaces:
+
+- UDP `46767`, to announce itself to multicast group `239.255.77.67` and find other daemons. The announcement contains the host name, daemon version, machine type, key fingerprint, pairing port, and whether the relay is enabled.
+- TCP `46768`, for pairing requests and the encrypted connections of paired devices. If the port is taken, the daemon uses a random free one.
+
+It answers only private, link-local, Tailscale (`100.64.0.0/10`), and loopback addresses. A device pairs by entering the 6-digit PIN shown on the daemon it connects to. **A paired device gets owner rights**: full control of the daemon and its agents. If the pairing request asks for the relay, pairing also enables the relay.
+
+To turn LAN pairing off, set `daemon.lanPairing.enabled` to `false` and run `paseo daemon restart`, or start the daemon with `PASEO_LAN_DISCOVERY=0`. The daemon then opens neither port, sends no announcements, and rejects pairing requests from clients. Paired devices keep their access rights, but cannot connect through the pairing port.
 
 ### worktrees {#worktrees}
 
@@ -150,6 +162,7 @@ Running `paseo reload` (or `paseo daemon config set`) validates the entire `conf
 ### Require restart (`paseo daemon restart`) {#require-restart}
 
 - `daemon.listen` — changing the first (primary) listen address
+- `daemon.lanPairing.enabled`
 - `daemon.mcpServer.*` (managed live via MCP Server settings and RPCs; direct `config.json` edits require a restart)
 - `worktrees.*` (`worktrees.root`, `worktrees.servicePorts`)
 - `features.webUi.*` (`enabled`, `distDir`)
@@ -208,37 +221,40 @@ Project-level configuration stored as `paseo.json` at the repository root. The f
 
 ### Deployment daemon overrides {#deployment-daemon-overrides}
 
-Active under foreground `paseo daemon run`, Docker, and direct supervisor launches. Managed `paseo daemon start` and Desktop launches strip these variables so `config.json` stays authoritative.
+Active under foreground `paseo daemon run`, Docker, and direct supervisor launches. Managed `paseo daemon start` and Desktop launches strip these variables, except `PASEO_LAN_*`, so `config.json` stays authoritative.
 
-| Variable                             | Overrides / behavior                                                                                                       |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| `PORT`                               | Fallback TCP port for `127.0.0.1:<PORT>` when neither `--listen`, `PASEO_LISTEN`, nor `daemon.listen` is set.              |
-| `PASEO_LISTEN`                       | Overrides `daemon.listen`.                                                                                                 |
-| `PASEO_HOSTNAMES`                    | Appends comma-separated entries to `daemon.hostnames` (`true` allows any host). Replaces deprecated `PASEO_ALLOWED_HOSTS`. |
-| `PASEO_CORS_ORIGINS`                 | Appends comma-separated origins to `daemon.cors.allowedOrigins`.                                                           |
-| `PASEO_TRUSTED_PROXIES`              | Overrides `daemon.trustedProxies` (`true`, `false`, or comma-separated proxy list).                                        |
-| `PASEO_APP_BASE_URL`                 | Overrides `app.baseUrl`.                                                                                                   |
-| `PASEO_RELAY_ENABLED`                | Overrides `daemon.relay.enabled` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`).                                           |
-| `PASEO_RELAY_ENDPOINT`               | Overrides `daemon.relay.endpoint`.                                                                                         |
-| `PASEO_RELAY_PUBLIC_ENDPOINT`        | Overrides `daemon.relay.publicEndpoint`.                                                                                   |
-| `PASEO_RELAY_USE_TLS`                | Overrides `daemon.relay.useTls`. Non-boolean values fail startup rather than downgrading TLS.                              |
-| `PASEO_RELAY_PUBLIC_USE_TLS`         | Overrides `daemon.relay.publicUseTls`. Non-boolean values fail startup.                                                    |
-| `PASEO_WEB_UI_ENABLED`               | Overrides `features.webUi.enabled`.                                                                                        |
-| `PASEO_WEB_UI_DIST_DIR`              | Overrides `features.webUi.distDir`.                                                                                        |
-| `PASEO_PLUGIN_REGISTRY`              | Overrides the default plugin registry URL (`https://plugins.paseo.sh`).                                                    |
-| `PASEO_GIT_MAX_PROCESSES_PER_SECOND` | Overrides `daemon.git.maxProcessesPerSecond`.                                                                              |
-| `PASEO_GIT_MAX_PROCESS_CONCURRENCY`  | Overrides `daemon.git.maxProcessConcurrency`. Replaces deprecated `PASEO_GIT_CONCURRENCY`.                                 |
-| `PASEO_LOG_CONSOLE_LEVEL`            | Overrides `log.console.level`.                                                                                             |
-| `PASEO_LOG_CONSOLE_FORMAT`           | Overrides `log.console.format` (`json` or `pretty`).                                                                       |
-| `PASEO_LOG_FILE_LEVEL`               | Overrides `log.file.level`.                                                                                                |
-| `PASEO_LOG_FILE_PATH`                | Overrides `log.file.path`.                                                                                                 |
-| `PASEO_LOG_FILE_ROTATE_SIZE`         | Overrides `log.file.rotate.maxSize` in daemon config resolution.                                                           |
-| `PASEO_LOG_FILE_ROTATE_COUNT`        | Overrides `log.file.rotate.maxFiles` in daemon config resolution.                                                          |
-| `PASEO_LOG_ROTATE_SIZE`              | Fallback rotation max file size for the daemon supervisor when `log.file.rotate.maxSize` is unset (default `"10m"`).       |
-| `PASEO_LOG_ROTATE_COUNT`             | Fallback rotation file count for the daemon supervisor when `log.file.rotate.maxFiles` is unset (default `3`).             |
-| `PASEO_LOG_LEVEL`, `PASEO_LOG`       | Legacy global log level overrides (`PASEO_LOG_LEVEL` takes precedence over `PASEO_LOG`).                                   |
-| `PASEO_LOG_FORMAT`                   | Legacy console log format override.                                                                                        |
-| `MCP_DEBUG`                          | Set to `1` to enable verbose internal MCP debug logging.                                                                   |
+| Variable                                             | Overrides / behavior                                                                                                       |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                                               | Fallback TCP port for `127.0.0.1:<PORT>` when neither `--listen`, `PASEO_LISTEN`, nor `daemon.listen` is set.              |
+| `PASEO_LISTEN`                                       | Overrides `daemon.listen`.                                                                                                 |
+| `PASEO_HOSTNAMES`                                    | Appends comma-separated entries to `daemon.hostnames` (`true` allows any host). Replaces deprecated `PASEO_ALLOWED_HOSTS`. |
+| `PASEO_CORS_ORIGINS`                                 | Appends comma-separated origins to `daemon.cors.allowedOrigins`.                                                           |
+| `PASEO_TRUSTED_PROXIES`                              | Overrides `daemon.trustedProxies` (`true`, `false`, or comma-separated proxy list).                                        |
+| `PASEO_APP_BASE_URL`                                 | Overrides `app.baseUrl`.                                                                                                   |
+| `PASEO_LAN_DISCOVERY`                                | Overrides `daemon.lanPairing.enabled`: `1` turns it on, `0` turns it off, and other values are ignored.                    |
+| `PASEO_LAN_DISCOVERY_PORT`, `PASEO_LAN_PAIRING_PORT` | UDP discovery port (default `46767`) and TCP pairing port (default `46768`, `0` picks a free one).                         |
+| `PASEO_LAN_DISCOVERY_GROUP`                          | Multicast group for discovery (default `239.255.77.67`).                                                                   |
+| `PASEO_RELAY_ENABLED`                                | Overrides `daemon.relay.enabled` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`).                                           |
+| `PASEO_RELAY_ENDPOINT`                               | Overrides `daemon.relay.endpoint`.                                                                                         |
+| `PASEO_RELAY_PUBLIC_ENDPOINT`                        | Overrides `daemon.relay.publicEndpoint`.                                                                                   |
+| `PASEO_RELAY_USE_TLS`                                | Overrides `daemon.relay.useTls`. Non-boolean values fail startup rather than downgrading TLS.                              |
+| `PASEO_RELAY_PUBLIC_USE_TLS`                         | Overrides `daemon.relay.publicUseTls`. Non-boolean values fail startup.                                                    |
+| `PASEO_WEB_UI_ENABLED`                               | Overrides `features.webUi.enabled`.                                                                                        |
+| `PASEO_WEB_UI_DIST_DIR`                              | Overrides `features.webUi.distDir`.                                                                                        |
+| `PASEO_PLUGIN_REGISTRY`                              | Overrides the default plugin registry URL (`https://plugins.paseo.sh`).                                                    |
+| `PASEO_GIT_MAX_PROCESSES_PER_SECOND`                 | Overrides `daemon.git.maxProcessesPerSecond`.                                                                              |
+| `PASEO_GIT_MAX_PROCESS_CONCURRENCY`                  | Overrides `daemon.git.maxProcessConcurrency`. Replaces deprecated `PASEO_GIT_CONCURRENCY`.                                 |
+| `PASEO_LOG_CONSOLE_LEVEL`                            | Overrides `log.console.level`.                                                                                             |
+| `PASEO_LOG_CONSOLE_FORMAT`                           | Overrides `log.console.format` (`json` or `pretty`).                                                                       |
+| `PASEO_LOG_FILE_LEVEL`                               | Overrides `log.file.level`.                                                                                                |
+| `PASEO_LOG_FILE_PATH`                                | Overrides `log.file.path`.                                                                                                 |
+| `PASEO_LOG_FILE_ROTATE_SIZE`                         | Overrides `log.file.rotate.maxSize` in daemon config resolution.                                                           |
+| `PASEO_LOG_FILE_ROTATE_COUNT`                        | Overrides `log.file.rotate.maxFiles` in daemon config resolution.                                                          |
+| `PASEO_LOG_ROTATE_SIZE`                              | Fallback rotation max file size for the daemon supervisor when `log.file.rotate.maxSize` is unset (default `"10m"`).       |
+| `PASEO_LOG_ROTATE_COUNT`                             | Fallback rotation file count for the daemon supervisor when `log.file.rotate.maxFiles` is unset (default `3`).             |
+| `PASEO_LOG_LEVEL`, `PASEO_LOG`                       | Legacy global log level overrides (`PASEO_LOG_LEVEL` takes precedence over `PASEO_LOG`).                                   |
+| `PASEO_LOG_FORMAT`                                   | Legacy console log format override.                                                                                        |
+| `MCP_DEBUG`                                          | Set to `1` to enable verbose internal MCP debug logging.                                                                   |
 
 ### Speech and voice {#speech-and-voice}
 

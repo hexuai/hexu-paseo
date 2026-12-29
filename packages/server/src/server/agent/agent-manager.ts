@@ -10809,14 +10809,10 @@ export class AgentManager {
       // launchAgent discards this open when the wrap is refused, so a running session keeps its tools.
       if (wrap) await requireLaunchWrap(client);
     }
-    if (this.workspaceSandbox && opening?.workspaceId && client.supportsLaunchWrap === true) {
-      const contained = await this.workspaceSandbox.prepareLaunch(opening.workspaceId, {
-        wrap,
-        env: effectiveEnv,
-      });
-      wrap = contained.wrap;
-      effectiveEnv = contained.env;
-    }
+    ({ wrap, env: effectiveEnv } = await this.containLaunch(client, opening?.workspaceId, {
+      wrap,
+      env: effectiveEnv,
+    }));
     const launchContext: AgentLaunchContext = {
       agentId,
       wrap,
@@ -10837,6 +10833,16 @@ export class AgentManager {
     await this.attachProjectResourceApproval(launchContext, cwd, opening);
     if (toolSupport.isInteractive) this.attachProcessHost(launchContext, client, opening);
     return { launchContext, toolSupport };
+  }
+
+  /** Puts a launch in its workspace's sandbox, when there is one and the provider accepts a wrap. */
+  private async containLaunch(
+    client: AgentClient,
+    workspaceId: string | null | undefined,
+    launch: { wrap?: AgentLaunchContext["wrap"]; env: Record<string, string> | undefined },
+  ): Promise<typeof launch> {
+    if (!this.workspaceSandbox || !workspaceId || client.supportsLaunchWrap !== true) return launch;
+    return this.workspaceSandbox.prepareLaunch(workspaceId, launch);
   }
 
   private async attachProjectResourceApproval(

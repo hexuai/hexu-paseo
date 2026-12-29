@@ -757,6 +757,10 @@ export function resolveConfigFromPersisted(
     voiceLlmProvider: voiceLlm.provider,
     voiceLlmProviderExplicit: voiceLlm.providerExplicit,
     voiceLlmModel: voiceLlm.model,
+    lanPairingEnabled:
+      parseLanDiscoveryEnv(env.PASEO_LAN_DISCOVERY) ??
+      persisted.daemon?.lanPairing?.enabled ??
+      true,
     workspaceSandbox: resolveWorkspaceSandboxConfig({
       persisted: persisted.daemon?.workspaceSandbox,
       env,
@@ -846,6 +850,8 @@ function resolveDaemonOverrideControlledPaths(
 ): string[] {
   return [
     ...resolveCoreDaemonOverridePaths(env, cli),
+    ...resolveWorkspaceSandboxOverridePaths(env),
+    ...resolveLanPairingOverridePaths(env),
     ...Object.keys(resolveRelayLaunchSources(env, cli)).map((key) => `daemon.relay.${key}`),
     ...resolveServiceAndWebUiOverridePaths(env, cli),
   ];
@@ -880,12 +886,32 @@ function resolveCoreDaemonOverridePaths(
   }
   if (env.PASEO_APP_BASE_URL !== undefined) paths.push("app.baseUrl");
   if (env.PASEO_PASSWORD?.trim()) paths.push("daemon.auth.password");
-  if (env.PASEO_WORKSPACE_SANDBOX?.trim()) paths.push("daemon.workspaceSandbox.mode");
-  if (env.PASEO_WORKSPACE_MEMORY?.trim()) paths.push("daemon.workspaceSandbox.memory");
-  if (env.PASEO_WORKSPACE_SWAP?.trim()) paths.push("daemon.workspaceSandbox.swap");
-  if (env.PASEO_WORKSPACE_CPU?.trim()) paths.push("daemon.workspaceSandbox.cpu");
-  if (env.PASEO_WORKSPACE_TASKS?.trim()) paths.push("daemon.workspaceSandbox.tasks");
   return paths;
+}
+
+const WORKSPACE_SANDBOX_OVERRIDES = [
+  ["PASEO_WORKSPACE_SANDBOX", "daemon.workspaceSandbox.mode"],
+  ["PASEO_WORKSPACE_MEMORY", "daemon.workspaceSandbox.memory"],
+  ["PASEO_WORKSPACE_SWAP", "daemon.workspaceSandbox.swap"],
+  ["PASEO_WORKSPACE_CPU", "daemon.workspaceSandbox.cpu"],
+  ["PASEO_WORKSPACE_TASKS", "daemon.workspaceSandbox.tasks"],
+] as const;
+
+function resolveWorkspaceSandboxOverridePaths(env: NodeJS.ProcessEnv): string[] {
+  return WORKSPACE_SANDBOX_OVERRIDES.filter(([key]) => env[key]?.trim()).map(([, owned]) => owned);
+}
+
+/** Only "1" and "0" override the saved setting. */
+function parseLanDiscoveryEnv(value: string | undefined): boolean | undefined {
+  if (value === "1") return true;
+  if (value === "0") return false;
+  return undefined;
+}
+
+function resolveLanPairingOverridePaths(env: NodeJS.ProcessEnv): string[] {
+  return parseLanDiscoveryEnv(env.PASEO_LAN_DISCOVERY) === undefined
+    ? []
+    : ["daemon.lanPairing.enabled"];
 }
 
 /** Names the launch override behind each relay setting, for the settings that have one. */

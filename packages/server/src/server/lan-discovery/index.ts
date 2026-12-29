@@ -6,6 +6,7 @@ export {
   type LanPairingServiceOptions,
 } from "./pairing-service.js";
 export { LanPairingSession, type LanSessionRuntime } from "./session.js";
+export { startLanPairing } from "./start.js";
 export {
   computeDiscoveryId,
   computeShortKeyFingerprint,

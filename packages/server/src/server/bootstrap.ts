@@ -206,15 +206,7 @@ import {
 import { withTerminalCreateHook } from "../terminal/terminal-create-hook.js";
 import { applyTerminalAgentHookSetting } from "../terminal/agent-hooks/terminal-agent-hook-setting.js";
 import { daemonKeyFingerprint, loadOrCreateDaemonKeyPair } from "./daemon-keypair.js";
-import {
-  computeDiscoveryId,
-  computeShortKeyFingerprint,
-  DEFAULT_LAN_DISCOVERY_GROUP,
-  DEFAULT_LAN_DISCOVERY_PORT,
-  DEFAULT_LAN_PAIRING_PORT,
-  LanDiscoveryService,
-  LanPairingService,
-} from "./lan-discovery/index.js";
+import { startLanPairing, type LanSessionRuntime } from "./lan-discovery/index.js";
 import { createRelayControl } from "./relay-control.js";
 import { createRelayRuntime } from "./relay-runtime.js";
 import { resolveRelayLocks, resolveRelayRuntimeConfig } from "./relay-settings.js";
@@ -484,6 +476,8 @@ export interface PaseoDaemonConfig {
   voiceLlmProviderExplicit?: boolean;
   voiceLlmModel?: string | null;
   workspaceSandbox?: ResolvedWorkspaceSandboxConfig;
+  /** Config files resolve this to true by default. A config built in code opts in. */
+  lanPairingEnabled?: boolean;
   dictationFinalTimeoutMs?: number;
   downloadTokenTtlMs?: number;
   agentProviderSettings?: AgentProviderRuntimeSettingsMap;
@@ -1064,7 +1058,7 @@ async function assemblePaseoDaemon({
     appBaseUrl = typeof value === "string" ? value : "https://app.paseo.sh";
   });
   let wsServer: VoiceAssistantWebSocketServer | null = null;
-  let lanServices: { discovery: LanDiscoveryService; pairing: LanPairingService } | null = null;
+  let lanServices: LanSessionRuntime | null = null;
   let scriptHealthMonitor!: ScriptHealthMonitor;
   const emitScriptStatus = createScriptStatusEmitter({
     sessions: () =>
@@ -2810,71 +2804,26 @@ async function assemblePaseoDaemon({
             relayRuntime.start();
             await hubRelationships.start();
 
-            const lanDiscoveryEnabled =
-              process.env.PASEO_LAN_DISCOVERY === "1" ||
-              (process.env.PASEO_LAN_DISCOVERY !== "0" && !process.env.VITEST);
-            if (lanDiscoveryEnabled) {
-              const envDiscoveryPort = Number(process.env.PASEO_LAN_DISCOVERY_PORT);
-              const discoveryPort =
-                Number.isInteger(envDiscoveryPort) &&
-                envDiscoveryPort >= 1 &&
-                envDiscoveryPort <= 65535
-                  ? envDiscoveryPort
-                  : DEFAULT_LAN_DISCOVERY_PORT;
-              const envPairingPort = Number(process.env.PASEO_LAN_PAIRING_PORT);
-              const pairingPort =
-                Number.isInteger(envPairingPort) && envPairingPort >= 0 && envPairingPort <= 65535
-                  ? envPairingPort
-                  : DEFAULT_LAN_PAIRING_PORT;
-              const discoveryGroup =
-                process.env.PASEO_LAN_DISCOVERY_GROUP?.trim() || DEFAULT_LAN_DISCOVERY_GROUP;
-              const lanDiscoveryId = computeDiscoveryId(serverId, daemonKeyPair.publicKeyB64);
-              const lanKeyFingerprint = computeShortKeyFingerprint(daemonKeyPair.publicKeyB64);
-              let pairingServiceRef: LanPairingService | null = null;
-              const discoveryService = new LanDiscoveryService({
-                discoveryId: lanDiscoveryId,
-                keyFingerprint: lanKeyFingerprint,
-                getLabel: () => getHostName(),
-                getMachineKind: () => getCachedHostMachineKind(),
-                version: daemonVersion,
-                getPairingPort: () => pairingServiceRef?.getPairingPort() ?? null,
-                getRelayEnabled: () => relayControl.settings().enabled,
-                enabled: true,
-                multicastGroup: discoveryGroup,
-                port: discoveryPort,
-                allowLoopback: true,
-                logger,
-              });
-              const pairingService = new LanPairingService({
+            if (config.lanPairingEnabled) {
+              lanServices = await startLanPairing({
+                env: process.env,
                 paseoHome: config.paseoHome,
                 serverId,
                 daemonKeyPair: daemonKeyPair.keyPair,
                 daemonPublicKeyB64: daemonKeyPair.publicKeyB64,
                 getLabel: () => getHostName(),
+                getMachineKind: () => getCachedHostMachineKind(),
+                version: daemonVersion,
                 accessService,
                 connectedHosts: wsServer.getConnectedHosts(),
-                discovery: discoveryService,
                 relayControl,
                 appBaseUrl,
                 attachLanSocket: async (ws, metadata) => {
                   await wsServer?.attachExternalSocket(ws, metadata);
                 },
-                enabled: true,
-                preferredPort: pairingPort,
-                allowLoopback: true,
                 logger,
               });
-              pairingServiceRef = pairingService;
-              const boundPairingPort = await pairingService.start();
-              if (boundPairingPort !== null) {
-                await discoveryService.start();
-                wsServer.setLanRuntime({
-                  discovery: discoveryService,
-                  pairing: pairingService,
-                  connectedHosts: wsServer.getConnectedHosts(),
-                });
-                lanServices = { discovery: discoveryService, pairing: pairingService };
-              }
+              if (lanServices) wsServer.setLanRuntime(lanServices);
             }
           };
 
