@@ -28,6 +28,7 @@ import { closeServiceTunnel, openServiceTunnel, type TunnelManager } from "../..
 import { deriveProjectSlug } from "../../workspace-git-metadata.js";
 import type { PaseoServicePortAllocation } from "@getpaseo/protocol/paseo-config-schema";
 import { commandRunHook } from "../../command-run-hook.js";
+import type { WorkspaceSandboxManager } from "../../workspace-sandbox/index.js";
 import type { PluginLifecycle } from "../../plugins/lifecycle/index.js";
 import type { DaemonCaller } from "../../authorization/index.js";
 
@@ -80,6 +81,8 @@ export function createWorkspaceScriptsService(deps: {
   getGlobalServicePorts: () => Promise<PaseoServicePortAllocation | undefined>;
   /** Plugins' lifecycle, for `command.run.before` on service port scripts. */
   lifecycle: Pick<PluginLifecycle, "before"> | null;
+  /** Per-workspace process containment for service port scripts. */
+  workspaceSandbox?: Pick<WorkspaceSandboxManager, "enabled" | "prepareLaunch"> | null;
   logger: pino.Logger;
   emit: (message: SessionOutboundMessage) => void;
   // Script status is daemon state, so it reaches every client, not only the requester.
@@ -98,6 +101,7 @@ export function createWorkspaceScriptsService(deps: {
     resolveScriptHealth,
     getGlobalServicePorts,
     lifecycle,
+    workspaceSandbox,
     logger,
     emit,
     publishStatusUpdate,
@@ -185,12 +189,16 @@ export function createWorkspaceScriptsService(deps: {
       tunnelManager,
       projectConfigStore,
       globalServicePorts,
-      prepareCommand: commandRunHook(lifecycle, {
-        workspaceId: workspace.workspaceId,
-        cwd: workspace.cwd,
-        purpose: "port",
-        caller: input.caller,
-      }),
+      prepareCommand: commandRunHook(
+        lifecycle,
+        {
+          workspaceId: workspace.workspaceId,
+          cwd: workspace.cwd,
+          purpose: "port",
+          caller: input.caller,
+        },
+        workspaceSandbox,
+      ),
       logger,
       onLifecycleChanged: () => {
         void emitStatusUpdate(workspace.workspaceId, workspace.cwd);

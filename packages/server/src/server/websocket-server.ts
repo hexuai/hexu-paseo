@@ -57,6 +57,7 @@ import { createToolHosts } from "./agent/host-operations/index.js";
 import type { PaseoMcpServer } from "./mcp-server/index.js";
 import { DaemonLinkEndpoint, VirtualHostSocket } from "./connected-hosts/index.js";
 import { ConnectedHosts } from "./connected-hosts/index.js";
+import type { LanSessionRuntime } from "./lan-discovery/index.js";
 import {
   buildConnectedClientsSnapshot,
   createConnectedClientsNotifier,
@@ -162,6 +163,7 @@ import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
 import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 import type { WorkspaceArchiveFactory } from "./workspace-archive/index.js";
+import type { WorkspaceSandboxManager } from "./workspace-sandbox/index.js";
 import { terminalAttentionTitle, type TerminalAttentionReason } from "./terminal-attention.js";
 import { ProjectIconStore } from "../utils/project-custom-icon.js";
 
@@ -309,12 +311,15 @@ const WS_CLOSE_INTERNAL_ERROR = 1011;
 const DIRECT_WEBSOCKET_FRAME_BYTES = 512 * 1024;
 
 export interface ExternalSocketMetadata {
-  transport: "relay" | "hub";
+  transport: "relay" | "hub" | "direct";
   externalSessionKey?: string;
   relayConnectionId?: string;
-  /** Negotiated endpoint security for relay-carried sockets. */
+  /** Negotiated endpoint security for relay-carried or LAN-encrypted sockets. */
   securityMode?: SecurityMode;
   hubDaemonId?: string;
+  /** When true, unprotected admission is forbidden even if daemon access mode is open. */
+  requireAuth?: boolean;
+  remoteAddress?: string;
 }
 
 export type SessionAuthMethod =
@@ -400,6 +405,7 @@ interface WebSocketConnectionIdentity {
   relayConnectionId?: string;
   securityMode?: SecurityMode;
   hubDaemonId?: string;
+  requireAuth?: boolean;
   clientId?: string;
   sessionId?: string;
   appVersion?: string;
@@ -417,6 +423,7 @@ interface WebSocketServerConfig {
   suspendGapDetector?: SuspendGapDetector;
   workspaceFileObserver: FileObserver;
   projectConfigStore: ProjectConfigStore;
+  workspaceSandbox?: WorkspaceSandboxManager;
   /** Holds the creation and message receipts. Close it only after `closeReceiptStores`. */
   database: DaemonDatabase;
 }
@@ -1024,6 +1031,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly liveHeartbeats: LiveHeartbeatsBackend;
   private readonly workspaceFileObserver: FileObserver;
   private readonly projectConfigStore: ProjectConfigStore;
+  private readonly workspaceSandbox: WorkspaceSandboxManager | undefined;
   private readonly creationService: CreationService;
   private readonly projectRegistry: ProjectRegistry;
   private readonly projectIconStore: ProjectIconStore;
@@ -1038,7 +1046,16 @@ export class VoiceAssistantWebSocketServer {
   private readonly downloadTokenStore: DownloadTokenStore;
   private readonly paseoHome: string;
   private readonly connectedHosts: ConnectedHosts;
+  private lanRuntime: LanSessionRuntime | undefined;
   private readonly connectedClientsNotifier = createConnectedClientsNotifier();
+
+  public getConnectedHosts(): ConnectedHosts {
+    return this.connectedHosts;
+  }
+
+  public setLanRuntime(runtime: LanSessionRuntime | undefined): void {
+    this.lanRuntime = runtime;
+  }
 
   toolHosts(permissions: readonly DaemonPermission[]) {
     return createToolHosts(this.connectedHosts, permissions);
@@ -1176,6 +1193,7 @@ export class VoiceAssistantWebSocketServer {
     this.logger = logger.child({ module: "websocket-server" });
     this.workspaceFileObserver = wsConfig.workspaceFileObserver;
     this.projectConfigStore = wsConfig.projectConfigStore;
+    this.workspaceSandbox = wsConfig.workspaceSandbox;
     this.workspaceSetupRuntime = workspaceSetupRuntime;
     this.workspaceArchiveOperations = resolveWorkspaceArchiveOperations(workspaceArchiveOperations);
     this.advertiseDaemonStatusRpc = wsConfig.daemonStatusRpc !== false;
@@ -2264,7 +2282,12 @@ export class VoiceAssistantWebSocketServer {
       const inner = message.message as { type?: string; payload?: Record<string, unknown> };
       const p = inner.payload;
       if (p) {
-        if (inner.type === "agent_update" && p.kind === "upsert" && p.agent && typeof p.agent === "object") {
+        if (
+          inner.type === "agent_update" &&
+          p.kind === "upsert" &&
+          p.agent &&
+          typeof p.agent === "object"
+        ) {
           const agent = p.agent as Record<string, unknown>;
           if (typeof agent.__tpDirtyMask === "number") {
             const project =
@@ -2442,7 +2465,8 @@ export class VoiceAssistantWebSocketServer {
     if (!tp) return;
     let frame: Uint8Array;
     try {
-      frame = pending.length === 1 ? tp.encodeOutbound(pending[0]) : tp.encodeOutboundBatch(pending);
+      frame =
+        pending.length === 1 ? tp.encodeOutbound(pending[0]) : tp.encodeOutboundBatch(pending);
     } catch (err) {
       this.logger.warn({ err }, "ws_turbopaseo_encode_failed");
       return;
@@ -2542,7 +2566,10 @@ export class VoiceAssistantWebSocketServer {
         hello.capabilities?.[CLIENT_CAPS.tp3Shm] === true &&
         typeof addon?.mmapShared === "function"
       ) {
-        const shmPath = join(this.paseoHome, `tp3-shm-${process.pid}-${randomUUID().slice(0, 8)}.shm`);
+        const shmPath = join(
+          this.paseoHome,
+          `tp3-shm-${process.pid}-${randomUUID().slice(0, 8)}.shm`,
+        );
         if (shmPath.length < 96 && existsSync(dirname(shmPath))) {
           try {
             const ring = new Tp3ShmRing({
@@ -3213,6 +3240,7 @@ export class VoiceAssistantWebSocketServer {
       beforeAccessPolicyChange: options.beforeAccessPolicyChange,
       beforeAccessInvitationCreate: options.beforeAccessInvitationCreate,
       connectedHosts: this.connectedHosts,
+      lanRuntime: this.lanRuntime,
       tunnelManager: this.tunnelManager ?? undefined,
       mcpServer: this.mcpServer,
       getSourceLocalEndpoint: (source) => this.socketLocalEndpoints.get(source),
@@ -3262,6 +3290,7 @@ export class VoiceAssistantWebSocketServer {
       liveHeartbeats: this.liveHeartbeats,
       workspaceFileObserver: this.workspaceFileObserver,
       projectConfigStore: this.projectConfigStore,
+      workspaceSandbox: this.workspaceSandbox,
       creationService: this.creationService,
       projectRegistry: this.projectRegistry,
       projectIconStore: this.projectIconStore,
@@ -3853,6 +3882,7 @@ export class VoiceAssistantWebSocketServer {
     return this.accessService.resolveHello<SessionAdmission>({
       hello: message,
       transport: pending.identity.transport === "relay" ? "relay" : "direct",
+      requireAuth: pending.identity.requireAuth === true,
       sourceKey,
       admittedOnOpen: pending.admission,
       passwordOnOpen: pending.passwordOnOpen,
@@ -4453,6 +4483,7 @@ export class VoiceAssistantWebSocketServer {
         ...(this.advertiseRelayConfig ? { relayConfig: true } : {}),
         // COMPAT(relayControls): added in v0.23.0, remove gate after 2027-06-27.
         ...(this.offersRelayControls() ? { relayControls: true } : {}),
+        ...(this.lanRuntime ? { lanPairing: true } : {}),
         // COMPAT(pushTokenRevocation): added in v0.3.2, remove gate after 2027-02-10.
         pushTokenRevocation: true,
         // COMPAT(pushNotificationPreferences): added in v0.18.0, remove gate after 2027-06-01.
@@ -4645,6 +4676,7 @@ export class VoiceAssistantWebSocketServer {
         agentConfigApply: true,
         // COMPAT(defaultSystemPrompt): added in v0.23.0, remove gate after 2027-06-28.
         defaultSystemPrompt: true,
+        agentShellSetting: true,
         // COMPAT(networkTunnel): added in v0.17.6, remove gate after 2027-05-26.
         networkTunnel: true,
         // COMPAT(routedNetworkTunnel): added in v0.18.3, remove gate after 2027-06-01.
@@ -6638,6 +6670,7 @@ function createWebSocketConnectionIdentity(
   requestMetadata: SocketRequestMetadata,
   metadata: ExternalSocketMetadata | undefined,
 ): WebSocketConnectionIdentity {
+  const remoteAddress = requestMetadata.remoteAddress ?? metadata?.remoteAddress;
   return {
     connectionId: `conn_${randomUUID().replaceAll("-", "")}`,
     transport: metadata?.transport ?? "direct",
@@ -6648,11 +6681,12 @@ function createWebSocketConnectionIdentity(
     ...(requestMetadata.host ? { host: requestMetadata.host } : {}),
     ...(requestMetadata.origin ? { origin: requestMetadata.origin } : {}),
     ...(requestMetadata.userAgent ? { userAgent: requestMetadata.userAgent } : {}),
-    ...(requestMetadata.remoteAddress ? { remoteAddress: requestMetadata.remoteAddress } : {}),
+    ...(remoteAddress ? { remoteAddress } : {}),
     ...(requestMetadata.headers ? { headers: requestMetadata.headers } : {}),
     ...(metadata?.relayConnectionId ? { relayConnectionId: metadata.relayConnectionId } : {}),
     ...(metadata?.securityMode ? { securityMode: metadata.securityMode } : {}),
     ...(metadata?.hubDaemonId ? { hubDaemonId: metadata.hubDaemonId } : {}),
+    ...(metadata?.requireAuth ? { requireAuth: true } : {}),
   };
 }
 
