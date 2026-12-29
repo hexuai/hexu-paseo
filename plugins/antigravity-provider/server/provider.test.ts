@@ -6,7 +6,11 @@ import { pathToFileURL } from "node:url";
 import { type AcpSessionObserverEvent, runAcpProvider } from "@getpaseo/plugin/server/acp";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it } from "vitest";
-import { antigravityLoadReplayEndsAtResponse, createAntigravityProvider } from "./provider.js";
+import {
+  antigravityLoadReplayEndsAtResponse,
+  applyAntigravityQueuedMessagesArgs,
+  createAntigravityProvider,
+} from "./provider.js";
 import { createAntigravitySubagentObserver, resolveAntigravityAppDataDir } from "./subagents.js";
 import {
   invokeSubagentRecords,
@@ -7111,4 +7115,164 @@ it("steers one turn twice without cancelling its running tool", async () => {
   } finally {
     await connection.close();
   }
+});
+
+describe("antigravity queuedMessages setting", () => {
+  it("inserts or merges --settings before acp only for send-immediately", () => {
+    expect(applyAntigravityQueuedMessagesArgs(["acp"], "queue")).toEqual(["acp"]);
+    expect(applyAntigravityQueuedMessagesArgs(["acp"], "send-immediately")).toEqual([
+      "--settings",
+      '{"queuedMessages":"send-immediately"}',
+      "acp",
+    ]);
+    expect(
+      applyAntigravityQueuedMessagesArgs(["--no-server", "acp", "--sandbox"], "send-immediately"),
+    ).toEqual([
+      "--no-server",
+      "--settings",
+      '{"queuedMessages":"send-immediately"}',
+      "acp",
+      "--sandbox",
+    ]);
+    expect(
+      applyAntigravityQueuedMessagesArgs(
+        ["--settings", '{"verbosity":"low"}', "acp"],
+        "send-immediately",
+      ),
+    ).toEqual(["--settings", '{"verbosity":"low","queuedMessages":"send-immediately"}', "acp"]);
+    expect(
+      applyAntigravityQueuedMessagesArgs(
+        ['--settings={"verbosity":"low"}', "acp"],
+        "send-immediately",
+      ),
+    ).toEqual(['--settings={"verbosity":"low","queuedMessages":"send-immediately"}', "acp"]);
+    expect(
+      applyAntigravityQueuedMessagesArgs(
+        ["--settings", "/etc/agy/settings.json", "acp"],
+        "send-immediately",
+      ),
+    ).toEqual(["--settings", "/etc/agy/settings.json", "acp"]);
+    expect(applyAntigravityQueuedMessagesArgs(["--sandbox"], "send-immediately")).toEqual([
+      "--settings",
+      '{"queuedMessages":"send-immediately"}',
+      "--sandbox",
+    ]);
+  });
+
+  it("declares the queuedMessages instance setting and resolves both modes", async () => {
+    const provider = createAntigravityProvider();
+    expect(provider.instance?.instanceSettings?.fields).toEqual([
+      expect.objectContaining({
+        type: "select",
+        key: "queuedMessages",
+        default: "queue",
+      }),
+    ]);
+
+    const resolve = provider.instance?.resolveInstance;
+    expect(resolve).toBeDefined();
+
+    const baseCtx = {
+      id: "antigravity",
+      baseProvider: "antigravity",
+      directories: {},
+      secrets: {},
+      env: {},
+    };
+    const defaultResolved = await resolve!({ ...baseCtx, settings: {} });
+    expect(defaultResolved.env).toBeUndefined();
+    expect(defaultResolved.unsetEnv).toContain("PASEO_ANTIGRAVITY_QUEUED_MESSAGES");
+
+    const queuedResolved = await resolve!({ ...baseCtx, settings: { queuedMessages: "queue" } });
+    expect(queuedResolved.env).toBeUndefined();
+    expect(queuedResolved.unsetEnv).toContain("PASEO_ANTIGRAVITY_QUEUED_MESSAGES");
+
+    const immediateResolved = await resolve!({
+      ...baseCtx,
+      settings: { queuedMessages: "send-immediately" },
+    });
+    expect(immediateResolved.env).toEqual({
+      PASEO_ANTIGRAVITY_QUEUED_MESSAGES: "send-immediately",
+    });
+  });
+
+  it("passes --settings before acp and strips the internal env var when configured for send-immediately", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "paseo-antigravity-queued-"));
+    directories.push(directory);
+    const argvPath = path.join(directory, "argv.json");
+    const scriptPath = path.join(directory, "fake-agy.cjs");
+    await writeFile(
+      scriptPath,
+      `
+      const { writeFileSync } = require("node:fs");
+      const { createInterface } = require("node:readline");
+      writeFileSync(${JSON.stringify(argvPath)}, JSON.stringify({
+        argv: process.argv.slice(2),
+        hasInternalEnv: Object.prototype.hasOwnProperty.call(process.env, "PASEO_ANTIGRAVITY_QUEUED_MESSAGES"),
+      }));
+      const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+      createInterface({ input: process.stdin }).on("line", (line) => {
+        const { id, method } = JSON.parse(line);
+        if (method === "initialize") {
+          send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        }
+      });
+      `,
+      "utf8",
+    );
+
+    const provider = createAntigravityProvider();
+    const resolved = await provider.instance!.resolveInstance!({
+      id: "antigravity",
+      baseProvider: "antigravity",
+      directories: {},
+      settings: { queuedMessages: "send-immediately" },
+      secrets: {},
+      env: {},
+    });
+
+    const immediateConnection = await provider.connect({
+      launch: {
+        command: process.execPath,
+        args: [scriptPath, "acp"],
+        env: { ...(resolved.env ?? {}) },
+      },
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.steer"],
+    });
+    try {
+      const captured = JSON.parse(await readFile(argvPath, "utf8")) as {
+        argv: string[];
+        hasInternalEnv: boolean;
+      };
+      expect(captured.argv).toEqual([
+        "--settings",
+        '{"queuedMessages":"send-immediately"}',
+        "acp",
+      ]);
+      expect(captured.hasInternalEnv).toBe(false);
+    } finally {
+      await immediateConnection.close();
+    }
+
+    const defaultConnection = await provider.connect({
+      launch: {
+        command: process.execPath,
+        args: [scriptPath, "acp"],
+        env: {},
+      },
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.steer"],
+    });
+    try {
+      const captured = JSON.parse(await readFile(argvPath, "utf8")) as {
+        argv: string[];
+        hasInternalEnv: boolean;
+      };
+      expect(captured.argv).toEqual(["acp"]);
+      expect(captured.hasInternalEnv).toBe(false);
+    } finally {
+      await defaultConnection.close();
+    }
+  });
 });
