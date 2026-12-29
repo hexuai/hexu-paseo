@@ -17,7 +17,11 @@ import type {
   AgentTimelineRow,
   TimelinePromptWindow,
 } from "../../agent-timeline-store-types.js";
-import { continuesAssistantMessage, readLastAssistantMessage } from "../../assistant-message.js";
+import {
+  continuesAssistantMessage,
+  isAssistantStreamInterruption,
+  readLastAssistantMessage,
+} from "../../assistant-message.js";
 import { buildSearchPageFilter, type SearchPageFilter } from "./page-filter.js";
 import {
   SEARCH_SOURCE_PAGE_SIZE,
@@ -964,9 +968,22 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       );
       function* newestFirst() {
         for (const record of records) {
-          if (record.item_type !== "assistant_message" && record.item_type !== "notification")
+          if (
+            record.item_type !== "assistant_message" &&
+            record.item_type !== "notification" &&
+            record.item_type !== "plugin" &&
+            record.item_type !== "tool_call"
+          ) {
             break;
-          yield parseRow(record);
+          }
+          const parsed = parseRow(record);
+          if (
+            parsed.item.type !== "assistant_message" &&
+            !isAssistantStreamInterruption(parsed.item)
+          ) {
+            break;
+          }
+          yield parsed;
         }
       }
       return readLastAssistantMessage(newestFirst(), (row) =>
@@ -1864,8 +1881,9 @@ function lastActiveTextRow(sql: ReadSql, scopeId: number): ProjectedTimelineRow 
 }
 
 /**
- * Finds an active assistant message immediately preceding a trailing run of `notification`
- * or `plugin` rows recorded mid-stream (never crossing a `user_message`), mirroring
+ * Finds an active assistant message immediately preceding a trailing run of out-of-band
+ * interruption rows (`notification`, `plugin`, or daemon-delivered prompt `tool_call` rows)
+ * recorded mid-stream (never crossing a `user_message` or model `tool_call`), mirroring
  * `assistantContinuationIndex` in `TimelineProjection`.
  */
 function findContinuingAssistantRow(
@@ -1886,6 +1904,10 @@ function findContinuingAssistantRow(
       "CASE WHEN item_type = 'assistant_message' THEN json_extract(row, '$.item.messageId') END AS message_id, " +
       "CASE WHEN item_type = 'assistant_message' AND json_extract(row, '$.item.messageId') = ? THEN row END AS row " +
       `FROM timeline_rows WHERE ${ACTIVE} AND item_type NOT IN ('notification', 'plugin') ` +
+      "AND NOT (item_type = 'tool_call' AND (" +
+      "identity GLOB 'paseo-agent-message:*' " +
+      "OR identity GLOB 'paseo-change-request:*' " +
+      "OR identity GLOB 'paseo-system:*')) " +
       "ORDER BY seq_start DESC LIMIT 1",
     entry.item.messageId,
     scopeId,
