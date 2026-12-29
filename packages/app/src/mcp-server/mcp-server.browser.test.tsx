@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { page } from "vitest/browser";
 import type { DaemonPermission, McpServerStatus } from "@getpaseo/protocol/messages";
 import type { TunnelProviderInfo } from "@getpaseo/protocol/tunnels";
 import { ActionRegistryProvider, createActionRegistry, createActionScopeStore } from "@/actions";
@@ -18,7 +19,7 @@ import { fakeHostRuntime } from "@/test/fake-host-runtime";
 import { releasable } from "@/test/releasable";
 import { i18n } from "@/i18n/i18next";
 import { AccessSection } from "./access-section";
-import { ConnectAppSteps } from "./connect-app-sheet";
+import { ConnectAppSheet, ConnectAppSteps } from "./connect-app-sheet";
 import { CONNECT_APPS } from "./connect-apps";
 import { ApprovalSheet, McpServerApprovalPrompts } from "./approval-prompt";
 import { ApprovalCodeSheet, TokenCreator, TokenSheet } from "./grant-sheets";
@@ -231,6 +232,10 @@ describe("access", () => {
       "Orchestrate · Never used",
     );
     expect(byTestId("mcp-server-create-token")).toBeTruthy();
+    expect(byTestId("mcp-server-client-access").textContent).toContain("Client access");
+    expect(byTestId("mcp-server-client-access").textContent?.match(/Create token/g)).toEqual([
+      "Create token",
+    ]);
     expect(document.querySelector('[data-testid="mcp-server-no-auth-warning"]')).toBeNull();
   });
 
@@ -488,6 +493,24 @@ function tunnelRowText(): string {
 }
 
 describe("server settings", () => {
+  it("opens client setup from the server card only once the host has an address", async () => {
+    const { model } = recordingModel();
+    mount(
+      <ServerSection
+        model={model}
+        status={fakeStatus({ enabled: false, mcpUrls: [] })}
+        signInSupported
+      />,
+    );
+    expect(document.querySelector('[data-testid="mcp-server-connect-app"]')).toBeNull();
+
+    mount(<ServerSection model={model} status={fakeStatus()} signInSupported />);
+    const setup = byTestId("mcp-server-connect-app");
+    expect(setup.textContent).toContain("Connect a client");
+    await act(async () => setup.querySelector<HTMLElement>('[role="button"]')?.click());
+    expect(byTestId("mcp-server-connect-codex").textContent).toContain("Codex");
+  });
+
   it("shows a loading spinner while the host status is loading", () => {
     const { model } = recordingModel();
     mount(<McpServerSettings serverId="srv-1" model={model} />);
@@ -498,7 +521,7 @@ describe("server settings", () => {
     const { model } = recordingModel();
     mount(
       <>
-        <ServerSection model={model} status={fakeStatus()} />
+        <ServerSection model={model} status={fakeStatus()} signInSupported />
         <UrlsSection serverId="srv-1" model={model} status={fakeStatus()} />
       </>,
     );
@@ -510,6 +533,32 @@ describe("server settings", () => {
     expect(byTestId("mcp-server-tunnel-add").textContent).toContain("Add tunnel");
     expect(byTestId("mcp-server-public-url-add").textContent).toContain("Add custom URL");
     expect(document.querySelector('[data-testid="mcp-server-listener"]')).toBeNull();
+  });
+
+  it("labels the local and network addresses before their selectable URLs", () => {
+    const { model } = recordingModel();
+    const network = "http://192.168.1.2:6767/mcp";
+    const local = "http://127.0.0.1:6767/mcp";
+    mount(
+      <UrlsSection
+        serverId="srv-1"
+        model={model}
+        status={fakeStatus({ mcpUrls: [network, local] })}
+      />,
+    );
+    const rows = Array.from(document.querySelectorAll('[data-testid="mcp-server-url"]'));
+    expect(rows.map((row) => row.textContent)).toEqual([
+      `This computer${local}Copy`,
+      `This network${network}Copy`,
+    ]);
+    expect(getComputedStyle(byTestId("mcp-server-url-value")).userSelect).toBe("text");
+    const descriptions = rows.map((row) =>
+      row.querySelector('[role="button"]')?.getAttribute("aria-describedby"),
+    );
+    expect(descriptions.map((id) => document.getElementById(id ?? "")?.textContent)).toEqual([
+      local,
+      network,
+    ]);
   });
 
   it("disables Add tunnel with the reason while Bearer tokens and OAuth are off", () => {
@@ -664,6 +713,56 @@ describe("server settings", () => {
     expect(calls).toEqual([{ configure: { tunnelProviderId: null } }]);
   });
 
+  it("previews the MCP endpoint and saves just its origin on Enter", async () => {
+    const { model, calls } = recordingModel();
+    mount(<UrlsSection serverId="srv-1" model={model} status={fakeStatus()} />);
+    await press("mcp-server-public-url-add");
+    expect(byTestId("mcp-server-public-url-save").getAttribute("aria-disabled")).toBe("true");
+    const field = page.getByTestId("mcp-server-public-url-input");
+    await act(async () => field.fill("http://example.org"));
+    await press("mcp-server-public-url-save");
+    expect(byTestId("mcp-server-public-url-error").textContent).toContain("HTTPS");
+    expect(calls).toEqual([]);
+
+    await act(async () => field.fill("https://Example.org:8443/mcp"));
+    expect(byTestId("mcp-server-public-url-preview").textContent).toContain(
+      "https://example.org:8443/mcp",
+    );
+    const input = byTestId("mcp-server-public-url-input");
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(calls).toEqual([{ configure: { publicUrl: "https://example.org:8443" } }]);
+  });
+
+  it("keeps the draft after a failed save and never removes an address by saving an empty field", async () => {
+    const { model } = recordingModel({
+      configureMcpServer: async () => {
+        throw new Error("Host refused the change");
+      },
+    });
+    mount(
+      <UrlsSection
+        serverId="srv-1"
+        model={model}
+        status={fakeStatus({ publicUrl: "https://example.org" })}
+      />,
+    );
+    await press("mcp-server-public-url-menu");
+    await press("mcp-server-public-url-edit");
+    const field = page.getByTestId("mcp-server-public-url-input");
+    await act(async () => field.fill(""));
+    expect(byTestId("mcp-server-public-url-save").getAttribute("aria-disabled")).toBe("true");
+    await act(async () => field.fill("http://localhost:3000"));
+    await press("mcp-server-public-url-save");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Host refused the change"));
+    expect((byTestId("mcp-server-public-url-input") as HTMLInputElement).value).toBe(
+      "http://localhost:3000",
+    );
+    await act(async () => field.fill("https://other.example.org"));
+    expect(document.body.textContent).not.toContain("Host refused the change");
+  });
+
   it("adds a custom URL from its add row, and removes a saved one from its menu", async () => {
     const { model, calls } = recordingModel();
     mount(<UrlsSection serverId="srv-1" model={model} status={fakeStatus()} />);
@@ -696,6 +795,48 @@ function connectApp(id: (typeof CONNECT_APPS)[number]["id"]) {
 }
 
 describe("setup guides", () => {
+  it.each([
+    ["Requires OAuth", fakeStatus(), true],
+    ["Requires a public URL", BOTH_ON, true],
+    ["Requires a host update", fakeStatus(), false],
+  ] as const)(
+    "groups cloud clients under “%s” after available clients",
+    (reason, status, signInSupported) => {
+      const { model } = recordingModel();
+      mount(
+        <ConnectAppSheet
+          model={model}
+          status={status}
+          signInSupported={signInSupported}
+          visible
+          onClose={noop}
+        />,
+      );
+      const list = byTestId("mcp-server-connect").textContent ?? "";
+      expect(list.indexOf("Codex")).toBeGreaterThanOrEqual(0);
+      expect(list.indexOf(reason)).toBeGreaterThan(list.indexOf("Codex"));
+      expect(list.indexOf("ChatGPT")).toBeGreaterThan(list.indexOf(reason));
+    },
+  );
+
+  it("shows all clients together once OAuth and a public URL are available", async () => {
+    const { model } = recordingModel();
+    mount(
+      <ConnectAppSheet
+        model={model}
+        status={TUNNEL_BOTH_ON}
+        signInSupported
+        visible
+        onClose={noop}
+      />,
+    );
+    expect(byTestId("mcp-server-connect").textContent).not.toContain("Requires");
+    await act(async () =>
+      byTestId("mcp-server-connect-claude").querySelector<HTMLElement>('[role="button"]')?.click(),
+    );
+    expect(byTestId("mcp-server-connect-url").textContent).toBe("https://abc.tunnel.example/mcp");
+  });
+
   it("puts a new token into the Claude Code command", async () => {
     const { model } = recordingModel();
     mount(
