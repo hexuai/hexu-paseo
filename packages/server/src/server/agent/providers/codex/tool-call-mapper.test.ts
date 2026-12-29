@@ -1835,4 +1835,132 @@ describe("structural validation and patch helper edge cases", () => {
       "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-lone-cr\r",
     );
   });
+
+  it("maps snake_case collab_agent_tool_call items with nickname, agent_type, and receiver_thread_ids", () => {
+    const spawned = mapCodexToolCallFromThreadItem({
+      type: "collab_agent_tool_call",
+      id: "call-spawn-snake",
+      tool: "spawn_agent",
+      status: "in_progress",
+      nickname: "Explorer",
+      agent_type: "explorer",
+      message: "Inspect the authentication middleware",
+      receiver_thread_ids: ["thread-child-1"],
+      agents_states: { "thread-child-1": { status: "running" } },
+    });
+    expect(spawned).toMatchObject({
+      callId: "call-spawn-snake",
+      name: "Explorer",
+      status: "running",
+      detail: {
+        type: "sub_agent",
+        subAgentType: "Explorer",
+        description: "Inspect the authentication middleware",
+      },
+    });
+
+    const waited = mapCodexToolCallFromThreadItem({
+      type: "collab_agent_tool_call",
+      id: "call-wait-snake",
+      tool: "wait_agent",
+      status: "completed",
+      receiver_thread_ids: ["thread-child-1"],
+      agents_states: { "thread-child-1": { status: "errored" } },
+    });
+    expect(waited).toMatchObject({
+      callId: "call-wait-snake",
+      name: "Wait for sub-agent",
+      status: "failed",
+      detail: {
+        type: "sub_agent",
+        subAgentType: "Wait for sub-agent",
+        childSessionId: "thread-child-1",
+      },
+    });
+
+    const sent = mapCodexToolCallFromThreadItem({
+      type: "collab_agent_tool_call",
+      id: "call-send-snake",
+      tool: "send_input",
+      status: "completed",
+      message: "Also check OAuth refresh tokens",
+      receiver_thread_ids: ["thread-child-1"],
+    });
+    expect(sent).toMatchObject({
+      callId: "call-send-snake",
+      name: "Message sub-agent",
+      status: "completed",
+      detail: {
+        type: "sub_agent",
+        subAgentType: "Message sub-agent",
+        description: "Also check OAuth refresh tokens",
+        childSessionId: "thread-child-1",
+      },
+    });
+
+    const closed = mapCodexToolCallFromThreadItem({
+      type: "collab_agent_tool_call",
+      id: "call-close-snake",
+      tool: "close_agent",
+      status: "completed",
+      receiver_thread_ids: ["thread-child-1"],
+      agents_states: { "thread-child-1": { status: "shutdown" } },
+    });
+    expect(closed).toMatchObject({
+      callId: "call-close-snake",
+      name: "Close sub-agent",
+      status: "canceled",
+      detail: {
+        type: "sub_agent",
+        subAgentType: "Close sub-agent",
+        childSessionId: "thread-child-1",
+      },
+    });
+  });
+
+  it("maps raw Codex collab tool call envelopes (spawn_agent, send_input, wait_agent, close_agent, resume_agent)", () => {
+    const spawned = mapCodexToolCallEnvelope({
+      callId: "env-spawn",
+      name: "spawn_agent",
+      input: { agent_type: "worker", message: "Run cargo test" },
+      output: { new_thread_id: "thr-42", nickname: "Builder" },
+    });
+    expect(spawned?.detail).toEqual({
+      type: "sub_agent",
+      subAgentType: "worker",
+      description: "Run cargo test",
+      childSessionId: "thr-42",
+      log: "",
+      actions: [],
+    });
+
+    const followUp = mapCodexToolCallEnvelope({
+      callId: "env-send",
+      name: "send_input",
+      input: { id: "thr-42", message: "Check clippy too" },
+      output: { submission_id: "sub-1" },
+    });
+    expect(followUp?.detail).toEqual({
+      type: "sub_agent",
+      subAgentType: "Message sub-agent",
+      description: "Check clippy too",
+      childSessionId: "thr-42",
+      log: "",
+      actions: [],
+    });
+
+    const resumed = mapCodexToolCallEnvelope({
+      callId: "env-resume",
+      name: "resume_agent",
+      input: { id: "thr-42" },
+      output: { status: "running" },
+    });
+    expect(resumed?.detail).toEqual({
+      type: "sub_agent",
+      subAgentType: "Resume sub-agent",
+      childSessionId: "thr-42",
+      log: "",
+      actions: [],
+    });
+  });
 });

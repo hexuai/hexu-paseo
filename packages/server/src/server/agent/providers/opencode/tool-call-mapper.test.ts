@@ -618,6 +618,28 @@ describe("opencode tool-call mapper", () => {
     });
   });
 
+  it("maps OpenCode v2 task calls with agent, prompt, and metadata.sessionID", () => {
+    const item = expectMapped(
+      mapOpencodeToolCall({
+        toolName: "task",
+        callId: "opencode-call-task-v2",
+        status: "running",
+        input: { agent: "explore", prompt: "Map provider modules" },
+        output: null,
+        metadata: { sessionID: "ses_v2child99" },
+      }),
+    );
+
+    expect(item.detail).toEqual({
+      type: "sub_agent",
+      subAgentType: "explore",
+      description: "Map provider modules",
+      childSessionId: "ses_v2child99",
+      log: "",
+      actions: [],
+    });
+  });
+
   it("drops tool calls when callId is missing", () => {
     const item = mapOpencodeToolCall({
       toolName: "read_file",

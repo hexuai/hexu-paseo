@@ -276,6 +276,148 @@ function deriveFetchToolDetail(input: unknown, output: unknown): ToolCallDetail 
   return output === null ? { type: "fetch", url: "" } : undefined;
 }
 
+function nonEmptyClaudeString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readClaudeOutputText(value: unknown): string | undefined {
+  if (typeof value === "string") return nonEmptyClaudeString(value);
+  if (isRecord(value)) {
+    return (
+      readClaudeOutputText(value.output) ??
+      readClaudeOutputText(value.text) ??
+      readClaudeOutputText(value.content) ??
+      readClaudeOutputText(value.result)
+    );
+  }
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((entry) => readClaudeOutputText(entry))
+      .filter((text): text is string => text !== undefined);
+    return parts.length > 0 ? parts.join("\n") : undefined;
+  }
+  return undefined;
+}
+
+function extractClaudeSubagentId(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const match = /\bagentId:\s*([\w-]+)/.exec(value);
+    return match?.[1];
+  }
+  if (isRecord(value)) {
+    return (
+      nonEmptyClaudeString(value.agentId) ??
+      nonEmptyClaudeString(value.agent_id) ??
+      nonEmptyClaudeString(value.resumedAgentId) ??
+      nonEmptyClaudeString(value.task_id) ??
+      nonEmptyClaudeString(value.taskId) ??
+      extractClaudeSubagentId(value.output) ??
+      extractClaudeSubagentId(value.content)
+    );
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const id = extractClaudeSubagentId(entry);
+      if (id) return id;
+    }
+  }
+  return undefined;
+}
+
+function deriveClaudeSubagentLaunchDetail(
+  input: unknown,
+  output: unknown,
+  toolUseResult: unknown,
+): ToolCallDetail | undefined {
+  if (!isRecord(input)) return undefined;
+  const subAgentType =
+    nonEmptyClaudeString(input.name) ?? nonEmptyClaudeString(input.subagent_type);
+  const description =
+    nonEmptyClaudeString(input.description) ?? nonEmptyClaudeString(input.prompt);
+  const childSessionId =
+    nonEmptyClaudeString(input.resume) ??
+    extractClaudeSubagentId(toolUseResult) ??
+    extractClaudeSubagentId(output);
+  if (!subAgentType && !description && !childSessionId) {
+    return undefined;
+  }
+  return {
+    type: "sub_agent",
+    ...(subAgentType ? { subAgentType } : {}),
+    ...(description ? { description } : {}),
+    ...(childSessionId ? { childSessionId } : {}),
+    // COMPAT(subagent-log): remove after 2027-04-30.
+    log: "",
+    actions: [],
+  };
+}
+
+function deriveClaudeSendMessageDetail(input: unknown): ToolCallDetail | undefined {
+  if (!isRecord(input)) return undefined;
+  const target = nonEmptyClaudeString(input.to) ?? nonEmptyClaudeString(input.recipient);
+  const summary = nonEmptyClaudeString(input.summary);
+  const body =
+    nonEmptyClaudeString(input.message) ??
+    nonEmptyClaudeString(input.content) ??
+    nonEmptyClaudeString(input.prompt);
+  if (!target && !summary && !body) return undefined;
+  const text = [summary && body && summary !== body ? summary : null, body ?? summary]
+    .filter(Boolean)
+    .join("\n\n");
+  return {
+    type: "plain_text",
+    icon: "bot",
+    label: target ? `To ${target}` : "Send message",
+    ...(text ? { text } : {}),
+  };
+}
+
+function deriveClaudeTeamCreateDetail(input: unknown): ToolCallDetail | undefined {
+  if (!isRecord(input)) return undefined;
+  const teamName = nonEmptyClaudeString(input.team_name) ?? nonEmptyClaudeString(input.name);
+  const description = nonEmptyClaudeString(input.description);
+  if (!teamName && !description) return undefined;
+  return {
+    type: "plain_text",
+    icon: "bot",
+    label: teamName ?? "Create team",
+    ...(description ? { text: description } : {}),
+  };
+}
+
+function deriveClaudeTaskOutputDetail(
+  input: unknown,
+  output: unknown,
+): ToolCallDetail | undefined {
+  const taskId = isRecord(input)
+    ? (nonEmptyClaudeString(input.task_id) ?? nonEmptyClaudeString(input.agent_id))
+    : undefined;
+  const text = readClaudeOutputText(output);
+  if (!taskId && !text) return undefined;
+  return {
+    type: "plain_text",
+    icon: "bot",
+    label: taskId ? `Output ${taskId}` : "Agent output",
+    ...(text ? { text } : {}),
+  };
+}
+
+function deriveClaudeTaskStopDetail(input: unknown, output: unknown): ToolCallDetail | undefined {
+  const taskId = isRecord(input)
+    ? (nonEmptyClaudeString(input.task_id) ?? nonEmptyClaudeString(input.agent_id))
+    : undefined;
+  const text = readClaudeOutputText(output);
+  if (!taskId && !text) return undefined;
+  return {
+    type: "plain_text",
+    icon: "bot",
+    label: taskId ? `Stop ${taskId}` : "Stop task",
+    ...(text ? { text } : {}),
+  };
+}
+
 const CLAUDE_TOOL_DETAIL_HANDLERS = new Map<string, ClaudeToolDetailHandler>([
   ["Bash", deriveShellToolDetail],
   ["bash", deriveShellToolDetail],
@@ -310,13 +452,22 @@ const CLAUDE_TOOL_DETAIL_HANDLERS = new Map<string, ClaudeToolDetailHandler>([
   ["webfetch", deriveFetchToolDetail],
   ["Skill", parseClaudeSkillDetail],
   ["speak", (input) => parseClaudeSpeakDetail(input)],
+  ["SendMessage", (input) => deriveClaudeSendMessageDetail(input)],
+  ["TeamCreate", (input) => deriveClaudeTeamCreateDetail(input)],
+  ["TaskOutput", deriveClaudeTaskOutputDetail],
+  ["AgentOutput", deriveClaudeTaskOutputDetail],
+  ["TaskStop", deriveClaudeTaskStopDetail],
 ]);
 
 function deriveKnownClaudeToolDetail(
   name: string,
   input: unknown,
   output: unknown,
+  toolUseResult: unknown,
 ): ToolCallDetail | undefined {
+  if (name === "Task" || name === "Agent") {
+    return deriveClaudeSubagentLaunchDetail(input, output, toolUseResult);
+  }
   const handler = CLAUDE_TOOL_DETAIL_HANDLERS.get(name);
   return handler ? handler(input, output) : undefined;
 }
@@ -352,7 +503,7 @@ export function deriveClaudeToolDetail({
     };
   }
 
-  const detail = deriveKnownClaudeToolDetail(name, normalizedInput, normalizedOutput);
+  const detail = deriveKnownClaudeToolDetail(name, normalizedInput, normalizedOutput, toolUseResult);
   if (detail) {
     return detail;
   }

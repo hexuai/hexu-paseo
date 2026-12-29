@@ -1256,6 +1256,28 @@ async function readCodexThreadWindow(
   return [...threads.values()];
 }
 
+export function isCodexSubagentThread(thread: Record<string, unknown>): boolean {
+  const source = thread.source;
+  if (isRecord(source) && "subagent" in source) {
+    return true;
+  }
+  if (typeof source === "string" && source.trimStart().startsWith('{"subagent":')) {
+    return true;
+  }
+  for (const key of [
+    "parentThreadId",
+    "parent_thread_id",
+    "attachedThreadParentId",
+    "attached_thread_parent_id",
+  ]) {
+    const value = thread[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function filterCodexThreadsByCwd(
   threads: Array<Record<string, unknown>>,
   cwd: string | undefined,
@@ -2134,26 +2156,63 @@ interface HistoricalCodexSubAgent {
   legacyCollaboration: boolean;
 }
 
+function readCollabReceiverThreadIds(record: Record<string, unknown>): string[] {
+  const list = Array.isArray(record.receiverThreadIds)
+    ? record.receiverThreadIds
+    : Array.isArray(record.receiver_thread_ids)
+      ? record.receiver_thread_ids
+      : [];
+  const ids = list.filter((id): id is string => typeof id === "string" && id.length > 0);
+  for (const key of ["newThreadId", "new_thread_id", "threadId", "thread_id"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0 && !ids.includes(value)) {
+      ids.push(value);
+    }
+  }
+  return ids;
+}
+
+function normalizeCollabControlTool(tool: unknown): "spawnAgent" | "sendInput" | "wait" | "closeAgent" | "resumeAgent" | undefined {
+  switch (typeof tool === "string" ? tool.trim() : "") {
+    case "spawnAgent":
+    case "spawn_agent":
+      return "spawnAgent";
+    case "sendInput":
+    case "send_input":
+      return "sendInput";
+    case "wait":
+    case "waitAgent":
+    case "wait_agent":
+      return "wait";
+    case "closeAgent":
+    case "close_agent":
+      return "closeAgent";
+    case "resumeAgent":
+    case "resume_agent":
+      return "resumeAgent";
+    default:
+      return undefined;
+  }
+}
+
 function readCodexCollabAgentControl(item: unknown): CodexCollabAgentControl | null {
   const record = toObjectRecord(item);
+  const tool = normalizeCollabControlTool(record?.tool);
   if (
     !record ||
     normalizeCodexThreadItemType(record.type) !== "collabAgentToolCall" ||
-    record.tool === "spawnAgent"
+    tool === "spawnAgent"
   ) {
     return null;
   }
-  const tool = typeof record.tool === "string" ? record.tool : undefined;
-  const receivers = Array.isArray(record.receiverThreadIds)
-    ? record.receiverThreadIds.filter((id): id is string => typeof id === "string")
-    : [];
+  const receivers = readCollabReceiverThreadIds(record);
   if (tool === "sendInput") {
     return record.status === "completed" && record.error == null
       ? { kind: "submission", childThreadIds: receivers }
       : null;
   }
   if (tool !== "wait" && tool !== "closeAgent") return null;
-  const outcomeStates = toObjectRecord(record.agentsStates);
+  const outcomeStates = toObjectRecord(record.agentsStates ?? record.agents_states);
   const updates = Object.entries(outcomeStates ?? {}).flatMap(
     ([threadId, value]): CodexCollabAgentUpdate[] => {
       const state = toObjectRecord(value);
@@ -2164,7 +2223,7 @@ function readCodexCollabAgentControl(item: unknown): CodexCollabAgentControl | n
         {
           threadId,
           status,
-          preservesTerminal: state.status === "shutdown" || record.tool === "closeAgent",
+          preservesTerminal: state.status === "shutdown" || tool === "closeAgent",
         },
       ];
     },
@@ -2253,15 +2312,13 @@ function readCodexSpawnedSubAgentThreadIds(item: unknown): string[] {
   const record = toObjectRecord(item);
   const normalizedType = normalizeCodexThreadItemType(record?.type);
   if (
+    !record ||
     normalizedType !== "collabAgentToolCall" ||
-    record?.tool !== "spawnAgent" ||
-    !Array.isArray(record.receiverThreadIds)
+    normalizeCollabControlTool(record.tool) !== "spawnAgent"
   ) {
     return [];
   }
-  return record.receiverThreadIds.filter(
-    (threadId): threadId is string => typeof threadId === "string" && threadId.length > 0,
-  );
+  return readCollabReceiverThreadIds(record);
 }
 
 function looksLikeRawBase64Image(value: string): boolean {
@@ -10406,7 +10463,10 @@ export class CodexAppServerAgentClient implements AgentClient {
         cwd: options?.cwd,
         ...(modelProviders ? { modelProviders } : {}),
       });
-      const threads = filterCodexThreadsByCwd(allThreads, options?.cwd);
+      const threads = filterCodexThreadsByCwd(
+        allThreads.filter((thread) => !isCodexSubagentThread(thread)),
+        options?.cwd,
+      );
       return threads.slice(0, limit).map((thread) => {
         const threadId = typeof thread.id === "string" ? thread.id : "";
         const cwd = typeof thread.cwd === "string" ? thread.cwd : process.cwd();
