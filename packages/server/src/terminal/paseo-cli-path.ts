@@ -24,11 +24,15 @@ export function resolvePaseoCliExecutablePath(): string | null {
   }
 
   if (process.versions.v8 === "0.0.0") {
-    const sibling = join(
-      dirname(process.execPath),
-      process.platform === "win32" ? "paseo.exe" : "paseo",
-    );
-    return existsSync(sibling) ? sibling : null;
+    for (const name of process.platform === "win32"
+      ? ["paseo-tp.exe", "paseo.exe"]
+      : ["paseo-tp", "paseo"]) {
+      const sibling = join(dirname(process.execPath), name);
+      if (existsSync(sibling)) {
+        return sibling;
+      }
+    }
+    return null;
   }
   const cliEntrypoint = resolvePaseoCliBinEntrypoint();
   if (!cliEntrypoint) {
