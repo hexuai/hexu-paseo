@@ -224,7 +224,7 @@ const CATALOG_DATA = [
   },
   {
     id: "grok",
-    title: "Grok",
+    title: "Grok Build",
     description:
       "xAI's Grok Build agentic coding CLI with plan mode and parallel subagents. Requires a SuperGrok or X Premium+ subscription.",
     version: "0.2.11",

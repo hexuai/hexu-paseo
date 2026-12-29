@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import type { AgentAttachment } from "@getpaseo/protocol/messages";
 import type {
   AgentPromptInput,
@@ -11,6 +13,61 @@ import {
   MAX_FORK_CONTEXT_CHARS,
   type ActivityEntry,
 } from "../activity-curator.js";
+
+const execFileAsync = promisify(execFile);
+const GIT_PROBE_TIMEOUT_MS = 2_000;
+const MAX_SAMPLE_DIRTY_FILES = 5;
+
+export interface LocalGitHandoffSummary {
+  branch: string | null;
+  dirtyCount: number;
+  sampleDirtyFiles: string[];
+  unpushedCommits: number | null;
+}
+
+async function runGitRead(cwd: string, args: readonly string[]): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync("git", [...args], {
+      cwd,
+      timeout: GIT_PROBE_TIMEOUT_MS,
+      maxBuffer: 256 * 1024,
+    });
+    return stdout;
+  } catch {
+    return null;
+  }
+}
+
+/** Fast, read-only git summary of `cwd` for local -> cloud handoff context. */
+export async function readLocalGitHandoffSummary(
+  cwd: string,
+): Promise<LocalGitHandoffSummary | null> {
+  const inside = (await runGitRead(cwd, ["rev-parse", "--is-inside-work-tree"]))?.trim();
+  if (inside !== "true") return null;
+  const [rawBranch, rawStatus, rawAhead] = await Promise.all([
+    runGitRead(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]),
+    runGitRead(cwd, ["status", "--porcelain=v1"]),
+    runGitRead(cwd, ["rev-list", "--count", "@{u}..HEAD"]),
+  ]);
+  const branchText = rawBranch?.trim() || null;
+  const branch = branchText && branchText !== "HEAD" ? branchText : null;
+  const dirtyLines = (rawStatus ?? "")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length >= 4);
+  const sampleDirtyFiles = dirtyLines
+    .slice(0, MAX_SAMPLE_DIRTY_FILES)
+    .map((line) => line.slice(3).trim())
+    .filter(Boolean);
+  const parsedAhead = rawAhead !== null ? Number.parseInt(rawAhead.trim(), 10) : Number.NaN;
+  const unpushedCommits = Number.isFinite(parsedAhead) && parsedAhead >= 0 ? parsedAhead : null;
+  return {
+    branch,
+    dirtyCount: dirtyLines.length,
+    sampleDirtyFiles,
+    unpushedCommits,
+  };
+}
 
 export const HANDOFF_TAIL_LIMIT = 80;
 export const MAX_HANDOFF_CONTEXT_CHARS = MAX_FORK_CONTEXT_CHARS;
@@ -35,20 +92,75 @@ function trimMetadata(value: string | null | undefined): string | null {
   return trimmed ? trimmed.slice(0, MAX_HANDOFF_METADATA_CHARS) : null;
 }
 
+function isCloudProvider(provider: AgentProvider): boolean {
+  return provider.endsWith("-cloud");
+}
+
+function findMetric(
+  metrics: readonly { label: string; value: string }[] | undefined,
+  label: string,
+): string | null {
+  const match = metrics?.find((metric) => metric.label.toLowerCase() === label.toLowerCase());
+  return trimMetadata(match?.value);
+}
+
 function wrapHandoffContextText(input: {
   body: string;
   fromProvider: AgentProvider;
   toProvider: AgentProvider;
   agentTitle?: string | null;
   cwd?: string | null;
+  sourceMetrics?: readonly { label: string; value: string }[];
+  localGit?: LocalGitHandoffSummary | null;
 }): string {
   const header = [
     `Chat history from this Paseo conversation before switching from ${input.fromProvider} to ${input.toProvider}.`,
   ];
   const agentTitle = trimMetadata(input.agentTitle);
   const cwd = trimMetadata(input.cwd);
+  const cloudSession = findMetric(input.sourceMetrics, "Cloud session");
+  const cloudBranch = findMetric(input.sourceMetrics, "Branch");
   if (agentTitle) header.push(`Conversation: ${agentTitle}`);
   if (cwd) header.push(`Directory: ${cwd}`);
+  if (cloudSession) header.push(`Cloud session: ${cloudSession}`);
+  if (cloudBranch) header.push(`Cloud branch: ${cloudBranch}`);
+  if (!isCloudProvider(input.fromProvider) && isCloudProvider(input.toProvider)) {
+    const localBranch = trimMetadata(input.localGit?.branch);
+    if (localBranch) header.push(`Local branch: ${localBranch}`);
+    const details: string[] = [];
+    if (input.localGit && input.localGit.dirtyCount > 0) {
+      const sample = input.localGit.sampleDirtyFiles.join(", ");
+      const more =
+        input.localGit.dirtyCount > input.localGit.sampleDirtyFiles.length
+          ? `, +${input.localGit.dirtyCount - input.localGit.sampleDirtyFiles.length} more`
+          : "";
+      details.push(
+        `${input.localGit.dirtyCount} uncommitted file(s)${sample ? `: ${sample}${more}` : ""}`,
+      );
+    }
+    if (input.localGit && input.localGit.unpushedCommits && input.localGit.unpushedCommits > 0) {
+      details.push(`${input.localGit.unpushedCommits} unpushed commit(s)`);
+    }
+    if (details.length > 0) {
+      header.push(
+        `Environment: Migrated from a local checkout to a cloud sandbox (${details.join("; ")}). Those local changes are not in the remote repository.`,
+      );
+    } else if (input.localGit && input.localGit.unpushedCommits === 0) {
+      header.push(
+        "Environment: Migrated from a local checkout to a cloud sandbox (local checkout was clean and pushed).",
+      );
+    } else {
+      header.push(
+        "Environment: Migrated from a local checkout to a cloud sandbox. Uncommitted or unpushed local changes are not in the remote repository.",
+      );
+    }
+  } else if (isCloudProvider(input.fromProvider) && !isCloudProvider(input.toProvider)) {
+    header.push(
+      cloudBranch
+        ? `Environment: Migrated from a cloud sandbox to this local checkout. Fetch and inspect remote branch ${cloudBranch} before assuming cloud edits are local.`
+        : "Environment: Migrated from a cloud sandbox to this local checkout. Check remote branches and git status before assuming cloud edits are local.",
+    );
+  }
   return `<chat-history-summary>\n${header.join("\n")}\n\n${input.body}\n</chat-history-summary>`;
 }
 
@@ -103,6 +215,8 @@ export function buildProviderSwitchHandoff(input: {
   toProvider: AgentProvider;
   agentTitle?: string | null;
   cwd?: string | null;
+  sourceMetrics?: readonly { label: string; value: string }[];
+  localGit?: LocalGitHandoffSummary | null;
   budgetChars?: number;
 }): ProviderSwitchHandoffResult {
   const budgetChars = input.budgetChars ?? MAX_HANDOFF_CONTEXT_CHARS;
@@ -139,6 +253,8 @@ export function buildProviderSwitchHandoff(input: {
     toProvider: input.toProvider,
     agentTitle: input.agentTitle,
     cwd: input.cwd,
+    sourceMetrics: input.sourceMetrics,
+    localGit: input.localGit,
   }).length;
   const bodyBudget = Math.max(0, budgetChars - wrapperOverhead);
 
@@ -157,6 +273,8 @@ export function buildProviderSwitchHandoff(input: {
     toProvider: input.toProvider,
     agentTitle: input.agentTitle,
     cwd: input.cwd,
+    sourceMetrics: input.sourceMetrics,
+    localGit: input.localGit,
   });
 
   return {

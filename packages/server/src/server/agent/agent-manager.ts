@@ -138,7 +138,9 @@ import {
   HANDOFF_TAIL_LIMIT,
   prependHandoffAttachment,
   promptHasChatHistoryAttachment,
+  readLocalGitHandoffSummary,
   renderProviderPromptText,
+  type LocalGitHandoffSummary,
 } from "./provider-switch/index.js";
 import type { AgentOwner } from "./agent-owner.js";
 import type {
@@ -323,6 +325,8 @@ export interface SwitchAgentProviderInput {
    * an unanswered permission refuses the switch.
    */
   clearPendingPermissions?: boolean;
+  /** Optional first prompt to validate against target capabilities before committing the switch. */
+  prompt?: AgentPromptInput;
 }
 
 type RunCancellationCause = "reload" | "replace" | "rewind" | "stop" | "switch";
@@ -1651,6 +1655,79 @@ function buildInitialRegisterPersistOptions(
   return previousSessions !== undefined ? { title, previousSessions } : { title };
 }
 
+function pickHandoffMetrics(
+  metrics: readonly AgentMetric[] | undefined,
+): AgentMetric[] | undefined {
+  const kept = metrics?.filter((metric) => {
+    const label = metric.label.toLowerCase();
+    return label === "cloud session" || label === "branch";
+  });
+  return kept && kept.length > 0 ? kept : undefined;
+}
+
+function persistenceWithHandoffMetadata(
+  handle: AgentPersistenceHandle | null,
+  metrics: readonly AgentMetric[] | undefined,
+  localGit: LocalGitHandoffSummary | null | undefined,
+): AgentPersistenceHandle | null {
+  if (!handle) return null;
+  const handoffMetrics = pickHandoffMetrics(metrics);
+  if (!handoffMetrics && !localGit) return handle;
+  return {
+    ...handle,
+    metadata: {
+      ...(handle.metadata ?? {}),
+      ...(handoffMetrics ? { handoffMetrics } : {}),
+      ...(localGit ? { handoffLocalGit: localGit } : {}),
+    },
+  };
+}
+
+function readPreviousHandoffMetadata(
+  previousSessions: StoredAgentRecord["previousSessions"],
+  fromProvider: AgentProvider,
+): { sourceMetrics?: AgentMetric[]; localGit?: LocalGitHandoffSummary } {
+  if (!previousSessions) return {};
+  for (let index = previousSessions.length - 1; index >= 0; index -= 1) {
+    const entry = previousSessions[index];
+    if (entry?.provider !== fromProvider) continue;
+    let sourceMetrics: AgentMetric[] | undefined;
+    const rawMetrics = entry.metadata?.handoffMetrics;
+    if (Array.isArray(rawMetrics)) {
+      const parsed = rawMetrics.filter(
+        (item): item is AgentMetric =>
+          typeof item === "object" &&
+          item !== null &&
+          typeof (item as { label?: unknown }).label === "string" &&
+          typeof (item as { value?: unknown }).value === "string",
+      );
+      if (parsed.length > 0) sourceMetrics = parsed;
+    }
+    let localGit: LocalGitHandoffSummary | undefined;
+    const rawGit = entry.metadata?.handoffLocalGit;
+    if (typeof rawGit === "object" && rawGit !== null) {
+      const candidate = rawGit as Partial<LocalGitHandoffSummary>;
+      if (
+        (candidate.branch === null || typeof candidate.branch === "string") &&
+        typeof candidate.dirtyCount === "number" &&
+        Array.isArray(candidate.sampleDirtyFiles) &&
+        (candidate.unpushedCommits === null || typeof candidate.unpushedCommits === "number")
+      ) {
+        localGit = {
+          branch: candidate.branch,
+          dirtyCount: candidate.dirtyCount,
+          sampleDirtyFiles: candidate.sampleDirtyFiles.filter(
+            (file): file is string => typeof file === "string",
+          ),
+          unpushedCommits: candidate.unpushedCommits,
+        };
+      }
+    }
+    if (sourceMetrics || localGit) return { sourceMetrics, localGit };
+  }
+  return {};
+}
+
 function extractSwitchSourceFromLive(
   live: ActiveManagedAgent,
   storedRecord: StoredAgentRecord | null,
@@ -1672,6 +1749,7 @@ function extractSwitchSourceFromLive(
     internal: Boolean(live.internal || storedRecord?.internal),
     titleCandidate: live.config.title ?? storedRecord?.title ?? undefined,
     storedTitle: storedRecord?.title ?? null,
+    sessionMetrics: live.sessionMetrics ?? storedRecord?.sessionMetrics,
   };
 }
 
@@ -1697,6 +1775,7 @@ function extractSwitchSourceFromStored(storedRecord: StoredAgentRecord) {
     internal: Boolean(storedRecord.internal),
     titleCandidate: storedRecord.title ?? undefined,
     storedTitle: storedRecord.title ?? null,
+    sessionMetrics: storedRecord.sessionMetrics,
   };
 }
 
@@ -3900,6 +3979,7 @@ export class AgentManager {
     toProvider: AgentProvider,
     agentTitle: string | null,
     cwd: string,
+    previousSessions?: StoredAgentRecord["previousSessions"],
   ) {
     const beforePage = await this.timeline.fetch(scope, {
       direction: "before",
@@ -3918,6 +3998,12 @@ export class AgentManager {
       markerRow?.item.type === "provider_switch"
         ? markerRow.item.fromProvider
         : fallbackFromProvider;
+    const { sourceMetrics, localGit } = readPreviousHandoffMetadata(previousSessions, fromProvider);
+    const resolvedLocalGit =
+      localGit ??
+      (!fromProvider.endsWith("-cloud") && toProvider.endsWith("-cloud")
+        ? await readLocalGitHandoffSummary(cwd)
+        : null);
     return buildProviderSwitchHandoff({
       rows: beforePage.rows,
       hasOlder: beforePage.hasOlder,
@@ -3925,14 +4011,22 @@ export class AgentManager {
       toProvider,
       agentTitle,
       cwd,
+      sourceMetrics,
+      localGit: resolvedLocalGit,
     });
   }
 
   private async buildActiveSwitchHandoff(
     scope: TimelineScope,
     existingLive: ActiveManagedAgent | null,
-    source: { fromProvider: AgentProvider; persistedTitle: string | null; cwd: string },
+    source: {
+      fromProvider: AgentProvider;
+      persistedTitle: string | null;
+      cwd: string;
+      sessionMetrics?: readonly AgentMetric[];
+    },
     toProvider: AgentProvider,
+    localGit?: LocalGitHandoffSummary | null,
   ) {
     if (existingLive) {
       await this.settleOpenRewind(existingLive, { judge: false });
@@ -3948,7 +4042,58 @@ export class AgentManager {
       toProvider,
       agentTitle: source.persistedTitle,
       cwd: source.cwd,
+      sourceMetrics: pickHandoffMetrics(source.sessionMetrics),
+      localGit,
     });
+  }
+
+  private assertSwitchPromptCompatible(
+    targetSession: AgentSession,
+    prompt: AgentPromptInput | undefined,
+  ): void {
+    if (prompt === undefined) return;
+    if (Array.isArray(prompt)) {
+      const hasImage = prompt.some((part) => part.type === "image");
+      if (hasImage && targetSession.capabilities.supportsImages === false) {
+        throw new Error(`Provider '${targetSession.provider}' does not support image attachments`);
+      }
+      if (hasImage && targetSession.provider === "grok-cloud") {
+        throw new Error("Grok Build Cloud takes images only after the first message. Start with text.");
+      }
+      if (targetSession.provider.endsWith("-cloud")) {
+        const uploaded = prompt.find((part) => part.type === "uploaded_file");
+        if (uploaded && uploaded.type === "uploaded_file") {
+          throw new Error(
+            `${uploaded.fileName} is on this machine, where a cloud agent can't read it. Paste its text instead.`,
+          );
+        }
+      }
+    }
+    // Cloud CLIs taking the first prompt on argv share Linux's 128 KiB per-argument limit.
+    const argvLimit =
+      targetSession.provider === "antigravity-cloud"
+        ? 120_000 - 4_096
+        : targetSession.provider === "claude-cloud" || targetSession.provider === "grok-cloud"
+          ? 120_000
+          : null;
+    if (argvLimit !== null) {
+      const userPromptText =
+        typeof prompt === "string"
+          ? prompt
+          : prompt
+              .flatMap((part) =>
+                part.type === "text" &&
+                !("contextKind" in part && part.contextKind === "chat_history")
+                  ? [part.text]
+                  : [],
+              )
+              .join("\n\n");
+      if (Buffer.byteLength(userPromptText, "utf8") > argvLimit) {
+        throw new Error(
+          "The first message is too long for this CLI (120 KB at most). Shorten it or put it in a file.",
+        );
+      }
+    }
   }
 
   private async switchAgentProviderUnlocked(
@@ -4010,6 +4155,7 @@ export class AgentManager {
 
       targetSession = await targetClient.createSession(providerLaunchConfig, launchContext);
       await this.requireExternalMcpSupport(targetSession, providerLaunchConfig, launchContext);
+      this.assertSwitchPromptCompatible(targetSession, input.prompt);
       const targetRuntimeInfo = await targetSession.getRuntimeInfo().catch(() => undefined);
       const targetPersistence = normalizePersistenceForConfig(
         targetSession.describePersistence(),
@@ -4022,6 +4168,11 @@ export class AgentManager {
       this.providerSwitchReservations.add(agentId);
       reserved = true;
 
+      const localGit =
+        !source.fromProvider.endsWith("-cloud") && input.toProvider.endsWith("-cloud")
+          ? await readLocalGitHandoffSummary(source.cwd)
+          : null;
+
       // Read handoff AFTER reserving switch admission and settling any open rewind so
       // the marker context reflects the exact active history.
       const handoff = await this.buildActiveSwitchHandoff(
@@ -4029,11 +4180,17 @@ export class AgentManager {
         existingLive,
         source,
         input.toProvider,
+        localGit,
       );
 
+      const persistedFrom = persistenceWithHandoffMetadata(
+        source.fromPersistence,
+        source.sessionMetrics,
+        localGit,
+      );
       intent = await this.timeline.beginProviderSwitch(scope, {
         fromProvider: source.fromProvider,
-        fromPersistence: source.fromPersistence,
+        fromPersistence: persistedFrom,
         fromModel: source.fromModel,
         toProvider: input.toProvider,
         toConfig: toSerializableAgentConfig(storedConfig),
@@ -4066,7 +4223,7 @@ export class AgentManager {
 
       const previousSessions = appendUniquePreviousSession(
         storedRecord?.previousSessions,
-        source.fromPersistence,
+        persistedFrom,
       );
       handedToRegistration = true;
       const switchedAgent = await this.registerSession(targetSession, storedConfig, agentId, {
@@ -4092,6 +4249,15 @@ export class AgentManager {
     } catch (error) {
       if (!committed && intent) {
         await this.timeline.abandonProviderSwitch(scope, intent.id).catch(() => undefined);
+      } else if (committed) {
+        await this.reconcilePendingProviderSwitchUnlocked(agentId).catch(() => undefined);
+        if (!this.agents.has(agentId)) {
+          this.restoreToolPolicyOnSwitchFailure(
+            agentId,
+            hadPreviousPaseoToolPolicy,
+            previousPaseoToolPolicy,
+          );
+        }
       }
       throw error;
     } finally {
@@ -6105,6 +6271,7 @@ export class AgentManager {
       agent.provider,
       stored?.title ?? agent.config.title ?? null,
       agent.cwd,
+      stored?.previousSessions,
     );
     return prependHandoffAttachment(prompt, handoff.attachment);
   }
