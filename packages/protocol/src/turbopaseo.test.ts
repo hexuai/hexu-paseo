@@ -14,19 +14,25 @@ import {
   TP_FLAG_STATELESS_INTERN,
   TP_FLAG_STREAM_DICT,
   TP_FLAG_V3,
+  TP_FLAG_ZSTD,
   TP_MAGIC,
   TP_S2C,
   TP3_AGENT_DIRTY,
   TP3_STATIC_DICT,
+  TP3_WS_DIRTY,
   TurbopaseoBroadcastCache,
   TurbopaseoOutboundCoalescer,
   TurbopaseoProtocolError,
   TurbopaseoResumeJournal,
   TurbopaseoServerSession,
+  stampAgentDirtyMask,
+  stampWorkspaceDirtyMask,
 } from "./turbopaseo.js";
 import {
   createNodeTpDeflateCodec,
+  createSqliteJournalWalSink,
   createTp3UnixServer,
+  hydrateResumeJournalFromSqlite,
   isIoUringAvailable,
   loadNativeTp3Codec,
   Tp3ShmRing,
@@ -957,5 +963,201 @@ describe("turbopaseo TP3 protocol", () => {
     const text = Buffer.from(frame!).toString("utf8");
     expect(text).toContain("upload_xyz");
     expect(text).toContain("/home/user/.paseo/uploads/upload_xyz/image.png");
+  });
+
+  it("supports optional TP3 Zstd compression (TP_FLAG_ZSTD) and non-enumerable dirty-mask stamping", () => {
+    const server = new TurbopaseoServerSession(deflate, 3, { wanMode: true, zstd: true });
+    const bigPayload = "status: running; workspace: turbopaseo; ".repeat(600);
+    const frame = server.encodeOutbound({
+      type: "session",
+      message: {
+        type: "agent_stream",
+        payload: {
+          agentId: "ag_zstd",
+          event: {
+            type: "timeline",
+            provider: "claude",
+            item: { type: "assistant_message", text: bigPayload },
+          },
+        },
+      },
+    });
+    expect(frame[0]).toBe(TP_MAGIC);
+    expect(frame[1]! & TP_COMP_MASK).toBe(TP_COMP_DEFLATE_DICT);
+    expect(frame[1]! & TP_FLAG_ZSTD).toBe(TP_FLAG_ZSTD);
+    expect(frame.byteLength).toBeLessThan(2048);
+
+    // Server C2S decode path also handles Zstd frames
+    // TP_C2S.PING = [op=0x01, reqId_tag=0x00 (empty), clientSentAt=42]
+    const rawC2S = Buffer.from([TP_C2S.PING, 0x00, 42]);
+    const bigC2S = Buffer.concat([Buffer.from([TP_C2S.SUBSCRIBE_LOGS]), Buffer.from("log_".repeat(5000))]);
+    const compressed = deflate.zstdCompress!(bigC2S, 3);
+    const zstdPing = deflate.zstdCompress!(rawC2S, 3);
+    const zstdFrame = Buffer.concat([
+      Buffer.from([TP_MAGIC, TP_COMP_DEFLATE_DICT | TP_FLAG_V3 | TP_FLAG_ZSTD, rawC2S.byteLength]),
+      zstdPing,
+    ]);
+    const decoded = server.decodeInbound(zstdFrame);
+    expect(decoded).toEqual([
+      {
+        validated: true,
+        message: { type: "session", message: { type: "ping", requestId: "", clientSentAt: 42 } },
+      },
+    ]);
+    expect(compressed.byteLength).toBeLessThan(bigC2S.byteLength);
+
+    // Non-enumerable dirty-mask stamping preserves JSON.stringify & Object.keys
+    const prevAgent = { id: "a1", status: "running", updatedAt: "2026-12-29T00:00:00Z", title: "old" };
+    const nextAgent = { ...prevAgent, status: "idle", updatedAt: "2026-12-29T00:00:01Z" };
+    const stampedAgent = stampAgentDirtyMask(prevAgent, nextAgent) as Record<string, unknown>;
+    expect(stampedAgent.__tpDirtyMask).toBe(TP3_AGENT_DIRTY.STATUS | TP3_AGENT_DIRTY.UPDATED_AT);
+    expect(Object.keys(stampedAgent)).not.toContain("__tpDirtyMask");
+    expect(JSON.stringify(stampedAgent)).toBe(JSON.stringify(nextAgent));
+
+    const prevWs = { id: "w1", name: "main", branch: "main", status: "running", updatedAt: "t1" };
+    const nextWsHot = { ...prevWs, status: "idle", updatedAt: "t2" };
+    const stampedHot = stampWorkspaceDirtyMask(prevWs, nextWsHot) as Record<string, unknown>;
+    expect(stampedHot.__tpDirtyMask).toBe(TP3_WS_DIRTY.STATUS | TP3_WS_DIRTY.UPDATED_AT);
+    expect(Object.keys(stampedHot)).not.toContain("__tpDirtyMask");
+
+    const nextWsCold = { ...prevWs, branch: "feat/tp3" };
+    const stampedCold = stampWorkspaceDirtyMask(prevWs, nextWsCold) as Record<string, unknown>;
+    expect(stampedCold.__tpDirtyMask).toBeUndefined();
+  });
+
+  it("encodes native QUEUE_UPDATE (0x28), FS_FILE_UPDATE (0x29), 2 KiB dict-Zstd WAN frames, zero-copy coalescer views, and batched O(1) resume journal", () => {
+    const s = new TurbopaseoServerSession(deflate, 3, { wanMode: true, zstd: true, streamDict: false });
+
+    // Native QUEUE_UPDATE (0x28)
+    const qFrame = s.encodeOutbound({
+      type: "session",
+      message: {
+        type: "agent.queue.update",
+        payload: { agentId: "ag_q", items: [{ id: "m1", text: "queued" }] },
+      },
+    });
+    expect(qFrame[0]).toBe(TP_MAGIC);
+    expect(qFrame[2]).toBe(TP_S2C.QUEUE_UPDATE);
+
+    // Native FS_FILE_UPDATE (0x29)
+    const fsFrame = s.encodeOutbound({
+      type: "session",
+      message: {
+        type: "fs.file.update",
+        payload: {
+          subscriptionId: "fs-1",
+          version: {
+            status: "ready",
+            cwd: "/w/app",
+            path: "src/lib.rs",
+            size: 1234,
+            modifiedAt: "2026-12-29T04:00:00.000Z",
+            kind: "text",
+          },
+        },
+      },
+    });
+    expect(fsFrame[0]).toBe(TP_MAGIC);
+    expect(fsFrame[2]).toBe(TP_S2C.FS_FILE_UPDATE);
+
+    // Medium 3 KiB WAN frame activates dict-Zstd (>= 2 KiB threshold)
+    const mediumWan = s.encodeOutbound({
+      type: "session",
+      message: {
+        type: "agent_stream",
+        payload: {
+          agentId: "ag_wan",
+          event: {
+            type: "timeline",
+            provider: "claude",
+            item: {
+              type: "assistant_message",
+              text: "pub fn decode_tp_frame(&mut self, frame: &[u8]) -> Result<(), &str> ".repeat(55),
+            },
+          },
+        },
+      },
+    });
+    expect(mediumWan[1]! & TP_FLAG_ZSTD).toBe(TP_FLAG_ZSTD);
+    expect(mediumWan.byteLength).toBeLessThan(512);
+
+    // Zero-copy coalescer view returns valid TP3 frame bytes
+    const coal = new TurbopaseoOutboundCoalescer();
+    coal.enqueueMessage({
+      type: "session",
+      message: { type: "pong", payload: { requestId: "p1", clientSentAt: 10, serverTime: 12 } },
+    });
+    const flushed = coal.flush(s, true, undefined, true, true);
+    expect(flushed).not.toBeNull();
+    expect(flushed!.frame[0]).toBe(TP_MAGIC);
+
+    // O(1) circular ring journal wrap-around + batched WAL flush
+    const batches: number[] = [];
+    const journal = new TurbopaseoResumeJournal({
+      maxEntries: 4,
+      walSink: (_epoch, batch) => batches.push(batch.length),
+    });
+    for (let i = 1; i <= 7; i++) {
+      journal.recordMessage({ i });
+    }
+    expect(journal.seq).toBe(7);
+    expect(journal.oldestSeq).toBe(4);
+    expect(journal.flushWal()).toBe(7);
+    expect(batches).toEqual([7]);
+    expect(journal.flushWal()).toBe(0);
+    const replay = journal.replaySince(journal.epoch, 5);
+    expect(replay.resumed).toBe(true);
+    if (replay.resumed) {
+      expect(replay.entries.map((e) => e.seq)).toEqual([6, 7]);
+    }
+
+    // encodeRawBinary compresses large DiffOpcode binary frames via persistent C ZSTD_CDict
+    const fakeDiffBody = Buffer.from(
+      "diff --git a/src/daemon_socket.rs b/src/daemon_socket.rs\n+pub fn decode_tp_frame() {}\n".repeat(
+        60,
+      ),
+    );
+    const wrapped = s.encodeRawBinary(fakeDiffBody);
+    expect(wrapped[0]).toBe(TP_MAGIC);
+    expect(wrapped[1]! & TP_FLAG_ZSTD).toBe(TP_FLAG_ZSTD);
+    expect(wrapped.byteLength).toBeLessThan(fakeDiffBody.byteLength / 10);
+  });
+
+  it("hydrates TurbopaseoResumeJournal across cold daemon restart from SQLite WAL", async () => {
+    const { existsSync, unlinkSync } = await import("node:fs");
+    const dbPath = `/tmp/tp3-wal-hydrate-test-${process.pid}-${Date.now()}.db`;
+    const cleanup = () => {
+      for (const suffix of ["", "-wal", "-shm"]) {
+        if (existsSync(dbPath + suffix)) unlinkSync(dbPath + suffix);
+      }
+    };
+    cleanup();
+    try {
+      const wal = createSqliteJournalWalSink(dbPath);
+      if (!wal) return; // Runtime without node:sqlite
+      const j1 = new TurbopaseoResumeJournal({ epoch: "ep-cold-1", walSink: wal.sink });
+      j1.recordMessage({ type: "session", message: { type: "pong", payload: { requestId: "p1" } } });
+      j1.recordBinary(new Uint8Array([0x01, 0x02, 0x03]));
+      j1.recordMessage({ type: "session", message: { type: "pong", payload: { requestId: "p2" } } });
+      expect(j1.flushWal()).toBe(3);
+      wal.close();
+
+      const hydrated = hydrateResumeJournalFromSqlite(dbPath);
+      expect(hydrated).not.toBeNull();
+      expect(hydrated!.epoch).toBe("ep-cold-1");
+      expect(hydrated!.seq).toBe(3);
+      expect(hydrated!.entries.length).toBe(3);
+
+      const j2 = new TurbopaseoResumeJournal({ epoch: hydrated!.epoch });
+      expect(j2.hydrate(hydrated!.entries, hydrated!.seq)).toBe(3);
+      const replay = j2.replaySince("ep-cold-1", 1);
+      expect(replay.resumed).toBe(true);
+      if (replay.resumed) {
+        expect(replay.entries.map((e) => e.seq)).toEqual([2, 3]);
+        expect(replay.entries[0]!.kind).toBe("bin");
+      }
+    } finally {
+      cleanup();
+    }
   });
 });

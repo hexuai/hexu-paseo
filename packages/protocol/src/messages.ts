@@ -10133,6 +10133,7 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.turbopaseoVersion]: z.number().int().positive().optional(),
       [CLIENT_CAPS.tp3Shm]: z.boolean().optional(),
       [CLIENT_CAPS.tp3ShmFd]: z.boolean().optional(),
+      [CLIENT_CAPS.tp3Zstd]: z.boolean().optional(),
     })
     .passthrough()
     .optional(),

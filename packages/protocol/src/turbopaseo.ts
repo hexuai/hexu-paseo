@@ -26,11 +26,13 @@ export const TP_FLAG_BATCH = 0x04;
 export const TP_FLAG_V3 = 0x08;
 export const TP_FLAG_STREAM_DICT = 0x10;
 export const TP_FLAG_STATELESS_INTERN = 0x20;
+export const TP_FLAG_ZSTD = 0x40;
 export const TP_MIN_COMPRESS_BYTES = 128;
 export const TP_LZ4_MAX_BYTES = 65536;
 export const TP3_MIN_COMPRESS_BYTES = 1536;
 export const TP3_STREAM_LZ4_MIN_BYTES = 320;
 export const TP3_STREAM_HIST_MIN_BYTES = 48;
+export const TP3_WAN_ZSTD_MIN_BYTES = 2048;
 export const TP3_DICT_DEFLATE_MIN_BYTES = 16384;
 export const TP3_LZ4_MAX_BYTES = 262144;
 export const TP3_STREAM_DICT_WINDOW = 65536;
@@ -60,6 +62,21 @@ export const TP3_STATIC_DICT: Uint8Array = (() => {
     b[i] = TP3_STATIC_DICT_STR.charCodeAt(i) & 0xff;
   }
   return b;
+})();
+
+const TP3_ZSTD_DICT_B64 =
+  "N6Qw7AEzUFQbEOCSDv////97NozJ9F9NQvYmRErC0SXD5dcCMzAwMBgoDAYbrzo22zZEgAABAoIMYCwIIAgyCAgICAgICAgICAgICCAICAgIhIYGhEAgEAgNAsTyPImIiDx0F0MQBEFEBEEQBEEQBCGEEEIIIYSIiMgDAQAAAAQAAAAIAAAAb24iOmZhbHNlLCJ1cGRhdGVkQXQiOiIyMDI2LTEyLTI5VDAwOjAwOjAwLjAwMFoifX19fQobWzMybXRlc3QgcmVzdWx0OiBvay4bWzBtIDY1IHBhc3NlZDsgMCBmYWlsZWQ7IGNhcmdvIHRlc3QgLS1wcm9maWxlIGJlbmNoLWZhc3QgLS1sb2NrZWQ7IGJ1biB0ZXN0OyB0c2MgLS1ub0VtaXQ7IGdpdCBzdGF0dXMgIzMxZGlmZiAtLWdpdCBhL25hdGl2ZS90cHVpL3NyYy9kYWVtb25fc29ja2V0LnJzIGIvbmF0aXZlL3RwdWkvc3JjL2RhZW1vbl9zb2NrZXQucnMKLS0tIGEvbmF0aXZlL3RwdWkvc3JjL2RhZW1vbl9zb2NrZXQucnMKKysrIGIvbmF0aXZlL3RwdWkvc3JjL2RhZW1vbl9zb2NrZXQucnMKQEAgLTEwLDYgKzEwLDggQEAKIHVzZSBzdGQ6OnN5bmM6OkFyYzsKK3VzZSB0b2tpbzo6aW86OnVuaXg6OkFzeW5jRmQ7Cgp7InR5cGUiOiJ0b29sX2NhbGwiLCJjYWxsSWR5cGUiOiJhZ2VudC5xdWV1ZS51cGRhdGUiLCJwYXlsb2FkIjp7ImFnZW50SWQiOiJhZ18wMSIsIml0ZW1zIjpbeyJpZCI6InFfMSIsInRleHQiOiJydW4gdmVyaWZpY2F0aW9uIHRlc3RzIn1dfX0KeyJ0eXBlIjoic2Vzc2lvbiIsIm1lc3NhZ2UiOnsidHlwZSI6ImFnZW50X3VwZGF0ZSIsInBheWxvYWQiOnsia2luZCI6InVwc2VydCIsImFnZW50Ijp7ImlkIjoiYWdfMDEiLCJwcm92aWRlciI6ImNsYXVkZSIsIm1vZGVsIjoiY2xhdWRlLW9wdXMtNC02Iiwic3RhdHVzIjoicnVubmluZyIsIndhaXRpbmdPbiI6MCwiY3VycmVudE1vZGVJZCI6ImRlZmF1bHQiLCJyZXF1aXJlc0F0dGVudGlvbiI6ZmFsc2UsInVwZGF0ZWRBdCI6IjIwMjYtMTItMjlUMDA6MDA6MDAuMDAwWiJ9fX19ICMxOGV4cG9ydCBmdW5jdGlvbiBlbmNvZGVPdXRib3VuZChtZXNzYWdlOiB1bmtub3duKTogVWludDhBcnJheSB7IGNvbnN0IHBheWxvYWQgPSBtZXNzYWdlIGFzIFJlY29yZDxzdHJpbmcsIHVua25vd24+OyByZXR1cm4gbmV3IFVpbnQ4QXJyYXkoMCk7IH0KeyJ0eXBoLWZhc3QgLS1sb2NrZWQ7IGJ1biB0ZXN0OyB0c2MgLS1ub0VtaXQ7IGdpdCBzdGF0dXMgIzExeyJ0eXBlIjoicmVhc29uaW5nIiwidGV4dCI6IkNoZWNraW5nIG5hdGl2ZS90cHVpL3NyYy90dXJib3Bhc2VvLnJzIGFuZCBwYWNrYWdlcy9wcm90b2NvbC9zcmMvdHVyYm9wYXNlby50cyBmb3IgZnJhbWUgZmxhZ3MgYW5kIGludGVybiBzbG90cy4ifQp7InR5cGUiOiJzZXNzaW9uIiwibWVzc2FnZSI6eyJ0eXBlIjoiYWdlbnRfc3RyZWFtIiwicGF5bG9hZCI6eyJhZ2VudElkIjoiYWdfMDEiLCJldmVudCI6eyJ0eXBlIjoidGltZWxpbmUiLCJwcm92aWRlciI6ImNsYXVkZSIsIml0ZW0iOnsidHlwZSI6ImFzc2lzdGFudF9tZXNzYWdlIiwidGV4dCI6InB1YiBmbiBkZWNvZGVfdHBfZnJhbWUoJm11dCBzZWxmLCBmcmFtZTogJlt1OF0pIC0+IFJlc3VsdDwoKSwgJnN0cj4ifX19fX0gIzd7InR5cGUiOiJ0b29sX2NhbGwiLCJjYWxsSWQiOiJjYWxsXzAxIiwibmFtZSI6InJlYWRfZmlsZSIsInN0YXR1cyI6ImNvbXBsZXRlZCIsImRldGFpbCI6eyJ0eXAiOiJmcy5maWxlLnVwZGF0ZSIsInBheWxvYWQiOnsic3Vic2NyaXB0aW9uSWQiOiJzdWJfMSIsInZlcnNpb24iOnsic3RhdHVzIjoicmVhZHkiLCJjd2QiOiIvaG9tZS91c2VyL3Byb2plY3QiLCJwYXRoIjoic3JjL21haW4ucnMiLCJzaXplIjo0MDk2LCJtb2RpZmllZEF0IjoiMjAyNi0xMi0yOVQwMDowMDowMC4wMDBaIiwia2luZCI6InRleHQifX19CnsidHlwZSI6InNlc3Npb24iLCJtZXNzYWdlIjp7InR5cGUiOiJ3b3Jrc3BhY2VfdXBkYXRlIiwicGF5bG9hZCI6eyJraW5kIjoidXBzZXJ0Iiwid29ya3NwYWNlIjp7ImlkIjoid3NfMDEiLCJuYW1lIjoibWFpbiIsImJyYW5jaCI6Im1haW4iLCJzdGF0dXMiOiJydW5uaW5nIiwiZ2l0UnVudGltZSI6eyJhaGVhZCI6MSwiYmVoaW5kIjowLCJkaXJ0eSI6dHI=";
+
+/** Formatted 2 KiB RFC 8878 Zstd dictionary (dictID 0x54503301) shared with Rust `tp3_zstd.dict`. */
+export const TP3_ZSTD_DICT: Uint8Array = (() => {
+  if (typeof Buffer !== "undefined" && typeof Buffer.from === "function") {
+    const b = Buffer.from(TP3_ZSTD_DICT_B64, "base64");
+    return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  }
+  const bin = atob(TP3_ZSTD_DICT_B64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 })();
 
 /** Rolling 64 KiB LZ4 stream encoder interface (pure JS or native N-API). */
@@ -124,6 +141,130 @@ export const TP3_WS_DIRTY = {
   GITHUB_RUNTIME: 1 << 23,
 } as const;
 
+/** Compute an exact `TP3_AGENT_DIRTY` bitmask of fields changed between `prev` and `next`. */
+export function computeAgentDirtyMask(
+  prev: Record<string, unknown>,
+  next: Record<string, unknown>,
+): number {
+  let mask = 0;
+  if (next.provider !== prev.provider) mask |= TP3_AGENT_DIRTY.PROVIDER;
+  if (next.cwd !== prev.cwd) mask |= TP3_AGENT_DIRTY.CWD;
+  if (next.workspaceId !== prev.workspaceId) mask |= TP3_AGENT_DIRTY.WORKSPACE_ID;
+  if (next.model !== prev.model) mask |= TP3_AGENT_DIRTY.MODEL;
+  if (next.thinkingOptionId !== prev.thinkingOptionId) mask |= TP3_AGENT_DIRTY.THINKING;
+  if (next.effectiveThinkingOptionId !== prev.effectiveThinkingOptionId) {
+    mask |= TP3_AGENT_DIRTY.EFFECTIVE_THINKING;
+  }
+  if (next.createdAt !== prev.createdAt) mask |= TP3_AGENT_DIRTY.CREATED_AT;
+  if (next.updatedAt !== prev.updatedAt) mask |= TP3_AGENT_DIRTY.UPDATED_AT;
+  if (next.lastUserMessageAt !== prev.lastUserMessageAt) mask |= TP3_AGENT_DIRTY.LAST_USER_MSG_AT;
+  if (next.status !== prev.status) mask |= TP3_AGENT_DIRTY.STATUS;
+  if (next.backgroundWork !== prev.backgroundWork) mask |= TP3_AGENT_DIRTY.BACKGROUND_WORK;
+  if (next.waitingOn !== prev.waitingOn) mask |= TP3_AGENT_DIRTY.WAITING_ON;
+  if (next.currentModeId !== prev.currentModeId) mask |= TP3_AGENT_DIRTY.CURRENT_MODE;
+  if (next.availableModes !== prev.availableModes) mask |= TP3_AGENT_DIRTY.AVAILABLE_MODES;
+  if (next.pendingPermissions !== prev.pendingPermissions) {
+    mask |= TP3_AGENT_DIRTY.PENDING_PERMISSIONS;
+  }
+  if (next.persistence !== prev.persistence) mask |= TP3_AGENT_DIRTY.PERSISTENCE;
+  if (next.runtimeInfo !== prev.runtimeInfo) mask |= TP3_AGENT_DIRTY.RUNTIME_INFO;
+  if (next.lastUsage !== prev.lastUsage) mask |= TP3_AGENT_DIRTY.LAST_USAGE;
+  if (next.lastError !== prev.lastError) mask |= TP3_AGENT_DIRTY.LAST_ERROR;
+  if (next.title !== prev.title) mask |= TP3_AGENT_DIRTY.TITLE;
+  if (next.labels !== prev.labels) mask |= TP3_AGENT_DIRTY.LABELS;
+  if (next.requiresAttention !== prev.requiresAttention) mask |= TP3_AGENT_DIRTY.REQUIRES_ATTENTION;
+  if (next.attentionReason !== prev.attentionReason) mask |= TP3_AGENT_DIRTY.ATTENTION_REASON;
+  if (next.archivedAt !== prev.archivedAt) mask |= TP3_AGENT_DIRTY.ARCHIVED_AT;
+  if (next.background !== prev.background) mask |= TP3_AGENT_DIRTY.BACKGROUND;
+  if (next.metadata !== prev.metadata) mask |= TP3_AGENT_DIRTY.METADATA;
+  if (next.sessionMetrics !== prev.sessionMetrics) mask |= TP3_AGENT_DIRTY.SESSION_METRICS;
+  return mask;
+}
+
+/**
+ * Return a shallow clone of `next` carrying a non-enumerable `__tpDirtyMask` when `prev` is known.
+ * Non-enumerable storage preserves `JSON.stringify`, `Object.keys`, and deep-equality semantics.
+ */
+export function stampAgentDirtyMask<T extends object>(
+  prev: T | undefined,
+  next: T,
+): T {
+  if (!prev) return next;
+  const mask = computeAgentDirtyMask(
+    prev as unknown as Record<string, unknown>,
+    next as unknown as Record<string, unknown>,
+  );
+  const stamped = { ...next };
+  Object.defineProperty(stamped, "__tpDirtyMask", {
+    value: mask,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return stamped;
+}
+
+/**
+ * Compute a `TP3_WS_DIRTY` bitmask when only hot workspace fields changed.
+ * Returns `undefined` if any cold field changed so the encoder runs its full 24-field diff.
+ */
+export function computeWorkspaceDirtyMask(
+  prev: Record<string, unknown>,
+  next: Record<string, unknown>,
+): number | undefined {
+  if (
+    next.projectId !== prev.projectId ||
+    next.projectDisplayName !== prev.projectDisplayName ||
+    next.projectCustomName !== prev.projectCustomName ||
+    next.projectRootPath !== prev.projectRootPath ||
+    next.workspaceDirectory !== prev.workspaceDirectory ||
+    next.worktreeSlug !== prev.worktreeSlug ||
+    next.projectKind !== prev.projectKind ||
+    next.workspaceKind !== prev.workspaceKind ||
+    next.name !== prev.name ||
+    next.title !== prev.title ||
+    next.branch !== prev.branch ||
+    next.pinnedAt !== prev.pinnedAt ||
+    next.background !== prev.background ||
+    next.archivingAt !== prev.archivingAt ||
+    next.createdAt !== prev.createdAt ||
+    next.lastUserMessageAt !== prev.lastUserMessageAt ||
+    next.project !== prev.project ||
+    next.forge !== prev.forge
+  ) {
+    return undefined;
+  }
+  let mask = 0;
+  if (next.status !== prev.status) mask |= TP3_WS_DIRTY.STATUS;
+  if (next.activityAt !== prev.activityAt) mask |= TP3_WS_DIRTY.ACTIVITY_AT;
+  if (next.updatedAt !== prev.updatedAt) mask |= TP3_WS_DIRTY.UPDATED_AT;
+  if (next.diffStat !== prev.diffStat) mask |= TP3_WS_DIRTY.DIFF_STAT;
+  if (next.gitRuntime !== prev.gitRuntime) mask |= TP3_WS_DIRTY.GIT_RUNTIME;
+  if (next.githubRuntime !== prev.githubRuntime) mask |= TP3_WS_DIRTY.GITHUB_RUNTIME;
+  return mask;
+}
+
+/** Attach non-enumerable `__tpDirtyMask` onto a shallow clone when only hot workspace fields changed. */
+export function stampWorkspaceDirtyMask<T extends object>(
+  prev: T | null | undefined,
+  next: T,
+): T {
+  if (!prev) return next;
+  const mask = computeWorkspaceDirtyMask(
+    prev as unknown as Record<string, unknown>,
+    next as unknown as Record<string, unknown>,
+  );
+  if (mask === undefined) return next;
+  const stamped = { ...next };
+  Object.defineProperty(stamped, "__tpDirtyMask", {
+    value: mask,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return stamped;
+}
+
 export function negotiateTurbopaseoVersion(
   requested: unknown,
   requestedVersion?: unknown,
@@ -166,6 +307,8 @@ export const TP_S2C = {
   TURN_COMPLETED: 0x25,
   JOURNAL_SYNC: 0x26,
   DIFF_CHUNK: 0x27,
+  QUEUE_UPDATE: 0x28,
+  FS_FILE_UPDATE: 0x29,
 } as const;
 
 export const TP_C2S = {
@@ -237,6 +380,10 @@ export interface TpDeflateCodec {
   inflate(input: Uint8Array, maxOutputBytes: number): Uint8Array;
   deflateDict?(input: Uint8Array, level: number, dict: Uint8Array): Uint8Array;
   inflateDict?(input: Uint8Array, maxOutputBytes: number, dict: Uint8Array): Uint8Array;
+  zstdCompress?(input: Uint8Array, level?: number): Uint8Array;
+  zstdDecompress?(input: Uint8Array, maxOutputBytes: number): Uint8Array;
+  zstdCompressDict?(input: Uint8Array, level: number, dict: Uint8Array): Uint8Array;
+  zstdDecompressDict?(input: Uint8Array, maxOutputBytes: number, dict: Uint8Array): Uint8Array;
 }
 
 export class TurbopaseoProtocolError extends Error {
@@ -2421,6 +2568,8 @@ export class TurbopaseoServerSession {
   private readonly streamDictEnabled: boolean;
   private readonly statelessIntern: boolean;
   private wanMode = false;
+  private zstdEnabled = false;
+  private txScratch: Uint8Array = allocFrameBuf(65536);
 
   constructor(
     deflate?: TpDeflateCodec,
@@ -2430,6 +2579,7 @@ export class TurbopaseoServerSession {
       nativeLz4?: TpNativeLz4Codec;
       wanMode?: boolean;
       statelessIntern?: boolean;
+      zstd?: boolean;
     },
   ) {
     this.deflate = deflate;
@@ -2440,6 +2590,7 @@ export class TurbopaseoServerSession {
     this.streamDictEnabled =
       this.version >= 3 && !this.statelessIntern && (options?.streamDict ?? true);
     this.wanMode = options?.wanMode ?? false;
+    this.zstdEnabled = this.version >= 3 && (options?.zstd ?? false);
   }
 
   /** Reset per-frame delta cursors (used by stateless multi-viewer broadcast encoder). */
@@ -2464,9 +2615,14 @@ export class TurbopaseoServerSession {
     this.wsSlots.clear();
   }
 
-  /** Enable higher-ratio dictionary deflate on medium/large frames for WAN/relay links. */
+  /** Enable higher-ratio dictionary deflate / Zstd on medium/large frames for WAN/relay links. */
   setWanMode(enabled: boolean): void {
     this.wanMode = enabled;
+  }
+
+  /** Enable optional TP3 Zstd compression for peers advertising `tp3_zstd`. */
+  setZstdEnabled(enabled: boolean): void {
+    this.zstdEnabled = this.version >= 3 && enabled;
   }
 
   /** Encode a native TP3 S2C DIFF_CHUNK (0x27) frame without JSON/base64 overhead. */
@@ -2477,6 +2633,21 @@ export class TurbopaseoServerSession {
     this.writer.u8(TP_COMP_NONE | v3Flag);
     this.writeDiffChunk(path, hunks, done);
     return this.finalizeFrame(false, 2);
+  }
+
+  /**
+   * Wrap an opaque Paseo binary frame (e.g. `DiffOpcode.Bodies` or PTY snapshot) in TP3
+   * `RAW_BINARY (0x24)` so it benefits from LZ4 stream-dict / persistent Zstd compression.
+   */
+  encodeRawBinary(frame: Uint8Array, zeroCopy = false): Uint8Array {
+    const v3Flag = this.version >= 3 ? TP_FLAG_V3 : 0;
+    this.writer.reset();
+    this.writer.u8(TP_MAGIC);
+    this.writer.u8(TP_COMP_NONE | v3Flag);
+    this.writer.u8(TP_S2C.RAW_BINARY);
+    this.writer.varuint(frame.byteLength);
+    this.writer.bytes(frame);
+    return this.finalizeFrame(false, 2, zeroCopy);
   }
 
   private writeDiffChunk(path: string, hunks: Uint8Array, done: boolean): void {
@@ -2526,11 +2697,22 @@ export class TurbopaseoServerSession {
     return this.finalizeFrame(true, 2);
   }
 
+  private allocTxBuf(len: number, reuseScratch: boolean): Uint8Array {
+    if (!reuseScratch) return allocFrameBuf(len);
+    if (this.txScratch.byteLength < len) {
+      let cap = this.txScratch.byteLength * 2;
+      while (cap < len) cap *= 2;
+      this.txScratch = allocFrameBuf(cap);
+    }
+    return this.txScratch.subarray(0, len);
+  }
+
   /** @internal Monomorphic pooled slot encoder used by TurbopaseoOutboundCoalescer. */
   encodeCoalescedSlots(
     slots: readonly TpOpSlot[],
     count: number,
     journalSeq?: number,
+    zeroCopy = false,
   ): Uint8Array | null {
     const w = this.writer;
     w.reset();
@@ -2640,12 +2822,12 @@ export class TurbopaseoServerSession {
       emitted++;
     }
     if (emitted === 1) {
-      return this.finalizeFrame(false, 3);
+      return this.finalizeFrame(false, 3, zeroCopy);
     }
     if (emitted < 128) {
       w.buf[1] = TP_COMP_NONE | TP_FLAG_V3 | TP_FLAG_BATCH;
       w.buf[2] = emitted;
-      return this.finalizeFrame(true, 2);
+      return this.finalizeFrame(true, 2, zeroCopy);
     }
     const countBytes = emitted < 0x4000 ? 2 : 3;
     const shift = countBytes - 1;
@@ -2660,14 +2842,14 @@ export class TurbopaseoServerSession {
       n >>>= 7;
     }
     w.buf[p] = n;
-    return this.finalizeFrame(true, 2);
+    return this.finalizeFrame(true, 2, zeroCopy);
   }
 
   /**
    * Encode pre-coalesced TP3 operations into a single super-frame.
    * Returns `null` when every queued op turned out to be an unchanged state no-op.
    */
-  encodeCoalesced(ops: readonly (TpCoalescedOp | null)[]): Uint8Array | null {
+  encodeCoalesced(ops: readonly (TpCoalescedOp | null)[], zeroCopy = false): Uint8Array | null {
     const w = this.writer;
     w.reset();
     // Reserve 3 bytes: [0]=magic, [1]=flags, [2]=single-byte batch count (fast path < 128 ops)
@@ -2734,12 +2916,12 @@ export class TurbopaseoServerSession {
 
     if (emitted === 1) {
       // Single op: skip byte 2 placeholder, emit unbatched TP3 frame
-      return this.finalizeFrame(false, 3);
+      return this.finalizeFrame(false, 3, zeroCopy);
     }
     if (emitted < 128) {
       w.buf[1] = TP_COMP_NONE | TP_FLAG_V3 | TP_FLAG_BATCH;
       w.buf[2] = emitted;
-      return this.finalizeFrame(true, 2);
+      return this.finalizeFrame(true, 2, zeroCopy);
     }
     // >= 128 ops: make room for multi-byte varuint count at offset 2
     const countBytes = emitted < 0x4000 ? 2 : 3;
@@ -2755,10 +2937,10 @@ export class TurbopaseoServerSession {
       n >>>= 7;
     }
     w.buf[p] = n;
-    return this.finalizeFrame(true, 2);
+    return this.finalizeFrame(true, 2, zeroCopy);
   }
 
-  private finalizeFrame(isBatch: boolean, payloadStart: number): Uint8Array {
+  private finalizeFrame(isBatch: boolean, payloadStart: number, reuseScratch = false): Uint8Array {
     const totalLen = this.writer.pos;
     const rawLen = totalLen - payloadStart;
     const v3Flag = this.version >= 3 ? TP_FLAG_V3 : 0;
@@ -2766,21 +2948,55 @@ export class TurbopaseoServerSession {
     const statelessFlag = this.statelessIntern ? TP_FLAG_STATELESS_INTERN : 0;
     const maxLz4 = this.version >= 3 ? TP3_LZ4_MAX_BYTES : TP_LZ4_MAX_BYTES;
 
-    // TP3 preset-dictionary raw deflate for >256 KiB frames or WAN/relay frames (>= 16 KiB)
-    const preferDictDeflate =
+    // TP3 high-ratio path:
+    // - Zstd with preset dictionary (TP3_ZSTD_DICT) for >= 2 KiB WAN frames or > 256 KiB frames
+    // - Preset-dictionary raw deflate fallback for >= 16 KiB WAN frames or > 256 KiB frames
+    const preferZstd =
       this.version >= 3 &&
-      this.deflate?.deflateDict !== undefined &&
-      rawLen >= TP3_DICT_DEFLATE_MIN_BYTES &&
-      (rawLen > maxLz4 || this.wanMode);
-    if (preferDictDeflate) {
+      this.zstdEnabled &&
+      (this.deflate?.zstdCompressDict !== undefined || this.deflate?.zstdCompress !== undefined) &&
+      ((this.wanMode && rawLen >= TP3_WAN_ZSTD_MIN_BYTES) || rawLen > maxLz4);
+    if (preferZstd) {
       const rawPayload = this.writer.buf.subarray(payloadStart, totalLen);
-      const compressed = this.deflate!.deflateDict!(rawPayload, 5, TP3_STATIC_DICT);
+      const compressed = this.deflate!.zstdCompressDict
+        ? this.deflate!.zstdCompressDict(rawPayload, 3, TP3_ZSTD_DICT)
+        : this.deflate!.zstdCompress!(rawPayload, 3);
       let lenPrefixSize = 4;
       if (rawLen < 0x80) lenPrefixSize = 1;
       else if (rawLen < 0x4000) lenPrefixSize = 2;
       else if (rawLen < 0x20_0000) lenPrefixSize = 3;
       if (compressed.byteLength + lenPrefixSize < rawLen) {
-        const out = allocFrameBuf(2 + lenPrefixSize + compressed.byteLength);
+        const out = this.allocTxBuf(2 + lenPrefixSize + compressed.byteLength, reuseScratch);
+        out[0] = TP_MAGIC;
+        out[1] = TP_COMP_DEFLATE_DICT | TP_FLAG_ZSTD | batchFlag | v3Flag | statelessFlag;
+        let p = 2;
+        let n = rawLen >>> 0;
+        while (n >= 0x80) {
+          out[p++] = (n & 0x7f) | 0x80;
+          n >>>= 7;
+        }
+        out[p++] = n;
+        if (HAS_NODE_BUFFER && Buffer.isBuffer(compressed) && Buffer.isBuffer(out)) {
+          compressed.copy(out, p, 0, compressed.byteLength);
+        } else {
+          out.set(compressed, p);
+        }
+        return out;
+      }
+    }
+    const preferHighRatio =
+      this.version >= 3 &&
+      rawLen >= TP3_DICT_DEFLATE_MIN_BYTES &&
+      (rawLen > maxLz4 || this.wanMode);
+    if (preferHighRatio && this.deflate?.deflateDict !== undefined) {
+      const rawPayload = this.writer.buf.subarray(payloadStart, totalLen);
+      const compressed = this.deflate.deflateDict(rawPayload, 5, TP3_STATIC_DICT);
+      let lenPrefixSize = 4;
+      if (rawLen < 0x80) lenPrefixSize = 1;
+      else if (rawLen < 0x4000) lenPrefixSize = 2;
+      else if (rawLen < 0x20_0000) lenPrefixSize = 3;
+      if (compressed.byteLength + lenPrefixSize < rawLen) {
+        const out = this.allocTxBuf(2 + lenPrefixSize + compressed.byteLength, reuseScratch);
         out[0] = TP_MAGIC;
         out[1] = TP_COMP_DEFLATE_DICT | batchFlag | v3Flag | statelessFlag;
         let p = 2;
@@ -2813,7 +3029,7 @@ export class TurbopaseoServerSession {
         else if (rawLen < 0x4000) lenPrefixSize = 2;
         else if (rawLen < 0x20_0000) lenPrefixSize = 3;
         if (compressed.byteLength + lenPrefixSize < rawLen) {
-          const out = allocFrameBuf(2 + lenPrefixSize + compressed.byteLength);
+          const out = this.allocTxBuf(2 + lenPrefixSize + compressed.byteLength, reuseScratch);
           out[0] = TP_MAGIC;
           out[1] = TP_COMP_LZ4 | batchFlag | TP_FLAG_V3 | TP_FLAG_STREAM_DICT;
           let p = 2;
@@ -2831,7 +3047,7 @@ export class TurbopaseoServerSession {
           return out;
         }
         // Incompressible: emit raw WITH TP_FLAG_STREAM_DICT so decoder stays in lockstep
-        const out = allocFrameBuf(2 + rawLen);
+        const out = this.allocTxBuf(2 + rawLen, reuseScratch);
         out[0] = TP_MAGIC;
         out[1] = TP_COMP_NONE | batchFlag | TP_FLAG_V3 | TP_FLAG_STREAM_DICT;
         if (HAS_NODE_BUFFER && Buffer.isBuffer(this.writer.buf) && Buffer.isBuffer(out)) {
@@ -2850,9 +3066,9 @@ export class TurbopaseoServerSession {
         this.txLz4Stream.recordUncompressed(this.writer.buf, payloadStart, rawLen);
         if (payloadStart === 2) {
           this.writer.buf[1] = TP_COMP_NONE | batchFlag | TP_FLAG_V3 | TP_FLAG_STREAM_DICT;
-          return this.writer.sliceCopy();
+          return reuseScratch ? this.writer.buf.subarray(0, totalLen) : this.writer.sliceCopy();
         }
-        const out = allocFrameBuf(2 + rawLen);
+        const out = this.allocTxBuf(2 + rawLen, reuseScratch);
         out[0] = TP_MAGIC;
         out[1] = TP_COMP_NONE | batchFlag | TP_FLAG_V3 | TP_FLAG_STREAM_DICT;
         if (HAS_NODE_BUFFER && Buffer.isBuffer(this.writer.buf) && Buffer.isBuffer(out)) {
@@ -2879,7 +3095,7 @@ export class TurbopaseoServerSession {
       else if (rawLen < 0x4000) lenPrefixSize = 2;
       else if (rawLen < 0x20_0000) lenPrefixSize = 3;
       if (compressed.byteLength + lenPrefixSize < rawLen) {
-        const out = allocFrameBuf(2 + lenPrefixSize + compressed.byteLength);
+        const out = this.allocTxBuf(2 + lenPrefixSize + compressed.byteLength, reuseScratch);
         out[0] = TP_MAGIC;
         out[1] = compFlag | batchFlag | v3Flag | statelessFlag;
         let p = 2;
@@ -2894,9 +3110,15 @@ export class TurbopaseoServerSession {
       }
     }
     if (payloadStart === 2) {
-      return this.writer.sliceCopy();
+      return reuseScratch ? this.writer.buf.subarray(0, totalLen) : this.writer.sliceCopy();
     }
-    const out = allocFrameBuf(2 + rawLen);
+    if (reuseScratch && payloadStart === 3) {
+      // Shift 2-byte header forward by 1 byte in-place to avoid allocating or copying the whole payload
+      this.writer.buf[1] = TP_MAGIC;
+      this.writer.buf[2] = TP_COMP_NONE | batchFlag | v3Flag | statelessFlag;
+      return this.writer.buf.subarray(1, totalLen);
+    }
+    const out = this.allocTxBuf(2 + rawLen, reuseScratch);
     out[0] = TP_MAGIC;
     out[1] = TP_COMP_NONE | batchFlag | v3Flag | statelessFlag;
     if (HAS_NODE_BUFFER && Buffer.isBuffer(this.writer.buf) && Buffer.isBuffer(out)) {
@@ -3224,6 +3446,51 @@ export class TurbopaseoServerSession {
           if (f & 8) this.txIntern.write(w, it.stopToken as string);
         }
         return true;
+      }
+      case "agent.queue.update": {
+        if (this.version >= 3) {
+          w.u8(TP_S2C.QUEUE_UPDATE);
+          writeTpv(w, this.txIntern, payload);
+          return true;
+        }
+        break;
+      }
+      case "fs.file.update": {
+        if (this.version >= 3 && payload.version && typeof payload.version === "object") {
+          const ver = payload.version as Record<string, unknown>;
+          const statusTag =
+            ver.status === "ready" ? 0 : ver.status === "missing" ? 1 : ver.status === "error" ? 2 : -1;
+          if (statusTag >= 0) {
+            w.u8(TP_S2C.FS_FILE_UPDATE);
+            this.txIntern.write(
+              w,
+              typeof payload.subscriptionId === "string" ? payload.subscriptionId : "",
+            );
+            w.u8(statusTag);
+            this.txIntern.write(w, typeof ver.cwd === "string" ? ver.cwd : "");
+            this.txIntern.write(w, typeof ver.path === "string" ? ver.path : "");
+            if (statusTag === 0) {
+              let opt = 0;
+              if (typeof ver.revision === "string") opt |= 1;
+              if (ver.kind === "text" || ver.kind === "image" || ver.kind === "binary") opt |= 2;
+              if (typeof ver.mimeType === "string") opt |= 4;
+              w.u8(opt);
+              w.varuint(typeof ver.size === "number" && ver.size >= 0 ? Math.trunc(ver.size) : 0);
+              this.txTs.write(
+                w,
+                this.txIntern,
+                typeof ver.modifiedAt === "string" ? ver.modifiedAt : "",
+              );
+              if (opt & 1) this.txIntern.write(w, ver.revision as string);
+              if (opt & 2) w.u8(ver.kind === "text" ? 0 : ver.kind === "image" ? 1 : 2);
+              if (opt & 4) this.txIntern.write(w, ver.mimeType as string);
+            } else if (statusTag === 2) {
+              w.rawStr(typeof ver.error === "string" ? ver.error : "");
+            }
+            return true;
+          }
+        }
+        break;
       }
     }
 
@@ -3698,6 +3965,10 @@ export class TurbopaseoServerSession {
         if (typeof a.effectiveThinkingOptionId === "string") changed |= 1 << 5;
         else if (typeof p.effectiveThinkingOptionId === "string") cleared |= 1 << 5;
       }
+      if (d & (1 << 6) && a.createdAt !== p.createdAt) {
+        if (typeof a.createdAt === "string") changed |= 1 << 6;
+        else if (typeof p.createdAt === "string") cleared |= 1 << 6;
+      }
       if (d & (1 << 7) && a.updatedAt !== p.updatedAt) {
         if (typeof a.updatedAt === "string") changed |= 1 << 7;
         else if (typeof p.updatedAt === "string") cleared |= 1 << 7;
@@ -3722,6 +3993,22 @@ export class TurbopaseoServerSession {
         if (typeof a.currentModeId === "string") changed |= 1 << 12;
         else if (typeof p.currentModeId === "string") cleared |= 1 << 12;
       }
+      if (d & (1 << 13)) {
+        if (a.availableModes != null) changed |= 1 << 13;
+        else if (p.availableModes != null) cleared |= 1 << 13;
+      }
+      if (d & (1 << 14)) {
+        if (a.pendingPermissions != null) changed |= 1 << 14;
+        else if (p.pendingPermissions != null) cleared |= 1 << 14;
+      }
+      if (d & (1 << 15)) {
+        if (a.persistence != null) changed |= 1 << 15;
+        else if (p.persistence != null) cleared |= 1 << 15;
+      }
+      if (d & (1 << 16)) {
+        if (a.runtimeInfo != null) changed |= 1 << 16;
+        else if (p.runtimeInfo != null) cleared |= 1 << 16;
+      }
       if (d & (1 << 17)) {
         if (a.lastUsage != null) changed |= 1 << 17;
         else if (p.lastUsage != null) cleared |= 1 << 17;
@@ -3734,6 +4021,10 @@ export class TurbopaseoServerSession {
         if (typeof a.title === "string") changed |= 1 << 19;
         else if (typeof p.title === "string") cleared |= 1 << 19;
       }
+      if (d & (1 << 20)) {
+        if (a.labels != null) changed |= 1 << 20;
+        else if (p.labels != null) cleared |= 1 << 20;
+      }
       if (d & (1 << 21) && a.requiresAttention !== p.requiresAttention) {
         if (typeof a.requiresAttention === "boolean") changed |= 1 << 21;
         else if (typeof p.requiresAttention === "boolean") cleared |= 1 << 21;
@@ -3745,6 +4036,22 @@ export class TurbopaseoServerSession {
       if (d & (1 << 23) && a.archivedAt !== p.archivedAt) {
         if (typeof a.archivedAt === "string") changed |= 1 << 23;
         else if (typeof p.archivedAt === "string") cleared |= 1 << 23;
+      }
+      if (d & (1 << 24) && a.background !== p.background) {
+        if (typeof a.background === "boolean") changed |= 1 << 24;
+        else if (typeof p.background === "boolean") cleared |= 1 << 24;
+      }
+      if (d & (1 << 25)) {
+        const hasMeta =
+          a.metadata != null &&
+          typeof a.metadata === "object" &&
+          Object.keys(a.metadata as Record<string, unknown>).length > 0;
+        const hadMeta =
+          p.metadata != null &&
+          typeof p.metadata === "object" &&
+          Object.keys(p.metadata as Record<string, unknown>).length > 0;
+        if (hasMeta) changed |= 1 << 25;
+        else if (hadMeta) cleared |= 1 << 25;
       }
       if (this.version >= 3 && d & (1 << 26)) {
         if (Array.isArray(a.sessionMetrics) && a.sessionMetrics.length > 0) changed |= 1 << 26;
@@ -4361,7 +4668,7 @@ export class TurbopaseoServerSession {
       throw new TurbopaseoProtocolError("Invalid TP frame header");
     }
     const flags = frame[1]!;
-    const allowedMask = this.version >= 3 ? 0x3f : 0x07;
+    const allowedMask = this.version >= 3 ? 0x7f : 0x07;
     if ((flags & ~allowedMask) !== 0) {
       throw new TurbopaseoProtocolError("Unknown TP frame flags");
     }
@@ -4369,6 +4676,10 @@ export class TurbopaseoServerSession {
     const isBatch = (flags & TP_FLAG_BATCH) !== 0;
     const useStreamDict = (flags & TP_FLAG_STREAM_DICT) !== 0;
     const isStateless = (flags & TP_FLAG_STATELESS_INTERN) !== 0;
+    const isZstd = (flags & TP_FLAG_ZSTD) !== 0;
+    if (isZstd && comp !== TP_COMP_DEFLATE_DICT) {
+      throw new TurbopaseoProtocolError("Invalid TP zstd frame flags");
+    }
 
     let payload: Uint8Array;
     if (comp === TP_COMP_NONE) {
@@ -4414,19 +4725,34 @@ export class TurbopaseoServerSession {
       }
       payload = inflated;
     } else if (comp === TP_COMP_DEFLATE_DICT) {
-      if (!this.deflate?.inflateDict) {
-        throw new TurbopaseoProtocolError("Dictionary deflate codec unavailable");
-      }
       this.reader.reset(frame, 2, frame.byteLength);
       const rawLen = this.reader.varuint();
       if (rawLen > TP_MAX_FRAME_BYTES) {
         throw new TurbopaseoProtocolError("Decompressed TP frame exceeds limit");
       }
-      const inflated = this.deflate.inflateDict(
-        frame.subarray(this.reader.pos),
-        rawLen,
-        TP3_STATIC_DICT,
-      );
+      let inflated: Uint8Array;
+      if (isZstd) {
+        if (this.deflate?.zstdDecompressDict) {
+          inflated = this.deflate.zstdDecompressDict(
+            frame.subarray(this.reader.pos),
+            rawLen,
+            TP3_ZSTD_DICT,
+          );
+        } else if (this.deflate?.zstdDecompress) {
+          inflated = this.deflate.zstdDecompress(frame.subarray(this.reader.pos), rawLen);
+        } else {
+          throw new TurbopaseoProtocolError("Zstd codec unavailable");
+        }
+      } else {
+        if (!this.deflate?.inflateDict) {
+          throw new TurbopaseoProtocolError("Dictionary deflate codec unavailable");
+        }
+        inflated = this.deflate.inflateDict(
+          frame.subarray(this.reader.pos),
+          rawLen,
+          TP3_STATIC_DICT,
+        );
+      }
       if (inflated.byteLength !== rawLen) {
         throw new TurbopaseoProtocolError("Decompressed TP dict length mismatch");
       }
@@ -5673,11 +5999,15 @@ export class TurbopaseoOutboundCoalescer {
    * Priority-lane fast flush: when a large bulk PTY/stream burst (>= 4 KiB) is queued,
    * flush ONLY high-priority interactive RPCs immediately so they bypass bulk traffic.
    */
-  flushPriority(session: TurbopaseoServerSession, journalSeq?: number): TpFlushedFrame | null {
+  flushPriority(
+    session: TurbopaseoServerSession,
+    journalSeq?: number,
+    zeroCopy = false,
+  ): TpFlushedFrame | null {
     if (this.hiCount === 0) return null;
     const count = this.hiCount;
     const messages = this.hiRawMessages;
-    const frame = session.encodeCoalescedSlots(this.hiPool, count, journalSeq);
+    const frame = session.encodeCoalescedSlots(this.hiPool, count, journalSeq, zeroCopy);
     for (let i = 0; i < count; i++) {
       const s = this.hiPool[i]!;
       s.tag = 0;
@@ -5702,10 +6032,11 @@ export class TurbopaseoOutboundCoalescer {
     isImmediateFlush = false,
     journalSeq?: number,
     includeBackground = true,
+    zeroCopy = false,
   ): TpFlushedFrame | null {
     // Priority bypass: if interactive RPCs arrive behind a large bulk burst, send them first
     if (isImmediateFlush && this.hiCount > 0 && this.estimatedBytes >= 4096) {
-      return this.flushPriority(session, journalSeq);
+      return this.flushPriority(session, journalSeq, zeroCopy);
     }
 
     if (includeBackground) {
@@ -5715,7 +6046,7 @@ export class TurbopaseoOutboundCoalescer {
     // Merge high-priority ops ahead of bulk ops when flushing together
     if (this.hiCount > 0) {
       if (this.opCount === 0) {
-        return this.flushPriority(session, journalSeq);
+        return this.flushPriority(session, journalSeq, zeroCopy);
       }
       for (let i = 0; i < this.hiCount; i++) {
         const hi = this.hiPool[i]!;
@@ -5748,7 +6079,7 @@ export class TurbopaseoOutboundCoalescer {
         : this.smoothedBurst * 0.5 + rawEventCount * 0.5;
     }
 
-    const frame = session.encodeCoalescedSlots(this.opPool, this.opCount, journalSeq);
+    const frame = session.encodeCoalescedSlots(this.opPool, this.opCount, journalSeq, zeroCopy);
     this.clearForeground();
     if (!frame) return null;
     return { frame, messages, binaryCount, rawEventCount, coalescedCount };
@@ -5821,16 +6152,65 @@ export class TurbopaseoResumeJournal {
   readonly epoch: string;
   private readonly maxEntries: number;
   private readonly maxBytes: number;
-  private readonly entries: TpJournalEntry[] = [];
+  private readonly ring: Array<TpJournalEntry | undefined>;
+  private head = 0;
+  private count = 0;
   private totalBytes = 0;
   private currentSeq = 0;
+  private readonly pendingWal: TpJournalEntry[] = [];
+  private walSink?: (epoch: string, batch: readonly TpJournalEntry[]) => void;
 
-  constructor(options?: { epoch?: string; maxEntries?: number; maxBytes?: number }) {
+  constructor(options?: {
+    epoch?: string;
+    maxEntries?: number;
+    maxBytes?: number;
+    walSink?: (epoch: string, batch: readonly TpJournalEntry[]) => void;
+  }) {
     this.epoch =
       options?.epoch ??
       `tp3-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    this.maxEntries = options?.maxEntries ?? 512;
+    this.maxEntries = Math.max(1, options?.maxEntries ?? 512);
     this.maxBytes = options?.maxBytes ?? 2 * 1024 * 1024;
+    this.ring = new Array<TpJournalEntry | undefined>(this.maxEntries);
+    this.walSink = options?.walSink;
+  }
+
+  /** Hydrate entries from persistent WAL storage without re-queuing them for disk writes. */
+  hydrate(entries: readonly TpJournalEntry[], latestSeq?: number): number {
+    const savedSink = this.walSink;
+    this.walSink = undefined;
+    let loaded = 0;
+    try {
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i]!;
+        this.push(e);
+        if (e.seq > this.currentSeq) this.currentSeq = e.seq;
+        loaded++;
+      }
+      if (typeof latestSeq === "number" && latestSeq > this.currentSeq) {
+        this.currentSeq = latestSeq;
+      }
+    } finally {
+      this.walSink = savedSink;
+    }
+    return loaded;
+  }
+
+  /** Attach or replace a batched persistence sink (flushed once per coalesced window). */
+  setWalSink(sink: ((epoch: string, batch: readonly TpJournalEntry[]) => void) | undefined): void {
+    this.walSink = sink;
+  }
+
+  /** Commit all buffered journal entries to the WAL sink in a single batch transaction. */
+  flushWal(): number {
+    const n = this.pendingWal.length;
+    if (n === 0) return 0;
+    const sink = this.walSink;
+    if (sink) {
+      sink(this.epoch, this.pendingWal);
+    }
+    this.pendingWal.length = 0;
+    return n;
   }
 
   get seq(): number {
@@ -5838,7 +6218,8 @@ export class TurbopaseoResumeJournal {
   }
 
   get oldestSeq(): number {
-    return this.entries.length > 0 ? this.entries[0]!.seq : this.currentSeq;
+    if (this.count === 0) return this.currentSeq;
+    return this.ring[this.head]!.seq;
   }
 
   recordMessage(msg: unknown, approxBytes = 256): number {
@@ -5854,14 +6235,26 @@ export class TurbopaseoResumeJournal {
   }
 
   private push(entry: TpJournalEntry): void {
-    this.entries.push(entry);
-    this.totalBytes += entry.approxBytes;
-    while (
-      this.entries.length > this.maxEntries ||
-      (this.entries.length > 1 && this.totalBytes > this.maxBytes)
-    ) {
-      const evicted = this.entries.shift()!;
+    if (this.count === this.maxEntries) {
+      const evicted = this.ring[this.head]!;
+      this.ring[this.head] = undefined;
+      this.head = (this.head + 1) % this.maxEntries;
+      this.count--;
       this.totalBytes -= evicted.approxBytes;
+    }
+    const tail = (this.head + this.count) % this.maxEntries;
+    this.ring[tail] = entry;
+    this.count++;
+    this.totalBytes += entry.approxBytes;
+    while (this.count > 1 && this.totalBytes > this.maxBytes) {
+      const evicted = this.ring[this.head]!;
+      this.ring[this.head] = undefined;
+      this.head = (this.head + 1) % this.maxEntries;
+      this.count--;
+      this.totalBytes -= evicted.approxBytes;
+    }
+    if (this.walSink) {
+      this.pendingWal.push(entry);
     }
   }
 
@@ -5879,12 +6272,12 @@ export class TurbopaseoResumeJournal {
     if (clientSeq === this.currentSeq) {
       return { resumed: true, epoch: this.epoch, latestSeq: this.currentSeq, entries: [] };
     }
-    if (this.entries.length === 0 || clientSeq < this.entries[0]!.seq - 1) {
+    if (this.count === 0 || clientSeq < this.ring[this.head]!.seq - 1) {
       return { resumed: false, epoch: this.epoch, latestSeq: this.currentSeq };
     }
     const missed: TpJournalEntry[] = [];
-    for (let i = 0; i < this.entries.length; i++) {
-      const e = this.entries[i]!;
+    for (let i = 0; i < this.count; i++) {
+      const e = this.ring[(this.head + i) % this.maxEntries]!;
       if (e.seq > clientSeq) missed.push(e);
     }
     return { resumed: true, epoch: this.epoch, latestSeq: this.currentSeq, entries: missed };

@@ -186,6 +186,7 @@ export const DEFAULT_CLIENT_CAPABILITIES = {
     | typeof CLIENT_CAPS.turbopaseoVersion
     | typeof CLIENT_CAPS.tp3Shm
     | typeof CLIENT_CAPS.tp3ShmFd
+    | typeof CLIENT_CAPS.tp3Zstd
     | typeof CLIENT_CAPS.projectlessWorkspaces
     | typeof CLIENT_CAPS.workspaceArchiveWarnings
     | typeof CLIENT_CAPS.providerSubagentArchive

@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { connect as netConnect, createServer, type Server, type Socket } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deflateRawSync, inflateRawSync } from "node:zlib";
+import * as zlib from "node:zlib";
 import type {
   TpDeflateCodec,
   TpNativeLz4Codec,
@@ -19,23 +19,92 @@ function asUint8Array(buf: Buffer): Uint8Array {
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
-/** Node.js and Porffor raw-deflate + preset-dictionary deflate adapter with hard output cap. */
+/** Node.js and Porffor raw-deflate, preset-dictionary deflate, and optional Zstd adapter. */
 export function createNodeTpDeflateCodec(): TpDeflateCodec {
+  const zlibExt = zlib as unknown as {
+    zstdCompressSync?: (buf: Uint8Array, options?: Record<string, unknown>) => Buffer;
+    zstdDecompressSync?: (buf: Uint8Array, options?: Record<string, unknown>) => Buffer;
+  };
+  const zstdCompressFn = zlibExt.zstdCompressSync;
+  const zstdDecompressFn = zlibExt.zstdDecompressSync;
+  const zstdLevelKey = (zlib.constants as Record<string, number>).ZSTD_c_compressionLevel;
+  const addon = loadNativeTp3Addon();
+  const hasNativeZstd =
+    typeof addon?.zstdInitDict === "function" &&
+    typeof addon?.zstdCompressDictInto === "function" &&
+    typeof addon?.zstdDecompressDict === "function";
+  let nativeZstdDictRef: Uint8Array | null = null;
+  let nativeZstdReady = false;
+  let nativeZstdLevel = 3;
+
+  const ensureNativeZstd = (dict: Uint8Array, level: number): boolean => {
+    if (!hasNativeZstd) return false;
+    if (nativeZstdDictRef === dict && nativeZstdLevel === level && nativeZstdReady) return true;
+    nativeZstdReady = addon!.zstdInitDict!(dict, level) === true;
+    if (nativeZstdReady) {
+      nativeZstdDictRef = dict;
+      nativeZstdLevel = level;
+    }
+    return nativeZstdReady;
+  };
+
   return {
     deflate(input: Uint8Array, level: number): Uint8Array {
-      return asUint8Array(deflateRawSync(input, { level }));
+      return asUint8Array(zlib.deflateRawSync(input, { level }));
     },
     inflate(input: Uint8Array, maxOutputBytes: number): Uint8Array {
-      return asUint8Array(inflateRawSync(input, { maxOutputLength: maxOutputBytes }));
+      return asUint8Array(zlib.inflateRawSync(input, { maxOutputLength: maxOutputBytes }));
     },
     deflateDict(input: Uint8Array, level: number, dict: Uint8Array): Uint8Array {
-      return asUint8Array(deflateRawSync(input, { level, dictionary: dict }));
+      return asUint8Array(zlib.deflateRawSync(input, { level, dictionary: dict }));
     },
     inflateDict(input: Uint8Array, maxOutputBytes: number, dict: Uint8Array): Uint8Array {
       return asUint8Array(
-        inflateRawSync(input, { dictionary: dict, maxOutputLength: maxOutputBytes }),
+        zlib.inflateRawSync(input, { dictionary: dict, maxOutputLength: maxOutputBytes }),
       );
     },
+    ...(typeof zstdCompressFn === "function" && typeof zstdDecompressFn === "function"
+      ? {
+          zstdCompress(input: Uint8Array, level = 3): Uint8Array {
+            const opts =
+              typeof zstdLevelKey === "number"
+                ? { params: { [zstdLevelKey]: level } }
+                : undefined;
+            return asUint8Array(zstdCompressFn(input, opts));
+          },
+          zstdDecompress(input: Uint8Array, maxOutputBytes: number): Uint8Array {
+            return asUint8Array(zstdDecompressFn(input, { maxOutputLength: maxOutputBytes }));
+          },
+          zstdCompressDict(input: Uint8Array, level: number, dict: Uint8Array): Uint8Array {
+            if (ensureNativeZstd(dict, level)) {
+              const dst = getNativeScratch(input.byteLength + 1024);
+              const n = addon!.zstdCompressDictInto!(input, dst);
+              if (n > 0) return dst.subarray(0, n);
+            }
+            const opts: Record<string, unknown> = { dictionary: dict };
+            if (typeof zstdLevelKey === "number") {
+              opts.params = { [zstdLevelKey]: level };
+            }
+            return asUint8Array(zstdCompressFn(input, opts));
+          },
+          zstdDecompressDict(
+            input: Uint8Array,
+            maxOutputBytes: number,
+            dict: Uint8Array,
+          ): Uint8Array {
+            if (ensureNativeZstd(dict, nativeZstdLevel)) {
+              try {
+                return asUint8Array(addon!.zstdDecompressDict!(input, maxOutputBytes));
+              } catch {
+                // Fall back to node:zlib on mismatch or edge-case frame
+              }
+            }
+            return asUint8Array(
+              zstdDecompressFn(input, { dictionary: dict, maxOutputLength: maxOutputBytes }),
+            );
+          },
+        }
+      : {}),
   };
 }
 
@@ -92,6 +161,9 @@ export interface Tp3NativeAddon {
     dst: Uint8Array,
     useLz4?: boolean,
   ): number;
+  zstdInitDict?(dict: Uint8Array, level?: number): boolean;
+  zstdCompressDictInto?(src: Uint8Array, dst: Uint8Array): number;
+  zstdDecompressDict?(src: Uint8Array, expectedLen: number): Buffer;
 }
 
 /** Check whether Linux `io_uring` zero-poll eventfd watching is supported on this host. */
@@ -251,6 +323,8 @@ export class Tp3UnixSocketAdapter extends EventEmitter implements Tp3UnixSocketL
   private rxWrite = 0;
   private state = 1; // WebSocket.OPEN
   private uncorkScheduled = false;
+  private pendingWrites = 0;
+  private flushWaiters: Array<(err?: Error) => void> = [];
 
   constructor(socket: Socket) {
     super();
@@ -259,12 +333,23 @@ export class Tp3UnixSocketAdapter extends EventEmitter implements Tp3UnixSocketL
     socket.on("close", () => {
       if (this.state !== 3) {
         this.state = 3;
+        this.drainFlushWaiters(new Error("Socket closed"));
         this.emit("close", 1000, Buffer.alloc(0));
       }
     });
     socket.on("error", (err: Error) => {
+      this.drainFlushWaiters(err);
       this.emit("error", err);
     });
+  }
+
+  private drainFlushWaiters(err?: Error): void {
+    if (this.flushWaiters.length === 0) return;
+    const waiters = this.flushWaiters;
+    this.flushWaiters = [];
+    for (let i = 0; i < waiters.length; i++) {
+      waiters[i]!(err);
+    }
   }
 
   get readyState(): number {
@@ -299,18 +384,24 @@ export class Tp3UnixSocketAdapter extends EventEmitter implements Tp3UnixSocketL
       return;
     }
     this.scheduleUncork();
+    this.pendingWrites += 1;
+    const done = (err?: Error | null) => {
+      this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+      cb?.(err ?? undefined);
+      if (this.pendingWrites === 0) {
+        this.drainFlushWaiters(err ?? undefined);
+      }
+    };
     if (typeof data === "string") {
       const byteLen = Buffer.byteLength(data, "utf8");
       const frame = Buffer.allocUnsafe(5 + byteLen);
       frame[0] = TP3_UNIX_FRAME_TEXT;
       frame.writeUInt32LE(byteLen >>> 0, 1);
       frame.write(data, 5, byteLen, "utf8");
-      const done = cb ? (err?: Error | null) => cb(err ?? undefined) : undefined;
       this.socket.write(frame, done);
       return;
     }
     const len = data.byteLength;
-    const done = cb ? (err?: Error | null) => cb(err ?? undefined) : undefined;
     if (len <= 8192) {
       const frame = Buffer.allocUnsafe(5 + len);
       frame[0] = TP3_UNIX_FRAME_BINARY;
@@ -331,6 +422,33 @@ export class Tp3UnixSocketAdapter extends EventEmitter implements Tp3UnixSocketL
       Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength),
       done,
     );
+  }
+
+  /**
+   * Uncork and wait until all previously queued frames have been flushed to the kernel
+   * socket before passing POSIX file descriptors over `SCM_RIGHTS`.
+   */
+  flushThenSendFds(fds: number[], tagByte = 0x53, onDone?: (ok: boolean) => void): void {
+    if (this.state !== 1 || this.socket.destroyed) {
+      onDone?.(false);
+      return;
+    }
+    if (this.uncorkScheduled) {
+      this.uncorkScheduled = false;
+      this.socket.uncork();
+    }
+    const sendNow = (err?: Error) => {
+      if (err || this.state !== 1 || this.socket.destroyed) {
+        onDone?.(false);
+        return;
+      }
+      onDone?.(sendShmFdsOverUnix(this, fds, tagByte));
+    };
+    if (this.pendingWrites === 0) {
+      sendNow();
+    } else {
+      this.flushWaiters.push(sendNow);
+    }
   }
 
   close(code = 1000, reason = ""): void {
@@ -1139,5 +1257,147 @@ export class Tp3ShmRing extends EventEmitter implements Tp3UnixSocketLike {
     if (first < len) {
       this.bytes.copy(dst, first, this.rxOffset, this.rxOffset + (len - first));
     }
+  }
+}
+
+/**
+ * Batched SQLite WAL journal sink for `TurbopaseoResumeJournal.setWalSink(...)`.
+ * Commits an entire coalesced window in one `BEGIN IMMEDIATE ... COMMIT` transaction.
+ */
+export function createSqliteJournalWalSink(
+  dbPath: string,
+): {
+  sink: (epoch: string, batch: readonly { seq: number; kind: "msg" | "bin"; msg?: unknown; bin?: Uint8Array }[]) => void;
+  close: () => void;
+} | null {
+  try {
+    const req = createRequire(import.meta.url);
+    const sqliteMod = req("node:sqlite") as {
+      DatabaseSync?: new (path: string) => {
+        exec(sql: string): void;
+        prepare(sql: string): { run(...params: unknown[]): void };
+        close(): void;
+      };
+    };
+    if (typeof sqliteMod?.DatabaseSync !== "function") return null;
+    const db = new sqliteMod.DatabaseSync(dbPath);
+    db.exec(
+      "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; " +
+        "CREATE TABLE IF NOT EXISTS tp3_journal (" +
+        "epoch TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, payload BLOB NOT NULL, " +
+        "PRIMARY KEY (epoch, seq));",
+    );
+    const insertStmt = db.prepare(
+      "INSERT OR REPLACE INTO tp3_journal (epoch, seq, kind, payload) VALUES (?, ?, ?, ?)",
+    );
+    const pruneStmt = db.prepare(
+      "DELETE FROM tp3_journal WHERE epoch = ? AND seq < ?",
+    );
+    return {
+      sink(epoch, batch) {
+        if (batch.length === 0) return;
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          let maxSeq = 0;
+          for (let i = 0; i < batch.length; i++) {
+            const entry = batch[i]!;
+            if (entry.seq > maxSeq) maxSeq = entry.seq;
+            const payload =
+              entry.kind === "bin" && entry.bin
+                ? entry.bin
+                : Buffer.from(JSON.stringify(entry.msg ?? null), "utf8");
+            insertStmt.run(epoch, entry.seq, entry.kind, payload);
+          }
+          if (maxSeq > 512) {
+            pruneStmt.run(epoch, maxSeq - 512);
+          }
+          db.exec("COMMIT");
+        } catch (err) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // Ignore rollback errors
+          }
+          throw err;
+        }
+      },
+      close() {
+        db.close();
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Hydrate the most recent `(epoch, seq, entries)` from a persisted SQLite WAL journal
+ * on cold daemon restart so TP3 clients can delta-resume without a full cold bootstrap.
+ */
+export function hydrateResumeJournalFromSqlite(dbPath: string): {
+  epoch: string;
+  seq: number;
+  entries: Array<{
+    seq: number;
+    kind: "msg" | "bin";
+    msg?: unknown;
+    bin?: Uint8Array;
+    approxBytes: number;
+  }>;
+} | null {
+  try {
+    if (!existsSync(dbPath)) return null;
+    const req = createRequire(import.meta.url);
+    const sqliteMod = req("node:sqlite") as {
+      DatabaseSync?: new (path: string) => {
+        prepare(sql: string): {
+          get(...params: unknown[]): Record<string, unknown> | undefined;
+          all(...params: unknown[]): Array<Record<string, unknown>>;
+        };
+        close(): void;
+      };
+    };
+    if (typeof sqliteMod?.DatabaseSync !== "function") return null;
+    const db = new sqliteMod.DatabaseSync(dbPath);
+    try {
+      const latest = db
+        .prepare(
+          "SELECT epoch, MAX(seq) AS max_seq FROM tp3_journal GROUP BY epoch ORDER BY max_seq DESC LIMIT 1",
+        )
+        .get();
+      if (!latest || typeof latest.epoch !== "string") return null;
+      const epoch = latest.epoch;
+      const rows = db
+        .prepare("SELECT seq, kind, payload FROM tp3_journal WHERE epoch = ? ORDER BY seq ASC")
+        .all(epoch);
+      const entries: Array<{
+        seq: number;
+        kind: "msg" | "bin";
+        msg?: unknown;
+        bin?: Uint8Array;
+        approxBytes: number;
+      }> = [];
+      let maxSeq = typeof latest.max_seq === "number" ? latest.max_seq : 0;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i]!;
+        const seq = Number(row.seq);
+        const kind = row.kind === "bin" ? "bin" : "msg";
+        const raw = row.payload as Uint8Array;
+        if (!Number.isInteger(seq) || !raw) continue;
+        if (seq > maxSeq) maxSeq = seq;
+        if (kind === "bin") {
+          const bin = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+          entries.push({ seq, kind: "bin", bin: Uint8Array.from(bin), approxBytes: bin.byteLength });
+        } else {
+          const text = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("utf8");
+          entries.push({ seq, kind: "msg", msg: JSON.parse(text), approxBytes: raw.byteLength });
+        }
+      }
+      return { epoch, seq: maxSeq, entries };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
   }
 }

@@ -21,10 +21,11 @@ import {
 } from "@getpaseo/protocol/turbopaseo";
 import {
   createNodeTpDeflateCodec,
+  createSqliteJournalWalSink,
   createTp3UnixServer,
+  hydrateResumeJournalFromSqlite,
   loadNativeTp3Addon,
   loadNativeTp3Codec,
-  sendShmFdsOverUnix,
   Tp3ShmRing,
   type Tp3UnixSocketAdapter,
 } from "@getpaseo/protocol/turbopaseo-node";
@@ -1991,9 +1992,33 @@ export class VoiceAssistantWebSocketServer {
     } catch (err) {
       this.logger.debug({ err, socketPath }, "tp3_unix_listener_init_failed");
     }
+    const walOpt = process.env.PASEO_TP3_JOURNAL_SQLITE?.trim();
+    if (walOpt && walOpt !== "0") {
+      const dbPath = walOpt === "1" ? join(this.paseoHome, "tp3-journal.db") : walOpt;
+      const hydrated = hydrateResumeJournalFromSqlite(dbPath);
+      if (hydrated) {
+        this.tpResumeJournal = new TurbopaseoResumeJournal({ epoch: hydrated.epoch });
+        this.tpResumeJournal.hydrate(hydrated.entries, hydrated.seq);
+      }
+      const wal = createSqliteJournalWalSink(dbPath);
+      if (wal) {
+        this.tp3JournalWal = wal;
+        this.tpResumeJournal.setWalSink(wal.sink);
+      }
+    }
   }
 
   private stopTp3UnixListener(): void {
+    if (this.tp3JournalWal) {
+      try {
+        this.tpResumeJournal.flushWal();
+        this.tpResumeJournal.setWalSink(undefined);
+        this.tp3JournalWal.close();
+      } catch {
+        // Ignore shutdown WAL close errors
+      }
+      this.tp3JournalWal = null;
+    }
     const srv = this.tp3UnixServer;
     const socketPath = this.tp3UnixSocketPath;
     this.tp3UnixServer = null;
@@ -2358,9 +2383,11 @@ export class VoiceAssistantWebSocketServer {
         return;
       }
       const journalSeq = tp3.lastJournalSeq > 0 ? tp3.lastJournalSeq : undefined;
+      const shm = this.tp3ShmRings.get(ws);
+      const canZeroCopyShm = Boolean(shm && shm.readyState === 1);
       let flushed;
       try {
-        flushed = tp3.coalescer.flush(tp, isImmediateFlush, journalSeq);
+        flushed = tp3.coalescer.flush(tp, isImmediateFlush, journalSeq, true, canZeroCopyShm);
       } catch (err) {
         this.logger.warn({ err }, "ws_turbopaseo_encode_failed");
         return;
@@ -2384,7 +2411,7 @@ export class VoiceAssistantWebSocketServer {
         (timer as unknown as { unref?: () => void }).unref?.();
         tp3.timer = timer;
       }
-      this.sendFrameToClient(ws, flushed.frame, flushed.frame.byteLength, () => {
+      const recordMetrics = () => {
         const msgs = flushed.messages;
         for (let i = 0; i < msgs.length; i++) {
           this.runtimeMetrics.recordOutboundMessage(
@@ -2395,7 +2422,15 @@ export class VoiceAssistantWebSocketServer {
         for (let i = 0; i < flushed.binaryCount; i++) {
           this.runtimeMetrics.recordOutboundBinaryFrame(ws.bufferedAmount);
         }
-      });
+      };
+      if (canZeroCopyShm && shm!.trySendFrame(0x02, flushed.frame)) {
+        this.tpResumeJournal.flushWal();
+        recordMetrics();
+        return;
+      }
+      this.tpResumeJournal.flushWal();
+      const outboundFrame = canZeroCopyShm ? Buffer.from(flushed.frame) : flushed.frame;
+      this.sendFrameToClient(ws, outboundFrame, outboundFrame.byteLength, recordMetrics);
       return;
     }
 
@@ -2555,6 +2590,7 @@ export class VoiceAssistantWebSocketServer {
         new TurbopaseoServerSession(this.tpDeflateCodec, negotiatedTp, {
           nativeLz4: this.tpNativeLz4,
           wanMode: isRelay,
+          zstd: hello.capabilities?.[CLIENT_CAPS.tp3Zstd] === true,
         }),
       );
       if (negotiatedTp >= 3) {
@@ -2573,9 +2609,9 @@ export class VoiceAssistantWebSocketServer {
           let shmActive = true;
           if (fdPass && unixAdapter) {
             const fds = ring.getHandoffFds();
-            // Flush server_info text frame first, then pass [memfd, s2cBell, c2sBell] via SCM_RIGHTS
-            queueMicrotask(() => {
-              if (!sendShmFdsOverUnix(unixAdapter, fds, 0x53)) {
+            // Strictly flush server_info to the kernel before sending SCM_RIGHTS fds
+            unixAdapter.flushThenSendFds(fds, 0x53, (ok) => {
+              if (!ok) {
                 this.cleanupTp3Shm(ws);
               }
             });
@@ -2642,7 +2678,8 @@ export class VoiceAssistantWebSocketServer {
   private readonly tpDeflateCodec = createNodeTpDeflateCodec();
   private readonly tpNativeLz4 = loadNativeTp3Codec();
   private readonly tpBroadcastCache = new TurbopaseoBroadcastCache(64);
-  private readonly tpResumeJournal = new TurbopaseoResumeJournal();
+  private tpResumeJournal = new TurbopaseoResumeJournal();
+  private tp3JournalWal: { close: () => void } | null = null;
   private tp3UnixServer: NetServer | null = null;
   private tp3UnixSocketPath: string | null = null;
   private readonly tp3UnixSockets = new WeakMap<WebSocketLike, Tp3UnixSocketAdapter>();
@@ -2791,8 +2828,11 @@ export class VoiceAssistantWebSocketServer {
     if (this.turbopaseoCoalescers.has(ws)) {
       this.flushTurbopaseoOutbound(ws, true);
     }
+    const tp = this.turbopaseoSessions.get(ws);
+    const wireFrame =
+      tp && tp.version >= 3 && frame.byteLength >= 320 ? tp.encodeRawBinary(frame) : frame;
     try {
-      await this.sendSocketFrame(ws, frame, frame.byteLength, true);
+      await this.sendSocketFrame(ws, wireFrame, wireFrame.byteLength, true);
       this.runtimeMetrics.recordOutboundBinaryFrame(ws.bufferedAmount);
     } catch (err) {
       this.logger.warn({ err }, "ws_send_failed");

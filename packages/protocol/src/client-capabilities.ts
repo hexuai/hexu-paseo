@@ -8,6 +8,7 @@ export const CLIENT_CAPS = {
   turbopaseoVersion: "turbopaseo_version",
   tp3Shm: "tp3_shm",
   tp3ShmFd: "tp3_shm_fd",
+  tp3Zstd: "tp3_zstd",
   helloRejection: "hello_rejection",
   // COMPAT(evolvableHelloRejection): added in v0.20.0, remove after 2027-06-03 once client floor >= v0.20.0.
   // Clients advertising this accept open hello.rejected reason/accepts/message payloads; older
