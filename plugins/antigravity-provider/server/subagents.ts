@@ -13,6 +13,7 @@ import {
   extractSystemMessageBody,
   extractUserInputText,
   fileUriToLocalPath,
+  formatSwarmSubtitle,
   genericToolStatus,
   IDLE_NOTICE_RE,
   isIdleFollowUpStep,
@@ -27,7 +28,10 @@ import {
   parseRawStep,
   parseRawToolCalls,
   parseSwarmAdded,
-  parseSwarmStatus,
+  parseSwarmKilled,
+  parseSwarmStatusSnapshot,
+  parseSwarmSwitched,
+  parseSwarmTitled,
   type RawTranscriptStep,
   type RawTranscriptToolCall,
   resolveAntigravityAppDataDir,
@@ -40,6 +44,10 @@ import {
   SWARM_BOARD_WAKE_RE,
   SWARM_MODEL_SWITCH_RE,
   type SwarmAddedRecord,
+  swarmDiskMemberState,
+  SwarmDiskStateReader,
+  type SwarmLifecycleState,
+  type SwarmMemberDiskRecord,
   trimmedString,
 } from "./subagent-transcript.js";
 import {
@@ -56,6 +64,7 @@ import {
 export { resolveAntigravityAppDataDir } from "./subagent-transcript.js";
 
 const POLL_INTERVAL_MS = 250;
+const SWARM_IDLE_POLL_INTERVAL_MS = 1_000;
 const POLL_READ_CONCURRENCY = 16;
 const UNMATCHED_INVOKE_GRACE_MS = 10_000;
 const MAX_CHILD_EMITTED_BYTES = 2 * 1024 * 1024;
@@ -80,13 +89,15 @@ interface AcpInvokeInvocation {
   toolCallId: string;
   rawName: string;
   isSwarm: boolean;
+  isBatchSwarm: boolean;
+  expectedCount: number;
   role?: string;
   typeName?: string;
   prompt?: string;
   model?: string;
   status: "running" | "completed" | "canceled" | "failed";
   error: JsonValue | null;
-  matchedChildId: string | null;
+  matchedChildIds: string[];
   finishedAt: number | null;
 }
 
@@ -123,6 +134,10 @@ interface ChildState extends TranscriptOwnerState {
   typeName?: string;
   prompt?: string;
   swarmName?: string;
+  model?: string;
+  swarmState?: SwarmLifecycleState;
+  swarmTask?: string;
+  lastPublishedSubtitle?: string;
   cwd: string;
   lifecycle: ChildLifecycle;
   turnNumber: number;
@@ -155,15 +170,39 @@ function toolSnapshotStatus(
   return "running";
 }
 
-function invokeMatchScore(candidate: InvocationDescriptor, args: InvocationDescriptor): number {
-  if (args.role && candidate.role && candidate.role !== args.role) return 0;
+function isNumberedGroupMember(memberName: string, baseName: string): boolean {
+  const prefix = `${baseName}-`;
+  if (!memberName.startsWith(prefix)) return false;
+  const suffix = memberName.slice(prefix.length);
+  return /^\d+$/.test(suffix);
+}
+
+function invokeMatchScore(
+  candidate: InvocationDescriptor,
+  args: InvocationDescriptor,
+  allowBatchPrefix = false,
+): number {
+  let roleExact = false;
+  let roleBatch = false;
+  if (args.role && candidate.role) {
+    if (candidate.role === args.role) {
+      roleExact = true;
+    } else if (allowBatchPrefix && isNumberedGroupMember(args.role, candidate.role)) {
+      roleBatch = true;
+    } else {
+      return 0;
+    }
+  }
   if (args.typeName && candidate.typeName && candidate.typeName !== args.typeName) return 0;
   if (args.prompt && candidate.prompt) {
-    if (
-      args.prompt !== candidate.prompt &&
-      !args.prompt.startsWith(candidate.prompt.slice(0, 64)) &&
-      !candidate.prompt.startsWith(args.prompt.slice(0, 64))
-    ) {
+    const candidatePrefix = candidate.prompt.slice(0, 64);
+    const argsPrefix = args.prompt.slice(0, 64);
+    const matchesPrompt =
+      args.prompt === candidate.prompt ||
+      args.prompt.startsWith(candidatePrefix) ||
+      candidate.prompt.startsWith(argsPrefix) ||
+      (allowBatchPrefix && args.prompt.includes(candidatePrefix));
+    if (!matchesPrompt) {
       return 0;
     }
   }
@@ -171,7 +210,8 @@ function invokeMatchScore(candidate: InvocationDescriptor, args: InvocationDescr
   if (args.prompt && candidate.prompt) {
     score += candidate.prompt === args.prompt ? 8 : 4;
   }
-  if (args.role && candidate.role) score += 4;
+  if (roleExact) score += 4;
+  else if (roleBatch) score += 3;
   if (args.typeName && candidate.typeName) score += 2;
   return score;
 }
@@ -224,15 +264,19 @@ function isTurnSettled(child: ChildState): boolean {
 
 class AntigravitySubagentObserver implements AcpSessionObserver {
   private readonly rootOwner: TranscriptOwnerState;
+  private readonly swarmDisk: SwarmDiskStateReader;
   private readonly children = new Map<string, ChildState>();
   private readonly childrenByParent = new Map<string, ChildState[]>();
   private readonly acpInvocations = new Map<string, AcpInvokeInvocation>();
   private readonly baseline: Promise<void> | null;
   private readonly handledTerminalCalls = new Set<string>();
+  private swarmTitle?: string;
+  private swarmPlanTasks: Record<string, string> = {};
   private inReplay: boolean;
   private suppressTranscriptWakes = false;
   private closed = false;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private pollIntervalMs: number | null = null;
   private lane: Promise<void> = Promise.resolve();
   private pollQueued = false;
   private prefetchedLines: Map<string, string[]> | null = null;
@@ -242,6 +286,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     private readonly appDataDir: string,
   ) {
     this.inReplay = context.history === "replay";
+    this.swarmDisk = new SwarmDiskStateReader(appDataDir, context.nativeSessionId);
     const rootTranscriptPath = defaultTranscriptPath(appDataDir, context.nativeSessionId);
     this.rootOwner = {
       id: context.sessionId,
@@ -274,6 +319,14 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       if (this.inReplay || toolCall.status !== "completed") return;
       if (this.handledTerminalCalls.has(toolCall.id)) return;
       if (this.handleSwarmAction(toolCall.input)) this.handledTerminalCalls.add(toolCall.id);
+      return;
+    }
+    if (
+      toolCall.name === "post_message" ||
+      toolCall.name === "swarm_wait" ||
+      toolCall.name === "read_board"
+    ) {
+      if (!this.inReplay) this.requestPollAfterActivity();
       return;
     }
     if (this.inReplay || toolCall.status !== "completed") return;
@@ -315,7 +368,11 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       });
       return;
     }
-    if (this.baseline) await this.baseline;
+    if (this.baseline) {
+      await this.baseline;
+      await this.enqueue(() => this.reconcileSwarmDiskState({ emit: true, onlyLive: true }));
+      this.syncPollingTimer();
+    }
   }
 
   async onClose(): Promise<void> {
@@ -335,16 +392,26 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       typeName: parsed?.typeName,
       prompt: parsed?.prompt,
       model: parsed?.model,
+      isBatchSwarm: false,
+      expectedCount: 1,
     });
   }
 
   private recordSwarmAdd(toolCall: AcpToolCallSnapshot): void {
     const parsed = parseSwarmInput(toolCall.input);
+    const expectedCount =
+      parsed?.tasks && parsed.tasks.length > 0
+        ? parsed.tasks.length
+        : parsed?.n && parsed.n > 1
+          ? parsed.n
+          : 1;
     this.recordSpawnInvocation(toolCall, toolCall.name ?? "swarm", true, {
       role: parsed?.name,
       typeName: "swarm",
       prompt: parsed?.brief,
       model: parsed?.model,
+      isBatchSwarm: expectedCount > 1,
+      expectedCount,
     });
   }
 
@@ -352,7 +419,14 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     toolCall: AcpToolCallSnapshot,
     rawName: string,
     isSwarm: boolean,
-    fields: { role?: string; typeName?: string; prompt?: string; model?: string },
+    fields: {
+      role?: string;
+      typeName?: string;
+      prompt?: string;
+      model?: string;
+      isBatchSwarm: boolean;
+      expectedCount: number;
+    },
   ): void {
     const existing = this.acpInvocations.get(toolCall.id);
     const status = toolSnapshotStatus(toolCall.status);
@@ -361,13 +435,15 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       toolCallId: toolCall.id,
       rawName,
       isSwarm,
+      isBatchSwarm: fields.isBatchSwarm || (existing?.isBatchSwarm ?? false),
+      expectedCount: Math.max(fields.expectedCount, existing?.expectedCount ?? 1),
       role: fields.role ?? existing?.role,
       typeName: fields.typeName ?? existing?.typeName,
       prompt: fields.prompt ?? existing?.prompt,
       model: fields.model ?? existing?.model,
       status,
       error,
-      matchedChildId: existing?.matchedChildId ?? null,
+      matchedChildIds: existing?.matchedChildIds ?? [],
       finishedAt: status === "running" ? null : (existing?.finishedAt ?? Date.now()),
     };
     this.acpInvocations.set(toolCall.id, invocation);
@@ -382,14 +458,11 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   private reconcileAcpInvocation(invocation: AcpInvokeInvocation): void {
     // A failed attempt never spawned a child, so it must not claim one created by a retry that
     // used the same role and prompt.
-    if (
-      invocation.matchedChildId === null &&
-      invocation.status !== "failed" &&
-      invocation.status !== "canceled"
-    ) {
-      const child = this.findUnlinkedChild(invocation);
-      if (child) {
-        invocation.matchedChildId = child.id;
+    if (invocation.status !== "failed" && invocation.status !== "canceled") {
+      while (invocation.matchedChildIds.length < invocation.expectedCount) {
+        const child = this.findUnlinkedChild(invocation);
+        if (!child) break;
+        invocation.matchedChildIds.push(child.id);
         child.toolCallId = invocation.toolCallId;
       }
     }
@@ -409,11 +482,15 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       ) {
         continue;
       }
-      const score = invokeMatchScore(invocation, {
-        role: child.role,
-        typeName: child.typeName,
-        prompt: child.prompt,
-      });
+      const score = invokeMatchScore(
+        invocation,
+        {
+          role: child.role,
+          typeName: child.typeName,
+          prompt: child.prompt,
+        },
+        invocation.isBatchSwarm,
+      );
       if (score > bestScore) {
         best = child;
         bestScore = score;
@@ -430,22 +507,25 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     let best: AcpInvokeInvocation | null = null;
     let bestScore = 0;
     for (const candidate of this.acpInvocations.values()) {
-      if (candidate.matchedChildId !== null) continue;
+      if (candidate.matchedChildIds.length >= candidate.expectedCount) continue;
+      if (candidate.matchedChildIds.includes(childId)) continue;
       if (candidate.isSwarm !== isSwarm) continue;
       if (candidate.status === "failed" || candidate.status === "canceled") continue;
-      const score = invokeMatchScore(candidate, args);
+      const score = invokeMatchScore(candidate, args, candidate.isBatchSwarm);
       if (score > bestScore) {
         best = candidate;
         bestScore = score;
       }
     }
-    if (best) best.matchedChildId = childId;
+    if (best) best.matchedChildIds.push(childId);
     return best;
   }
 
   private emitMatchedInvocation(invocation: AcpInvokeInvocation): void {
-    if (!invocation.matchedChildId) return;
-    const child = this.children.get(invocation.matchedChildId);
+    // Batch swarm adds link multiple children through their session.opened toolCallId rather than
+    // collapsing the parent tool call onto a single childSessionId.
+    if (invocation.isBatchSwarm || invocation.matchedChildIds.length !== 1) return;
+    const child = this.children.get(invocation.matchedChildIds[0]!);
     if (child) this.emitParentSubagentToolCall(invocation, child);
   }
 
@@ -524,9 +604,26 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       const name = parsed.name;
       this.enqueueAfterPoll(() => {
         for (const child of this.findSwarmWorkersByName(this.rootOwner, name)) {
-          this.closeChildTree(child.id);
+          this.closeChildTree(child.id, { swarmKilled: true });
         }
       });
+    } else if (parsed.action === "title" && parsed.title) {
+      const title = parsed.title;
+      this.enqueueAfterPoll(() => {
+        this.updateSwarmTitle(title);
+      });
+    } else if (parsed.action === "model") {
+      const targetName = parsed.name;
+      const model = parsed.model;
+      this.enqueueAfterPoll(() => {
+        if (targetName && model) {
+          for (const child of this.findSwarmWorkersByName(this.rootOwner, targetName)) {
+            child.model = model;
+            this.publishChildMetadataIfChanged(child);
+          }
+        }
+      });
+      this.requestPollAfterActivity();
     } else if (parsed.action === "status") {
       this.schedulePoll();
     }
@@ -534,12 +631,28 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   }
 
   private findSwarmWorkersByName(owner: TranscriptOwnerState, name: string): ChildState[] {
-    const direct = (this.childrenByParent.get(owner.id) ?? []).filter(
+    const scope =
+      owner.id === this.rootOwner.id
+        ? [...this.children.values()].filter((child) => child.swarmName !== undefined && isOpenChild(child))
+        : (this.childrenByParent.get(owner.id) ?? []).filter(
+            (child) => child.swarmName !== undefined && isOpenChild(child),
+          );
+    if (name === "all") return scope;
+    const directExact = (this.childrenByParent.get(owner.id) ?? []).filter(
       (child) => child.swarmName === name && isOpenChild(child),
     );
-    if (direct.length > 0 || owner.id !== this.rootOwner.id) return direct;
-    return [...this.children.values()].filter(
-      (child) => child.swarmName === name && isOpenChild(child),
+    if (directExact.length > 0) return directExact;
+    const anyExact = scope.filter((child) => child.swarmName === name);
+    if (anyExact.length > 0) return anyExact;
+    const directGroup = (this.childrenByParent.get(owner.id) ?? []).filter(
+      (child) =>
+        child.swarmName !== undefined &&
+        isNumberedGroupMember(child.swarmName, name) &&
+        isOpenChild(child),
+    );
+    if (directGroup.length > 0 || owner.id !== this.rootOwner.id) return directGroup;
+    return scope.filter(
+      (child) => child.swarmName !== undefined && isNumberedGroupMember(child.swarmName, name),
     );
   }
 
@@ -585,14 +698,25 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     );
     const hasPendingInvoke = [...this.acpInvocations.values()].some(
       (inv) =>
-        inv.matchedChildId === null &&
+        inv.matchedChildIds.length < inv.expectedCount &&
         (inv.finishedAt === null || now - inv.finishedAt < UNMATCHED_INVOKE_GRACE_MS),
     );
-    if (hasRunningChild || hasPendingInvoke) {
-      if (!this.pollTimer) {
+    const hasOpenSwarmWorker = [...this.children.values()].some(
+      (child) => child.swarmName !== undefined && isOpenChild(child),
+    );
+    const desiredInterval =
+      hasRunningChild || hasPendingInvoke
+        ? POLL_INTERVAL_MS
+        : hasOpenSwarmWorker
+          ? SWARM_IDLE_POLL_INTERVAL_MS
+          : null;
+    if (desiredInterval !== null) {
+      if (this.pollIntervalMs !== desiredInterval) {
+        this.stopPollingTimer();
+        this.pollIntervalMs = desiredInterval;
         this.pollTimer = setInterval(() => {
           this.schedulePoll();
-        }, POLL_INTERVAL_MS);
+        }, desiredInterval);
         this.pollTimer.unref?.();
       }
     } else {
@@ -605,6 +729,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.pollIntervalMs = null;
   }
 
   private async seedBaseline(): Promise<void> {
@@ -631,7 +756,12 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   private async pollAll(finalizeReplay: boolean): Promise<void> {
     let progressed = true;
     while (progressed && !this.closed) {
-      progressed = await this.pollOwnersOnce();
+      const diskProgressed = await this.reconcileSwarmDiskState({
+        emit: true,
+        onlyLive: false,
+      });
+      const linesProgressed = await this.pollOwnersOnce();
+      progressed = diskProgressed || linesProgressed;
     }
 
     // Drain any children whose parent received a turn-completion signal after their last read.
@@ -1063,13 +1193,14 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       }
     }
     if (pending?.isSwarmAdd && status === "completed") {
-      const added = parseSwarmAdded(rawContent);
-      if (added) {
-        if (
-          !this.handleDiscoveredSwarmWorker(owner, pending, added, { emit, timestamp }) &&
-          childOwner &&
-          emit
-        ) {
+      const addedList = parseSwarmAdded(rawContent);
+      if (addedList.length > 0) {
+        const expanded = this.handleDiscoveredSwarmWorkers(owner, pending, addedList, {
+          emit,
+          timestamp,
+        });
+        if (!expanded && childOwner && emit) {
+          const names = addedList.map((entry) => entry.name ?? entry.conversationId).join(", ");
           this.emitChildItem(
             childOwner,
             buildToolCallItem({
@@ -1079,7 +1210,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
               detail: {
                 type: "plain_text",
                 label: pending.name,
-                text: `Swarm worker ${added.name ?? added.conversationId} was not expanded`,
+                text: `Swarm worker ${names} was not expanded`,
               },
             }),
             timestamp,
@@ -1123,25 +1254,74 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     listTimestamp: number | null,
   ): Promise<void> {
     const parsed = parseSwarmInput(args);
-    if (parsed?.action === "kill" && parsed.name) {
-      for (const target of this.findSwarmWorkersByName(owner, parsed.name)) {
-        if (emit) await this.drainChildTree(target);
-        this.closeChildTree(target.id);
+    if (parsed?.action === "kill") {
+      const names = parseSwarmKilled(rawContent) ?? (parsed.name ? [parsed.name] : []);
+      for (const name of names) {
+        for (const target of this.findSwarmWorkersByName(owner, name)) {
+          if (emit) await this.drainChildTree(target);
+          this.closeChildTree(target.id, { swarmKilled: true });
+        }
+      }
+    } else if (parsed?.action === "title") {
+      const title = parseSwarmTitled(rawContent) ?? parsed.title;
+      if (title) this.updateSwarmTitle(title);
+    } else if (parsed?.action === "model") {
+      const switched = parseSwarmSwitched(rawContent);
+      const model = switched?.model ?? parsed.model;
+      const names =
+        switched && switched.names.length > 0
+          ? switched.names
+          : parsed.name
+            ? [parsed.name]
+            : [];
+      if (model && names.length > 0) {
+        for (const name of names) {
+          for (const target of this.findSwarmWorkersByName(owner, name)) {
+            target.model = model;
+            if (emit) this.publishChildMetadataIfChanged(target);
+          }
+        }
       }
     } else if (parsed?.action === "status") {
-      const members = parseSwarmStatus(rawContent);
-      if (!members) return;
-      for (const member of members) {
+      const snapshot = parseSwarmStatusSnapshot(rawContent);
+      if (!snapshot) return;
+      if (snapshot.title) this.updateSwarmTitle(snapshot.title);
+      for (const member of snapshot.members) {
         if (member.role === "coordinator") continue;
         const targets = this.findSwarmWorkersByName(owner, member.name);
+        const memberModel = trimmedString(member.model_display_name ?? member.model);
+        for (const target of targets) {
+          if (memberModel) target.model = memberModel;
+        }
         if (member.killed || member.state === "killed") {
           for (const target of targets) {
             if (emit) await this.drainChildTree(target);
-            this.closeChildTree(target.id);
+            this.closeChildTree(target.id, { swarmKilled: true });
           }
-        } else if (emit && (member.state === "waiting" || member.state === "stopped")) {
+        } else if (emit && member.state === "stopped") {
           for (const target of targets) {
+            target.swarmState = "stopped";
             await this.settleIdleChild(target.id, true, listTimestamp);
+            this.publishChildMetadataIfChanged(target);
+          }
+        } else if (emit && member.state === "waiting") {
+          for (const target of targets) {
+            target.swarmState = "waiting";
+            await this.settleIdleChild(target.id, true, listTimestamp);
+            this.publishChildMetadataIfChanged(target);
+          }
+        } else if (emit && member.state === "working") {
+          for (const target of targets) {
+            target.swarmState = "working";
+            if (target.lifecycle.phase === "idle") {
+              this.startChildTurn(target, listTimestamp);
+            } else {
+              this.publishChildMetadataIfChanged(target);
+            }
+          }
+        } else if (emit) {
+          for (const target of targets) {
+            this.publishChildMetadataIfChanged(target);
           }
         }
       }
@@ -1292,25 +1472,278 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     );
   }
 
-  private handleDiscoveredSwarmWorker(
+  private handleDiscoveredSwarmWorkers(
     owner: TranscriptOwnerState,
     pending: PendingTranscriptToolCall,
-    added: SwarmAddedRecord,
+    addedList: readonly SwarmAddedRecord[],
     options: { emit: boolean; timestamp?: string },
   ): boolean {
     const swarmInput = parseSwarmInput(pending.args);
-    const swarmName = added.name ?? swarmInput?.name;
-    return this.registerDiscoveredChild(
-      owner,
-      pending,
+    let anyRegistered = false;
+    for (let i = 0; i < addedList.length; i += 1) {
+      const added = addedList[i]!;
+      const fallbackName =
+        addedList.length > 1 && swarmInput?.name
+          ? `${swarmInput.name}-${i + 1}`
+          : swarmInput?.name;
+      const swarmName = added.name ?? fallbackName;
+      const sliceTask = swarmInput?.tasks?.[i];
+      const prompt =
+        sliceTask && swarmInput?.brief
+          ? `${sliceTask}\n\n${swarmInput.brief}`
+          : (sliceTask ?? swarmInput?.brief);
+      const registered = this.registerDiscoveredChild(
+        owner,
+        pending,
+        {
+          childId: added.conversationId,
+          role: swarmName,
+          typeName: "swarm",
+          prompt,
+          cwd: added.workspace ?? null,
+          swarmName,
+          model: added.model ?? swarmInput?.model,
+          swarmState: "working",
+          isSwarm: true,
+        },
+        options,
+      );
+      if (registered) anyRegistered = true;
+    }
+    return anyRegistered;
+  }
+
+  private orderDiskMembers(members: readonly SwarmMemberDiskRecord[]): SwarmMemberDiskRecord[] {
+    const workers = members.filter(
+      (member) =>
+        member.role !== "coordinator" && member.conversationId !== this.context.nativeSessionId,
+    );
+    const byName = new Map(workers.map((member) => [member.name, member]));
+    const ordered: SwarmMemberDiskRecord[] = [];
+    const visited = new Set<string>();
+    const visit = (member: SwarmMemberDiskRecord) => {
+      if (visited.has(member.name)) return;
+      visited.add(member.name);
+      if (member.addedBy && member.addedBy !== "coordinator") {
+        const parent = byName.get(member.addedBy);
+        if (parent) visit(parent);
+      }
+      ordered.push(member);
+    };
+    for (const worker of workers) visit(worker);
+    return ordered;
+  }
+
+  private findDiskOwner(addedBy: string | undefined): TranscriptOwnerState {
+    if (addedBy && addedBy !== "coordinator") {
+      const parent = [...this.children.values()].find(
+        (child) => child.swarmName === addedBy && isOpenChild(child),
+      );
+      if (parent) return parent;
+    }
+    return this.rootOwner;
+  }
+
+  private async reconcileSwarmDiskState(options: {
+    emit: boolean;
+    onlyLive: boolean;
+  }): Promise<boolean> {
+    const [membersSnap, planSnap] = await Promise.all([
+      this.swarmDisk.readMembersIfChanged(),
+      this.swarmDisk.readPlanIfChanged(),
+    ]);
+    let progressed = false;
+    if (planSnap) {
+      this.swarmPlanTasks = planSnap.tasks;
+      for (const child of this.children.values()) {
+        if (!child.swarmName) continue;
+        const task = planSnap.tasks[child.swarmName];
+        if (task && child.swarmTask !== task) {
+          child.swarmTask = task;
+          if (!child.prompt) {
+            child.prompt = task;
+            if (options.emit && isOpenChild(child)) {
+              this.emitEvent({
+                type: "session.updated",
+                sessionId: child.id,
+                description: task,
+              });
+            }
+          }
+        }
+      }
+    }
+    if (!membersSnap) return progressed;
+    if (membersSnap.title) this.updateSwarmTitle(membersSnap.title);
+
+    for (const member of this.orderDiskMembers(membersSnap.members)) {
+      if (this.closed) break;
+      const diskState = swarmDiskMemberState(member);
+      const existing = this.children.get(member.conversationId);
+      if (!existing) {
+        if (options.onlyLive && diskState === "killed") continue;
+        const owner = this.findDiskOwner(member.addedBy);
+        const task = this.swarmPlanTasks[member.name];
+        const syntheticPending: PendingTranscriptToolCall = {
+          callId: `${owner.id}:swarm:${member.name}`,
+          name: "swarm",
+          args: { action: "add", name: member.name },
+          isInvokeSubagent: false,
+          isSwarmAdd: true,
+          todoItem: null,
+          emittedRunning: false,
+        };
+        const registered = this.registerDiscoveredChild(
+          owner,
+          syntheticPending,
+          {
+            childId: member.conversationId,
+            role: member.name,
+            typeName: "swarm",
+            prompt: task,
+            cwd: member.workspace ?? null,
+            swarmName: member.name,
+            model: member.model,
+            swarmState: diskState,
+            swarmTask: task,
+            isSwarm: true,
+            startTurn: diskState === "working",
+          },
+          { emit: options.emit },
+        );
+        if (registered) {
+          progressed = true;
+          const created = this.children.get(member.conversationId);
+          if (created && options.emit) {
+            if (diskState === "killed") {
+              await this.drainChildTree(created);
+              this.closeChildTree(created.id, { swarmKilled: true });
+            } else if (diskState === "waiting" || diskState === "stopped") {
+              await this.drainChildTranscript(created);
+              // Opening a child marks it running in the host; settle it if disk shows waiting/stopped.
+              this.emitEvent({
+                type: "session.turn",
+                sessionId: created.id,
+                turnId: `${created.id}:turn:${created.turnNumber}`,
+                state: "completed",
+              });
+              this.publishChildMetadataIfChanged(created);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (member.model && existing.model !== member.model) {
+        // Keep a richer display name if we already have one and disk only carries the raw slug.
+        const looksLikeDisplayName =
+          existing.model !== undefined && existing.model.includes(" ") && !member.model.includes(" ");
+        if (!looksLikeDisplayName) {
+          existing.model = member.model;
+        }
+      }
+      if (member.workspace && existing.cwd !== member.workspace) {
+        existing.cwd = member.workspace;
+      }
+      const task = this.swarmPlanTasks[member.name];
+      if (task) existing.swarmTask = task;
+
+      if (!options.emit) continue;
+      if (existing.lifecycle.phase === "hidden") {
+        if (options.onlyLive && diskState === "killed") continue;
+        this.openChildAncestors(existing);
+        existing.swarmState = diskState;
+        if (!this.openChild(existing)) continue;
+        progressed = true;
+        if (diskState === "working") {
+          this.startChildTurn(existing);
+        } else if (diskState === "killed") {
+          await this.drainChildTree(existing);
+          this.closeChildTree(existing.id, { swarmKilled: true });
+        } else {
+          this.emitEvent({
+            type: "session.turn",
+            sessionId: existing.id,
+            turnId: `${existing.id}:turn:${existing.turnNumber}`,
+            state: "completed",
+          });
+          this.publishChildMetadataIfChanged(existing);
+        }
+        continue;
+      }
+      if (!isOpenChild(existing)) continue;
+
+      if (diskState === "killed") {
+        await this.drainChildTree(existing);
+        this.closeChildTree(existing.id, { swarmKilled: true });
+        progressed = true;
+      } else if (diskState === "working") {
+        existing.swarmState = "working";
+        if (existing.lifecycle.phase === "idle") {
+          this.startChildTurn(existing);
+          progressed = true;
+        } else {
+          this.publishChildMetadataIfChanged(existing);
+        }
+      } else {
+        existing.swarmState = diskState;
+        if (existing.lifecycle.phase === "running") {
+          await this.drainChildTranscript(existing);
+          if (existing.lifecycle.phase === "running" && !hasPendingToolCalls(existing)) {
+            this.finishChildTurn(
+              existing,
+              plannerTerminalState(existing.lifecycle.lastPlannerStatus),
+              existing.lifecycle.lastError,
+            );
+            progressed = true;
+          }
+        }
+        this.publishChildMetadataIfChanged(existing);
+      }
+    }
+    return progressed;
+  }
+
+  private updateSwarmTitle(title: string): void {
+    const clean = title.trim();
+    if (!clean || this.swarmTitle === clean) return;
+    this.swarmTitle = clean;
+    for (const child of this.children.values()) {
+      if (child.swarmName !== undefined && isOpenChild(child)) {
+        this.publishChildMetadataIfChanged(child);
+      }
+    }
+  }
+
+  private computeChildSubtitle(child: ChildState): string | undefined {
+    if (child.swarmName === undefined) return undefined;
+    const state: SwarmLifecycleState =
+      child.swarmState ??
+      (child.lifecycle.phase === "running"
+        ? "working"
+        : child.lifecycle.phase === "closed"
+          ? "killed"
+          : "waiting");
+    return formatSwarmSubtitle({
+      state,
+      model: child.model,
+      swarmTitle: this.swarmTitle,
+    });
+  }
+
+  private publishChildMetadataIfChanged(
+    child: ChildState,
+    options?: { allowClosed?: boolean },
+  ): void {
+    if ((this.closed && !options?.allowClosed) || !isOpenChild(child)) return;
+    const subtitle = this.computeChildSubtitle(child);
+    if (!subtitle || subtitle === child.lastPublishedSubtitle) return;
+    child.lastPublishedSubtitle = subtitle;
+    this.emitEvent(
       {
-        childId: added.conversationId,
-        role: swarmName,
-        typeName: "swarm",
-        prompt: swarmInput?.brief,
-        cwd: added.workspace ?? null,
-        swarmName,
-        isSwarm: true,
+        type: "session.updated",
+        sessionId: child.id,
+        subtitle,
       },
       options,
     );
@@ -1327,7 +1760,11 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       cwd: string | null;
       logAbsoluteUri?: string;
       swarmName?: string;
+      model?: string;
+      swarmState?: SwarmLifecycleState;
+      swarmTask?: string;
       isSwarm: boolean;
+      startTurn?: boolean;
     },
     options: { emit: boolean; timestamp?: string },
   ): boolean {
@@ -1355,6 +1792,9 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       cwd: spec.cwd,
       logAbsoluteUri: spec.logAbsoluteUri,
       swarmName: spec.swarmName,
+      model: spec.model,
+      swarmState: spec.swarmState,
+      swarmTask: spec.swarmTask,
       matchedInvocation,
       toolCallId: matchedInvocation?.toolCallId ?? (isRootOwner ? null : pending.callId),
     });
@@ -1365,9 +1805,11 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
 
     if (!options.emit) return true;
     this.openChild(child);
-    this.startChildTurn(child);
+    if (spec.startTurn !== false) {
+      this.startChildTurn(child);
+    }
     if (matchedInvocation) {
-      this.emitParentSubagentToolCall(matchedInvocation, child);
+      this.emitMatchedInvocation(matchedInvocation);
       return true;
     }
     this.announceNestedChild(owner, pending, child, options.timestamp);
@@ -1383,6 +1825,9 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     cwd: string | null;
     logAbsoluteUri?: string;
     swarmName?: string;
+    model?: string;
+    swarmState?: SwarmLifecycleState;
+    swarmTask?: string;
     matchedInvocation: AcpInvokeInvocation | null;
     toolCallId: string | null;
   }): ChildState {
@@ -1395,6 +1840,9 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       cwd,
       logAbsoluteUri,
       swarmName,
+      model,
+      swarmState,
+      swarmTask,
       matchedInvocation,
       toolCallId,
     } = params;
@@ -1403,14 +1851,18 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
         ? this.context.cwd
         : (this.children.get(owner.id)?.cwd ?? this.context.cwd);
     const transcriptPath = resolveChildTranscriptPath(this.appDataDir, childId, logAbsoluteUri);
+    const resolvedTask = swarmTask ?? (swarmName ? this.swarmPlanTasks[swarmName] : undefined);
     return {
       id: childId,
       parentId: owner.id,
       toolCallId,
       role: role ?? matchedInvocation?.role,
       typeName: typeName ?? matchedInvocation?.typeName,
-      prompt: prompt ?? matchedInvocation?.prompt,
+      prompt: prompt ?? matchedInvocation?.prompt ?? resolvedTask,
       swarmName,
+      model: model ?? matchedInvocation?.model,
+      swarmState: swarmState ?? (swarmName !== undefined ? "working" : undefined),
+      swarmTask: resolvedTask,
       cwd: cwd ?? parentCwd,
       transcriptPath,
       reader: new JsonlFileReader(transcriptPath),
@@ -1482,6 +1934,8 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     if (!this.isOpenOwner(child.parentId)) return false;
     child.lifecycle = { phase: "idle" };
     const title = child.role ?? child.typeName;
+    const subtitle = this.computeChildSubtitle(child);
+    child.lastPublishedSubtitle = subtitle;
     this.emitEvent({
       type: "session.opened",
       sessionId: child.id,
@@ -1490,6 +1944,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       capabilities: canHaveSubagents(child) ? ["session.subsession"] : [],
       restoration: "parent",
       ...(title ? { title } : {}),
+      ...(subtitle ? { subtitle } : {}),
       ...(child.prompt ? { description: child.prompt } : {}),
       cwd: child.cwd,
     });
@@ -1507,6 +1962,10 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       lastPlannerHadToolCalls: false,
       parentReceivedMessage: false,
     };
+    if (child.swarmName !== undefined) {
+      child.swarmState = "working";
+      this.publishChildMetadataIfChanged(child);
+    }
     this.emitEvent({
       type: "session.turn",
       sessionId: child.id,
@@ -1524,6 +1983,14 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     if (child.lifecycle.phase !== "running" || (this.closed && !options?.allowClosed)) return;
     child.lifecycle = { phase: "idle" };
     child.lifecycleRevision += 1;
+    if (
+      child.swarmName !== undefined &&
+      child.swarmState !== "killed" &&
+      child.swarmState !== "stopped"
+    ) {
+      child.swarmState = "waiting";
+      this.publishChildMetadataIfChanged(child, options);
+    }
     const turnId = `${child.id}:turn:${child.turnNumber}`;
     const event: AcpSessionObserverEvent =
       state === "failed"
@@ -1538,11 +2005,18 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     this.emitEvent(event, options);
   }
 
-  private closeChildTree(childId: string, options?: { allowClosed?: boolean }): void {
+  private closeChildTree(
+    childId: string,
+    options?: { allowClosed?: boolean; swarmKilled?: boolean },
+  ): void {
     const child = this.children.get(childId);
     if (!child || child.lifecycle.phase === "closed") return;
     this.closeChildren(childId, options);
     if (isOpenChild(child)) {
+      if (child.swarmName !== undefined && options?.swarmKilled && !options.allowClosed) {
+        child.swarmState = "killed";
+        this.publishChildMetadataIfChanged(child, options);
+      }
       if (child.lifecycle.phase === "running") {
         this.finishChildTurn(child, "canceled", undefined, options);
       }
@@ -1553,7 +2027,10 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     child.lifecycle = { phase: "closed" };
   }
 
-  private closeChildren(parentId: string, options?: { allowClosed?: boolean }): void {
+  private closeChildren(
+    parentId: string,
+    options?: { allowClosed?: boolean; swarmKilled?: boolean },
+  ): void {
     for (const child of this.childrenByParent.get(parentId) ?? []) {
       this.closeChildTree(child.id, options);
     }

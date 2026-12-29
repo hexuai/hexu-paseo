@@ -2151,6 +2151,7 @@ class PluginAgentSession implements AgentSession, HostedAgentSession {
         parentSubagentId,
         toolCallId: opened.toolCallId ?? null,
         title: opened.title ?? null,
+        subtitle: opened.subtitle ?? null,
         description: opened.description ?? null,
         status: "running",
         cwd: opened.cwd,
@@ -2425,6 +2426,21 @@ class PluginAgentSession implements AgentSession, HostedAgentSession {
           event: { type: "timeline", id: childId, item, timestamp: event.timestamp },
         });
       }
+      return;
+    }
+    if (event.type === "session.updated") {
+      this.publish({
+        type: "provider_subagent",
+        provider: this.provider,
+        event: {
+          type: "upsert",
+          id: childId,
+          ...(event.title !== undefined ? { title: event.title } : {}),
+          ...(event.subtitle !== undefined ? { subtitle: event.subtitle } : {}),
+          ...(event.description !== undefined ? { description: event.description } : {}),
+          ...(event.cwd !== undefined ? { cwd: event.cwd } : {}),
+        },
+      });
       return;
     }
     if (event.type === "session.turn") {
