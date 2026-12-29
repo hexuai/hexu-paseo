@@ -151,6 +151,20 @@ const roots: Array<ReturnType<typeof createRoot>> = [];
 const containers: HTMLElement[] = [];
 const daemonClient = {} as DaemonClient;
 
+const savedSpeedItem = {
+  ...timelineItem,
+  pluginId: "turn-speed",
+  itemKind: "turn-speed",
+  data: { tokensPerSecond: 8.3, outputTokens: 19 },
+};
+
+const emptySuggestionItem = {
+  ...timelineItem,
+  pluginId: "next-input",
+  itemKind: "next-input",
+  data: { agentId: "agent-1", token: "t", status: "idle", text: "" },
+};
+
 beforeEach(() => {
   vi.stubGlobal("React", React);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -211,23 +225,11 @@ describe("PluginTimelineItemView", () => {
     containers.push(container);
     const root = createRoot(container);
     roots.push(root);
-    const speed = {
-      ...timelineItem,
-      pluginId: "turn-speed",
-      itemKind: "turn-speed",
-      data: { tokensPerSecond: 8.3, outputTokens: 19 },
-    };
-    const suggestion = {
-      ...timelineItem,
-      pluginId: "next-input",
-      itemKind: "next-input",
-      data: { agentId: "agent-1", token: "t", status: "idle", text: "" },
-    };
     await act(async () =>
       root.render(
         <>
-          <PluginTimelineItemView serverId="host-1" agentId="agent-1" item={speed} />
-          <PluginTimelineItemView serverId="host-1" agentId="agent-1" item={suggestion} />
+          <PluginTimelineItemView serverId="host-1" agentId="agent-1" item={savedSpeedItem} />
+          <PluginTimelineItemView serverId="host-1" agentId="agent-1" item={emptySuggestionItem} />
         </>,
       ),
     );
