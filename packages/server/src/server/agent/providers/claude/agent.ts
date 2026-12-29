@@ -672,6 +672,8 @@ interface ProcessTakeover {
 }
 
 const PROCESS_TAKEOVER_TIMEOUT_MS = 30_000;
+// Reload, import and rewind replay the history right after a resume. Other resumes never read it.
+const UNREAD_HISTORY_RETENTION_MS = 60_000;
 
 interface ClaudeCatalogAccess {
   resolveCapabilities: (modelId: string | null | undefined) => ClaudeModelCapabilities;
@@ -2979,6 +2981,8 @@ class ClaudeAgentSession implements AgentSession {
     { type: "provider_subagent" }
   >[] = [];
   private historyPending = false;
+  private historyReleaseTimer: NodeJS.Timeout | null = null;
+  private historyReleased = false;
   // Clears back to null when a transcript read fails so a retry re-reads from disk.
   private historyReady: Promise<void> | null = null;
   private historySessionId: string | null = null;
@@ -3352,6 +3356,11 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   async *streamHistory(): AsyncGenerator<AgentStreamEvent> {
+    // Reading the transcript again resets state that a running query relies on.
+    if (this.historyReleased && !this.query && !this.queryStart) {
+      this.resetPersistedHistoryReplayState();
+      this.historyReady = null;
+    }
     await this.ensureHistoryReady();
     if (
       !this.historyPending ||
@@ -3361,9 +3370,7 @@ class ClaudeAgentSession implements AgentSession {
     }
     const history = this.persistedHistory;
     const providerSubagentEvents = this.persistedProviderSubagentEvents;
-    this.persistedHistory = [];
-    this.persistedProviderSubagentEvents = [];
-    this.historyPending = false;
+    this.releasePersistedHistory();
     let replayed = 0;
     for (const entry of history) {
       if (++replayed % 32 === 0) await setImmediate();
@@ -3835,6 +3842,7 @@ class ClaudeAgentSession implements AgentSession {
     );
     this.closed = true;
     await this.historyReady?.catch(() => {});
+    this.releasePersistedHistory();
     this.rejectAllPendingPermissions(new Error("Claude session closed"));
     // AgentManager settles the run after runtime release. Preserve cleanup records
     // without reporting this closure as an explicit turn cancellation.
@@ -4170,9 +4178,7 @@ class ClaudeAgentSession implements AgentSession {
       this.persistence = null;
       this.cachedRuntimeInfo = null;
       this.queryRestartNeeded = true;
-      this.persistedHistory = [];
-      this.persistedProviderSubagentEvents = [];
-      this.historyPending = false;
+      this.releasePersistedHistory();
       this.userMessageIds = [];
       this.emittedUserMessageIds.clear();
       this.rewindTurnAnchors.length = 0;
@@ -4222,9 +4228,8 @@ class ClaudeAgentSession implements AgentSession {
     this.persistence = null;
     this.cachedRuntimeInfo = null;
     this.queryRestartNeeded = true;
-    this.persistedHistory = [];
-    this.persistedProviderSubagentEvents = [];
-    this.historyPending = false;
+    this.releasePersistedHistory();
+    this.historyReleased = false;
     this.userMessageIds = [];
     this.emittedUserMessageIds.clear();
     this.rewindTurnAnchors.length = 0;
@@ -5850,9 +5855,7 @@ class ClaudeAgentSession implements AgentSession {
       this.detachQuery();
     }
     this.persistence = null;
-    this.persistedHistory = [];
-    this.persistedProviderSubagentEvents = [];
-    this.historyPending = false;
+    this.releasePersistedHistory();
     this.cachedRuntimeInfo = null;
     this.queryRestartNeeded = false;
     return true;
@@ -6895,8 +6898,29 @@ class ClaudeAgentSession implements AgentSession {
     return this.historyReady;
   }
 
+  private releasePersistedHistory(): void {
+    if (this.historyReleaseTimer) clearTimeout(this.historyReleaseTimer);
+    this.historyReleaseTimer = null;
+    this.persistedHistory = [];
+    this.persistedProviderSubagentEvents = [];
+    this.historyPending = false;
+  }
+
+  /** A transcript can hold tens of megabytes, which an unread copy would keep until the session closes. */
+  private scheduleHistoryRelease(): void {
+    if (this.historyReleaseTimer) clearTimeout(this.historyReleaseTimer);
+    this.historyReleaseTimer = null;
+    if (!this.historyPending || this.closed) return;
+    this.historyReleaseTimer = setTimeout(() => {
+      this.releasePersistedHistory();
+      this.historyReleased = true;
+    }, UNREAD_HISTORY_RETENTION_MS);
+    this.historyReleaseTimer.unref();
+  }
+
   private async loadPersistedHistory(sessionId: string): Promise<void> {
     let historyPath: string | null = null;
+    this.historyReleased = false;
     this.replayingHistory = true;
     try {
       this.taskState.reset();
@@ -6929,6 +6953,7 @@ class ClaudeAgentSession implements AgentSession {
           this.historyPending = true;
         }
       });
+      this.scheduleHistoryRelease();
     } catch (error) {
       this.resetPersistedHistoryReplayState();
       if (historyPath && isMissingTranscriptError({ error, historyPath })) {
@@ -6949,9 +6974,7 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   private resetPersistedHistoryReplayState(): void {
-    this.persistedHistory = [];
-    this.persistedProviderSubagentEvents = [];
-    this.historyPending = false;
+    this.releasePersistedHistory();
     this.userMessageIds = [];
     this.rewindTurnAnchors.length = 0;
     this.taskState.reset();
