@@ -8,7 +8,7 @@ import {
 } from "@getpaseo/protocol/notification-preferences";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import { SessionDelivery } from "./session/owned-subscriptions/index.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Server as HTTPServer } from "http";
 import type pino from "pino";
 import type { AgentManager } from "./agent/agent-manager.js";
@@ -485,6 +485,61 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  describe("permission requests", () => {
+    const request = {
+      id: "request-1",
+      provider: "claude",
+      name: "Bash",
+      kind: "tool",
+      title: "ls",
+    };
+
+    async function broadcastRequest() {
+      const pendingPermissions = new Map([[request.id, request]]);
+      const { server, pushNotifications } = createServer({
+        getAgent: vi.fn(() => ({ workspaceId: WORKSPACE_ID, pendingPermissions })),
+      });
+      const client = connectClient(server, null);
+      await asInternals<WebSocketServerInternals>(server).broadcastAgentAttention({
+        agentId: "agent-1",
+        provider: "claude",
+        reason: "permission",
+        attentionTimestamp: null,
+      });
+      return { pendingPermissions, pushNotifications, client };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("does not push a request that was answered right away, and still tells clients", async () => {
+      const { pendingPermissions, pushNotifications, client } = await broadcastRequest();
+      expect(readAttentionRequiredMessage(client).notification.body).toBe("ls");
+
+      pendingPermissions.delete(request.id);
+      // The agent already asks for something else, which has its own push.
+      pendingPermissions.set("request-2", { ...request, id: "request-2" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(pushNotifications.sent).toEqual([]);
+    });
+
+    it("pushes a request that stays unanswered", async () => {
+      const { pushNotifications } = await broadcastRequest();
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(pushNotifications.sent).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pushNotifications.sent).toMatchObject([
+        { title: "Agent needs permission", body: "ls" },
+      ]);
+    });
+  });
+
   it("notifies once while an agent's finish stays unread", async () => {
     const { server, pushNotifications } = createServer();
     const broadcast = (attentionTimestamp: Date) =>

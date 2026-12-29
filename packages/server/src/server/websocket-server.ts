@@ -662,6 +662,8 @@ const WS_CLOSE_INCOMPATIBLE_PROTOCOL = 4003;
 const WS_CLOSE_SERVER_SHUTDOWN = 1001;
 const WS_PROTOCOL_VERSION = 1;
 const WS_RUNTIME_METRICS_FLUSH_MS = 30_000;
+/** Clients and plugins that approve requests by themselves answer within this time. */
+const PERMISSION_PUSH_DELAY_MS = 5_000;
 const OWNER_SESSION_ADMISSION: SessionAdmission = {
   principalId: "owner",
   permissions: OWNER_PERMISSIONS,
@@ -3908,6 +3910,8 @@ export class VoiceAssistantWebSocketServer {
     if (!agent?.workspaceId) {
       return;
     }
+    // Read before the first wait: the request may be answered during it.
+    const permissionRequest = findLatestPermissionRequest(agent.pendingPermissions);
     const clientEntries: Array<{
       ws: WebSocketLike;
       state: ClientPresenceState;
@@ -3942,7 +3946,7 @@ export class VoiceAssistantWebSocketServer {
       workspaceId: agent.workspaceId,
       agentId: params.agentId,
       assistantMessage,
-      permissionRequest: findLatestPermissionRequest(agent.pendingPermissions),
+      permissionRequest,
     });
 
     const plan = this.planOncePerUnreadFinish(
@@ -3956,11 +3960,9 @@ export class VoiceAssistantWebSocketServer {
     );
 
     if (plan.shouldPush) {
-      void this.pushNotificationSender
-        .send(notification, { kind: "agent", reason: params.reason })
-        .catch((err) => {
-          this.logger.warn({ err, agentId: params.agentId }, "Failed to send push notification");
-        });
+      void this.pushAgentAttention(params, notification, permissionRequest).catch((err) => {
+        this.logger.warn({ err, agentId: params.agentId }, "Failed to send push notification");
+      });
     }
 
     for (const { ws } of clientEntries) {
@@ -4004,6 +4006,22 @@ export class VoiceAssistantWebSocketServer {
         this.sessions.get(ws)!.session.publishToSource(ws, message.message);
       else this.sendToClient(ws, message);
     }
+  }
+
+  /** Pushes a permission request only if it stays unanswered. */
+  private async pushAgentAttention(
+    { agentId, reason }: AgentAttentionEvent,
+    notification: ReturnType<typeof buildAgentAttentionNotificationPayload>,
+    permissionRequest: ReturnType<typeof findLatestPermissionRequest>,
+  ): Promise<void> {
+    if (reason === "permission" && permissionRequest) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, PERMISSION_PUSH_DELAY_MS).unref();
+      });
+      const pending = this.agentManager.getAgent(agentId)?.pendingPermissions;
+      if (!pending?.has(permissionRequest.id)) return;
+    }
+    await this.pushNotificationSender.send(notification, { kind: "agent", reason });
   }
 
   public evictAgentNotificationState(agentId: string): void {
