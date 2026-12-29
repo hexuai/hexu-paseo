@@ -1,16 +1,24 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useId, useMemo, useState, type ReactNode } from "react";
 import { View } from "react-native";
+import Cable from "lucide-react-native/icons/cable";
+import Copy from "lucide-react-native/icons/copy";
+import Globe from "lucide-react-native/icons/globe";
+import Link from "lucide-react-native/icons/link";
+import Monitor from "lucide-react-native/icons/monitor";
+import Network from "lucide-react-native/icons/network";
+import Server from "lucide-react-native/icons/server";
 import { useMutation } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import type { McpServerStatus } from "@getpaseo/protocol/messages";
 import type { TunnelProviderInfo } from "@getpaseo/protocol/tunnels";
+import { AppearanceText as Text } from "@/appearance/text";
 import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
 import {
-  SettingsAction,
   SettingsAddRow,
   SettingsCard,
+  SettingsDetailRow,
   SettingsRow,
   SettingsRowMenu,
   SettingsSection,
@@ -19,16 +27,33 @@ import {
 } from "@/components/settings";
 import { Alert as InlineAlert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { DensityIcon } from "@/components/ui/density-icon";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { DropdownTrigger } from "@/components/ui/dropdown-trigger";
 import { Field, FormTextInput } from "@/components/ui/form-field";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
+import { useIsCompactFormFactor } from "@/constants/layout";
 import { useHostQuery } from "@/data/host-query";
 import { TunnelProviderMenuItems, type TunnelProvidersLoad } from "@/tunnels/provider-picker";
+import { ConnectAppSheet } from "./connect-app-sheet";
 import { useMcpServer } from "./host";
 import type { McpServerConfigPatch, McpServerModel } from "./model";
 import { useCopy } from "./parts";
-import { customMcpUrl, hostMcpUrls, mcpUrlKind, tunnelView, type TunnelView } from "./presentation";
+import {
+  customMcpUrl,
+  customUrlOrigin,
+  hostMcpUrls,
+  mcpUrlKind,
+  tunnelView,
+  type TunnelView,
+} from "./presentation";
+
+const serverIcon = <DensityIcon icon={Server} size="md" color="foregroundMuted" />;
+const connectIcon = <DensityIcon icon={Cable} size="md" color="foregroundMuted" />;
+const localIcon = <DensityIcon icon={Monitor} size="md" color="foregroundMuted" />;
+const networkIcon = <DensityIcon icon={Network} size="md" color="foregroundMuted" />;
+const tunnelIcon = <DensityIcon icon={Globe} size="md" color="foregroundMuted" />;
+const customUrlIcon = <DensityIcon icon={Link} size="md" color="foregroundMuted" />;
 
 function serverBadge(
   enabled: boolean,
@@ -40,15 +65,19 @@ function serverBadge(
   return { label: t("mcpServer.server.statusStopped"), variant: "muted" };
 }
 
-/** The enable toggle and the live status badge. */
 export function ServerSection({
   model,
   status,
+  signInSupported,
 }: {
   model: McpServerModel;
   status: McpServerStatus;
+  signInSupported: boolean;
 }) {
   const { t } = useTranslation();
+  const [connecting, setConnecting] = useState(false);
+  const openConnect = useCallback(() => setConnecting(true), []);
+  const closeConnect = useCallback(() => setConnecting(false), []);
   const offline = useMcpServer(model).host !== "online";
   const configure = useMutation({
     mutationFn: (patch: McpServerConfigPatch) => model.configure(patch),
@@ -76,6 +105,7 @@ export function ServerSection({
     <SettingsSection title={t("mcpServer.server.section")}>
       <SettingsCard>
         <SettingsSwitch
+          leading={serverIcon}
           label={t("mcpServer.server.enable")}
           hint={t("mcpServer.server.enableHint")}
           labelAccessory={statusBadge}
@@ -89,7 +119,23 @@ export function ServerSection({
           }
           testID="mcp-server-enabled"
         />
+        {status.mcpUrls.length > 0 ? (
+          <SettingsDetailRow
+            leading={connectIcon}
+            label={t("mcpServer.guides.connect")}
+            hint={t("mcpServer.guides.connectHint")}
+            onPress={openConnect}
+            testID="mcp-server-connect-app"
+          />
+        ) : null}
       </SettingsCard>
+      <ConnectAppSheet
+        model={model}
+        status={status}
+        signInSupported={signInSupported}
+        visible={connecting}
+        onClose={closeConnect}
+      />
     </SettingsSection>
   );
 }
@@ -113,11 +159,10 @@ export function UrlsSection({
   return (
     <SettingsSection title={t("mcpServer.urls.section")}>
       <SettingsCard testID="mcp-server-urls">
-        {hostUrls.length === 0 ? (
-          <SettingsRow hint={t("mcpServer.urls.none")} />
-        ) : (
-          hostUrls.map((url) => <HostUrlRow key={url} status={status} url={url} />)
-        )}
+        {!status.enabled ? <SettingsRow hint={t("mcpServer.urls.none")} /> : null}
+        {hostUrls.map((url) => (
+          <HostUrlRow key={url} status={status} url={url} />
+        ))}
         <TunnelRow serverId={serverId} model={model} status={status} />
         <CustomUrlRow model={model} status={status} onEdit={openCustomUrl} />
       </SettingsCard>
@@ -131,20 +176,62 @@ export function UrlsSection({
   );
 }
 
-function HostUrlRow({ status, url }: { status: McpServerStatus; url: string }) {
+function useUrlDisplay(url: string | null, copyTestID?: string) {
+  const id = useId();
+  const hint = useMemo(
+    () =>
+      url && (
+        <Text nativeID={id} selectable style={styles.url} testID="mcp-server-url-value">
+          {url}
+        </Text>
+      ),
+    [id, url],
+  );
+  const copyButton = url && <CopyUrlButton url={url} valueID={id} testID={copyTestID} />;
+  return { hint, copyButton };
+}
+
+function CopyUrlButton({
+  url,
+  valueID,
+  testID,
+}: {
+  url: string;
+  valueID: string;
+  testID?: string;
+}) {
   const { t } = useTranslation();
+  const compact = useIsCompactFormFactor();
   const copy = useCopy();
   const onCopy = useCallback(() => copy(url), [copy, url]);
   return (
-    <SettingsAction
-      label={url}
-      hint={t(
-        mcpUrlKind(status, url) === "local" ? "mcpServer.urls.local" : "mcpServer.urls.network",
-      )}
-      actionLabel={t("common.actions.copy")}
+    <Button
+      variant={compact ? "ghost" : "outline"}
+      leftIcon={compact ? Copy : undefined}
       onPress={onCopy}
+      accessibilityLabel={t("common.actions.copy")}
+      accessibilityHint={url}
+      aria-describedby={valueID}
+      testID={testID}
+    >
+      {compact ? null : t("common.actions.copy")}
+    </Button>
+  );
+}
+
+function HostUrlRow({ status, url }: { status: McpServerStatus; url: string }) {
+  const { t } = useTranslation();
+  const local = mcpUrlKind(status, url) === "local";
+  const { hint, copyButton } = useUrlDisplay(url);
+  return (
+    <SettingsRow
+      leading={local ? localIcon : networkIcon}
+      label={t(local ? "mcpServer.urls.local" : "mcpServer.urls.network")}
+      hint={hint}
       testID="mcp-server-url"
-    />
+    >
+      {copyButton}
+    </SettingsRow>
   );
 }
 
@@ -177,7 +264,7 @@ function providerLabel(
 
 interface TunnelRowContent {
   label: string;
-  hint: string;
+  hint?: string;
   hintStatus?: SettingsRowHintStatus;
   error?: string;
 }
@@ -206,8 +293,7 @@ function tunnelRowContent(view: TunnelView, provider: string, t: TFunction): Tun
       };
     case "ready":
       return {
-        label: view.url,
-        hint: view.ephemeral ? t("mcpServer.urls.tunnelEphemeral", { provider }) : provider,
+        label: `${label} · ${view.ephemeral ? t("mcpServer.urls.tunnelEphemeral", { provider }) : provider}`,
       };
     case "failed":
       return {
@@ -233,7 +319,6 @@ function TunnelRow({
 }) {
   const { t } = useTranslation();
   const offline = useMcpServer(model).host !== "online";
-  const copy = useCopy();
   const providers = useTunnelProviders(serverId);
   const choose = useMutation({
     mutationFn: (tunnelProviderId: string | null) => model.configure({ tunnelProviderId }),
@@ -257,13 +342,13 @@ function TunnelRow({
       ? { kind: "connecting", providerId: openingProviderId, url: null, reconnecting: false }
       : saved;
   const failedProviderId = view.kind === "failed" ? view.providerId : null;
-  const readyUrl = view.kind === "ready" ? view.url : null;
+  const { hint, copyButton } = useUrlDisplay(
+    view.kind === "ready" ? view.url : null,
+    "mcp-server-tunnel-copy",
+  );
   const retry = useCallback(() => {
     if (failedProviderId) mutate(failedProviderId);
   }, [failedProviderId, mutate]);
-  const copyUrl = useCallback(() => {
-    if (readyUrl) copy(readyUrl);
-  }, [copy, readyUrl]);
 
   const content = tunnelRowContent(
     view,
@@ -276,8 +361,9 @@ function TunnelRow({
 
   return (
     <SettingsRow
+      leading={tunnelIcon}
       label={content.label}
-      hint={content.hint}
+      hint={hint ?? content.hint}
       hintStatus={content.hintStatus}
       error={error}
       errorTestID="mcp-server-tunnel-error"
@@ -305,11 +391,7 @@ function TunnelRow({
         </DropdownMenu>
       ) : (
         <View style={styles.trailing}>
-          {view.kind === "ready" ? (
-            <Button variant="outline" onPress={copyUrl} testID="mcp-server-tunnel-copy">
-              {t("common.actions.copy")}
-            </Button>
-          ) : null}
+          {copyButton}
           {view.kind === "failed" ? (
             <Button
               variant="outline"
@@ -348,7 +430,6 @@ function CustomUrlRow({
 }) {
   const { t } = useTranslation();
   const offline = useMcpServer(model).host !== "online";
-  const copy = useCopy();
   const remove = useMutation({
     mutationFn: () => model.configure({ publicUrl: null }),
   });
@@ -356,9 +437,10 @@ function CustomUrlRow({
   const removeUrl = useCallback(() => mutate(), [mutate]);
   // While the server is off there is no MCP URL yet, so the row shows the address the owner saved.
   const mcpUrl = customMcpUrl(status);
-  const copyUrl = useCallback(() => {
-    if (mcpUrl) copy(mcpUrl);
-  }, [copy, mcpUrl]);
+  const { hint, copyButton } = useUrlDisplay(
+    mcpUrl ?? status.publicUrl,
+    "mcp-server-public-url-copy",
+  );
 
   if (!status.publicUrl) {
     return (
@@ -372,8 +454,9 @@ function CustomUrlRow({
   }
   return (
     <SettingsRow
-      label={mcpUrl ?? status.publicUrl}
-      hint={t("mcpServer.urls.customUrl")}
+      leading={customUrlIcon}
+      label={t("mcpServer.urls.customUrl")}
+      hint={hint}
       error={
         remove.error
           ? t("mcpServer.server.saveFailed", { message: remove.error.message })
@@ -382,11 +465,7 @@ function CustomUrlRow({
       testID="mcp-server-public-url"
     >
       <View style={styles.trailing}>
-        {mcpUrl ? (
-          <Button variant="outline" onPress={copyUrl} testID="mcp-server-public-url-copy">
-            {t("common.actions.copy")}
-          </Button>
-        ) : null}
+        {mcpUrl ? copyButton : null}
         <SettingsRowMenu
           key={offline ? "offline" : "online"}
           label={t("mcpServer.urls.customUrlActions")}
@@ -476,12 +555,24 @@ function CustomUrlForm({
   const { t } = useTranslation();
   const offline = useMcpServer(model).host !== "online";
   const [url, setUrl] = useState(status.publicUrl ?? "");
+  const [submitted, setSubmitted] = useState(false);
+  const origin = customUrlOrigin(url);
   const save = useMutation({
-    mutationFn: (publicUrl: string | null) => model.configure({ publicUrl }),
+    mutationFn: (publicUrl: string) => model.configure({ publicUrl }),
     onSuccess: onDone,
   });
   const { mutate } = save;
-  const submit = useCallback(() => mutate(url.trim() || null), [mutate, url]);
+  const disabled =
+    offline || save.isPending || !url.trim() || (origin === status.publicUrl && origin !== null);
+  const invalid = submitted && !!url.trim() && !origin;
+  const submit = useCallback(() => {
+    if (disabled) return;
+    if (!origin) {
+      setSubmitted(true);
+      return;
+    }
+    mutate(origin);
+  }, [disabled, mutate, origin]);
   return (
     <View style={styles.stack}>
       {offline ? (
@@ -492,10 +583,20 @@ function CustomUrlForm({
           testID="mcp-server-public-url-offline"
         />
       ) : null}
-      <Field label={t("mcpServer.urls.customUrl")} hint={t("mcpServer.urls.customUrlHint")}>
+      <Field
+        label={t("mcpServer.urls.customUrl")}
+        hint={t("mcpServer.urls.customUrlHint")}
+        error={invalid ? t("mcpServer.urls.customUrlInvalid") : null}
+        errorTestID="mcp-server-public-url-error"
+      >
         <FormTextInput
           initialValue={status.publicUrl ?? ""}
           onChangeText={setUrl}
+          onSubmitEditing={submit}
+          returnKeyType="done"
+          editable={!save.isPending}
+          invalid={invalid}
+          monospace
           placeholder={t("mcpServer.urls.customUrlPlaceholder")}
           accessibilityLabel={t("mcpServer.urls.customUrl")}
           autoCapitalize="none"
@@ -504,7 +605,14 @@ function CustomUrlForm({
           testID="mcp-server-public-url-input"
         />
       </Field>
-      {save.error ? (
+      {origin ? (
+        <Field label={t("mcpServer.connect.url")} testID="mcp-server-public-url-preview">
+          <Text selectable style={styles.url}>
+            {origin}/mcp
+          </Text>
+        </Field>
+      ) : null}
+      {save.error && save.variables === origin ? (
         <InlineAlert
           size="sm"
           variant="error"
@@ -515,7 +623,7 @@ function CustomUrlForm({
         variant="default"
         onPress={submit}
         loading={save.isPending}
-        disabled={offline || save.isPending}
+        disabled={disabled}
         testID="mcp-server-public-url-save"
       >
         {t("common.actions.save")}
@@ -525,6 +633,13 @@ function CustomUrlForm({
 }
 
 const styles = StyleSheet.create((theme) => ({
+  url: {
+    color: theme.colors.foregroundMuted,
+    fontFamily: theme.fontFamily.mono,
+    fontSize: theme.fontSize.sm,
+    marginTop: theme.spacing[1],
+    writingDirection: "ltr",
+  },
   stack: { gap: theme.spacing[4] },
   trailing: { flexDirection: "row", alignItems: "center", gap: theme.spacing[2] },
 }));

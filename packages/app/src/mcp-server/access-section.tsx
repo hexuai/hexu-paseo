@@ -1,4 +1,8 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { View } from "react-native";
+import KeyRound from "lucide-react-native/icons/key-round";
+import LogIn from "lucide-react-native/icons/log-in";
+import Plus from "lucide-react-native/icons/plus";
 import { useMutation } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -21,6 +25,7 @@ import {
 } from "@/components/settings";
 import { Alert as InlineAlert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { DensityIcon } from "@/components/ui/density-icon";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { confirmDialog } from "@/utils/confirm-dialog";
@@ -31,6 +36,7 @@ import type { McpServerAccess, McpServerAccessLoad, McpServerLoad, McpServerMode
 import {
   credentialAccess,
   defaultAccessSelection,
+  isAuthenticated,
   type DefaultAccessSelection,
 } from "./presentation";
 
@@ -46,10 +52,8 @@ function defaultAccessHint(
 
 type Grant = "token" | "code";
 
-/** Whether tokens or sign-in is on. With neither, every client gets the default access. */
-function isOpen(status: McpServerStatus): boolean {
-  return !status.auth.bearerTokens && status.auth.oauth !== true;
-}
+const tokenIcon = <DensityIcon icon={KeyRound} size="md" color="foregroundMuted" />;
+const signInIcon = <DensityIcon icon={LogIn} size="md" color="foregroundMuted" />;
 
 /**
  * How apps prove who they are (tokens, sign-in, or neither), the access apps get with neither, the
@@ -84,9 +88,9 @@ export function AccessSection({
           signInSupported={signInSupported}
           onCreateCode={createCode}
         />
-        {isOpen(status) ? <UnauthenticatedAccess model={model} status={status} /> : null}
-        <AccessGrants model={model} status={status} access={access} onCreateToken={createToken} />
+        {!isAuthenticated(status) ? <UnauthenticatedAccess model={model} status={status} /> : null}
       </SettingsSection>
+      <AccessGrants model={model} status={status} access={access} onCreateToken={createToken} />
       <TokenSheet model={model} visible={creating === "token"} onClose={stopCreating} />
       <ApprovalCodeSheet model={model} visible={creating === "code"} onClose={stopCreating} />
     </>
@@ -173,6 +177,7 @@ function AuthCard({
   return (
     <SettingsCard>
       <SettingsSwitch
+        leading={tokenIcon}
         label={t("mcpServer.auth.bearerTokens")}
         hint={
           bearerLocked ? t("mcpServer.auth.lastWayInHint") : t("mcpServer.auth.bearerTokensHint")
@@ -187,6 +192,7 @@ function AuthCard({
       />
       {signInSupported ? (
         <SettingsSwitch
+          leading={signInIcon}
           label={t("mcpServer.auth.oauth")}
           hint={signInLocked ? t("mcpServer.auth.lastWayInHint") : t("mcpServer.auth.oauthHint")}
           value={signInEnabled}
@@ -238,40 +244,54 @@ function AccessGrants({
 }) {
   const { t } = useTranslation();
   const offline = useMcpServer(model).host !== "online";
+  const createToken = useMemo(
+    () => (
+      <View testID="mcp-server-create-token">
+        <Button
+          variant="ghost"
+          size="sm"
+          leftIcon={Plus}
+          onPress={onCreateToken}
+          disabled={offline}
+        >
+          {t("mcpServer.token.create")}
+        </Button>
+      </View>
+    ),
+    [offline, onCreateToken, t],
+  );
+  let content: ReactNode;
   if (access.kind === "error") {
-    return (
+    content = (
       <InlineAlert
         size="sm"
         variant="error"
         title={t("mcpServer.access.loadFailed", { message: access.message })}
       />
     );
+  } else if (access.kind === "loading") {
+    content = <AccessLoadingCard />;
+  } else {
+    const { credentials, approvals } = access.value;
+    // Keep issued credentials revocable even when both authentication methods are off.
+    const showCredentials = isAuthenticated(status) || credentials.length > 0;
+    if (!showCredentials && approvals.length === 0) return null;
+    content = (
+      <>
+        {approvals.length > 0 ? <ApprovalsCard model={model} approvals={approvals} /> : null}
+        {showCredentials ? <CredentialsCard model={model} credentials={credentials} /> : null}
+      </>
+    );
   }
-  if (access.kind === "loading") {
-    return <AccessLoadingCard />;
-  }
-
-  const { credentials, approvals } = access.value;
-  // Tokens and sign-ins stay listed while both are off, so the owner can still revoke them.
-  const showCredentials = !isOpen(status) || credentials.length > 0;
 
   return (
-    <>
-      {status.auth.bearerTokens ? (
-        <SettingsCard>
-          <SettingsAction
-            label={t("mcpServer.access.createToken")}
-            hint={t("mcpServer.access.createTokenHint")}
-            actionLabel={t("mcpServer.token.create")}
-            onPress={onCreateToken}
-            disabled={offline}
-            testID="mcp-server-create-token"
-          />
-        </SettingsCard>
-      ) : null}
-      {approvals.length > 0 ? <ApprovalsCard model={model} approvals={approvals} /> : null}
-      {showCredentials ? <CredentialsCard model={model} credentials={credentials} /> : null}
-    </>
+    <SettingsSection
+      title={t("mcpServer.access.section")}
+      trailing={access.kind === "ready" && status.auth.bearerTokens ? createToken : null}
+      testID="mcp-server-client-access"
+    >
+      {content}
+    </SettingsSection>
   );
 }
 
@@ -437,6 +457,7 @@ function CredentialRow({
   const onRevoke = useCallback(() => void confirmRevoke(), [confirmRevoke]);
   return (
     <SettingsRow
+      leading={credential.authKind === "oauth" ? signInIcon : tokenIcon}
       label={credential.label}
       hint={describeCredential(credential, t)}
       error={

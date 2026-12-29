@@ -64,6 +64,8 @@ export const DAEMON_SETTING_ENV_KEYS = [
 ] as const;
 
 const CONFIG_CONTEXT_ENV_KEYS = [
+  // Kept for managed launches: dropping "0" there would open the network listeners it turns off.
+  "PASEO_LAN_DISCOVERY",
   "PASEO_NODE_ENV",
   "PASEO_DESKTOP_MANAGED",
   "OPENAI_API_KEY",

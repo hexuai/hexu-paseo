@@ -28,6 +28,7 @@ import {
 } from "../authorization/index.js";
 import { applyRecordPatch } from "../record-patch.js";
 import { AGENT_IDENTITY_ENV } from "../paseo-env.js";
+import type { WorkspaceSandboxManager } from "../workspace-sandbox/index.js";
 import type {
   PluginSessionOpenCapabilities,
   PluginSessionOpenRequest,
@@ -39,10 +40,7 @@ import {
   AGENT_LIFECYCLE_STATUSES,
   type AgentLifecycleStatus,
 } from "@getpaseo/protocol/agent-lifecycle";
-import {
-  AGENT_PROGRESS_METADATA_KEY,
-  parseAgentProgress,
-} from "@getpaseo/protocol/agent-progress";
+import { AGENT_PROGRESS_METADATA_KEY, parseAgentProgress } from "@getpaseo/protocol/agent-progress";
 import {
   getParentAgentIdFromLabels,
   hasOpenAgentTab,
@@ -206,6 +204,7 @@ import {
   offersBuiltinTool,
 } from "./paseo-tool-policy.js";
 import { buildDefaultPaseoSystemPrompt, composeDaemonSystemPrompt } from "./system-prompt.js";
+import { hasEnvKey, normalizeAgentShell } from "./agent-shell.js";
 import {
   resolveDaemonToolsFromConfigOptions,
   type ResolvedDaemonToolsConfig,
@@ -834,6 +833,8 @@ export interface AgentManagerOptions {
   /** Runs provider processes so that they survive this daemon. */
   agentProcesses?: AgentProcessStore;
   pluginSessions?: PluginSessionsRuntime;
+  /** Per-workspace process containment. */
+  workspaceSandbox?: Pick<WorkspaceSandboxManager, "prepareLaunch">;
   paseoToolsEnabled?: boolean;
   paseoToolCatalogFactory?: PaseoToolCatalogFactory;
   hasActiveVoiceTools?: (agentId: string) => boolean;
@@ -843,6 +844,12 @@ export interface AgentManagerOptions {
   appendSystemPrompt?: string;
   /** Whether interactive agents also get Paseo's built-in system prompt. */
   defaultSystemPromptEnabled?: boolean;
+  /** Configured shell path (`SHELL`) for launched agents, or null/undefined for the default. */
+  agentShell?: string | null;
+  /** Shell path for launched agents without a configured one, or null/undefined to inherit. */
+  defaultAgentShell?: string | null;
+  /** Returns whether a provider explicitly configures `SHELL` in its own overrides. */
+  hasExplicitProviderShell?: (provider: AgentProvider) => boolean;
   /** The host's built-in tool switches, read at each launch. */
   resolvePaseoToolsConfig?: () => ResolvedDaemonToolsConfig;
   agentStreamCoalesceWindowMs?: number;
@@ -1876,6 +1883,7 @@ export class AgentManager {
   private readonly unsavedPositions = new Map<string, () => void>();
   private readonly launchingAgents = new Set<string>();
   private readonly pluginSessions: PluginSessionsRuntime | undefined;
+  private readonly workspaceSandbox: Pick<WorkspaceSandboxManager, "prepareLaunch"> | undefined;
   private paseoToolsEnabled = true;
   private paseoToolCatalogFactory: PaseoToolCatalogFactory | null = null;
   private hasActiveVoiceTools: (agentId: string) => boolean = () => false;
@@ -1885,6 +1893,9 @@ export class AgentManager {
   ) => ProviderPaseoToolsPolicy | undefined;
   private appendSystemPrompt: string;
   private defaultSystemPromptEnabled: boolean;
+  private agentShell: string | null;
+  private readonly defaultAgentShell: string | null;
+  private readonly hasExplicitProviderShell?: (provider: AgentProvider) => boolean;
   private readonly resolvePaseoToolsConfig: () => ResolvedDaemonToolsConfig;
   private onAgentAttention?: AgentAttentionCallback;
   private onAgentArchived?: AgentArchivedCallback;
@@ -1903,6 +1914,7 @@ export class AgentManager {
   constructor(options: AgentManagerOptions) {
     this.pluginLifecycle = options.pluginLifecycle;
     this.pluginSessions = options.pluginSessions;
+    this.workspaceSandbox = options.workspaceSandbox;
     this.timeline = options.timeline ?? new AgentTimeline();
     this.providerSubagents = new ProviderSubagentStore(this.timeline);
     this.idFactory = options.idFactory ?? (() => randomUUID());
@@ -1917,6 +1929,9 @@ export class AgentManager {
     this.resolveWorkspaceProjectResourceApproval = options.resolveWorkspaceProjectResourceApproval;
     this.appendSystemPrompt = options.appendSystemPrompt ?? "";
     this.defaultSystemPromptEnabled = options.defaultSystemPromptEnabled === true;
+    this.agentShell = normalizeAgentShell(options.agentShell);
+    this.defaultAgentShell = normalizeAgentShell(options.defaultAgentShell);
+    this.hasExplicitProviderShell = options.hasExplicitProviderShell;
     this.resolvePaseoToolsConfig =
       options.resolvePaseoToolsConfig ?? (() => resolveDaemonToolsFromConfigOptions({}));
     this.logger = options.logger.child({ module: "agent", component: "agent-manager" });
@@ -2304,6 +2319,11 @@ export class AgentManager {
   /** Applies from the next launch; running agents keep their prompt. */
   setDefaultSystemPromptEnabled(enabled: boolean): void {
     this.defaultSystemPromptEnabled = enabled;
+  }
+
+  /** Applies from the next launch; running agents keep their environment. */
+  setAgentShell(shell: string | null | undefined): void {
+    this.agentShell = normalizeAgentShell(shell);
   }
 
   public getMetricsSnapshot(): AgentMetricsSnapshot {
@@ -2777,7 +2797,11 @@ export class AgentManager {
         return await client.listCommands(normalizedConfig);
       }
 
-      const session = await client.createSession(normalizedConfig);
+      const draftEnv = this.withConfiguredAgentShell(client.provider, undefined);
+      const session = await client.createSession(
+        normalizedConfig,
+        draftEnv ? { env: draftEnv } : undefined,
+      );
       try {
         if (!session.listCommands) {
           throw new Error(
@@ -2828,7 +2852,11 @@ export class AgentManager {
         return await client.listControls(normalizedConfig);
       }
 
-      const session = await client.createSession(normalizedConfig);
+      const draftEnv = this.withConfiguredAgentShell(client.provider, undefined);
+      const session = await client.createSession(
+        normalizedConfig,
+        draftEnv ? { env: draftEnv } : undefined,
+      );
       try {
         // The options a session opens with, as create would report them, so the controls'
         // selection matches what the first turn runs with.
@@ -4058,7 +4086,9 @@ export class AgentManager {
         throw new Error(`Provider '${targetSession.provider}' does not support image attachments`);
       }
       if (hasImage && targetSession.provider === "grok-cloud") {
-        throw new Error("Grok Build Cloud takes images only after the first message. Start with text.");
+        throw new Error(
+          "Grok Build Cloud takes images only after the first message. Start with text.",
+        );
       }
       if (targetSession.provider.endsWith("-cloud")) {
         const uploaded = prompt.find((part) => part.type === "uploaded_file");
@@ -10701,6 +10731,17 @@ export class AgentManager {
     });
   }
 
+  private withConfiguredAgentShell(
+    provider: AgentProvider,
+    env: Record<string, string> | undefined,
+  ): Record<string, string> | undefined {
+    const shell = this.agentShell ?? this.defaultAgentShell;
+    if (!shell) return env;
+    if (hasEnvKey(env, "SHELL")) return env;
+    if (this.hasExplicitProviderShell?.(provider)) return env;
+    return { SHELL: shell, ...env };
+  }
+
   private async buildLaunchContext(
     agentId: string,
     client: AgentClient,
@@ -10722,6 +10763,7 @@ export class AgentManager {
     },
   ): Promise<{ launchContext: AgentLaunchContext; toolSupport: SessionToolSupport }> {
     const { cwd } = storedConfig;
+    let effectiveEnv = this.withConfiguredAgentShell(client.provider, env);
     let appendSystemPrompt: string[] | undefined;
     let mcpServers: AgentSessionConfig["mcpServers"];
     let mcpServerOwners: Record<string, string> | undefined;
@@ -10748,7 +10790,7 @@ export class AgentManager {
         workspaceId: opening?.workspaceId ?? null,
         reason: opening?.reason ?? "resume",
         purpose,
-        env: { ...env },
+        env: { ...effectiveEnv },
         title: opening?.title ?? null,
         background: opening?.background === true,
         ...agentEntityData(opening),
@@ -10757,7 +10799,7 @@ export class AgentManager {
         mcpServers: {},
       };
       const transformed = await this.pluginSessions.openSession(request, opening?.caller);
-      env = transformed.env;
+      effectiveEnv = transformed.env;
       wrap = transformed.wrap;
       if (toolSupport.isInteractive) {
         appendSystemPrompt = transformed.appendSystemPrompt;
@@ -10767,6 +10809,10 @@ export class AgentManager {
       // launchAgent discards this open when the wrap is refused, so a running session keeps its tools.
       if (wrap) await requireLaunchWrap(client);
     }
+    ({ wrap, env: effectiveEnv } = await this.containLaunch(client, opening?.workspaceId, {
+      wrap,
+      env: effectiveEnv,
+    }));
     const launchContext: AgentLaunchContext = {
       agentId,
       wrap,
@@ -10774,7 +10820,7 @@ export class AgentManager {
       mcpServers,
       mcpServerOwners,
       env: {
-        ...env,
+        ...effectiveEnv,
         ...agentIdentityEnv({ agentId, cwd, opening }),
       },
     };
@@ -10787,6 +10833,16 @@ export class AgentManager {
     await this.attachProjectResourceApproval(launchContext, cwd, opening);
     if (toolSupport.isInteractive) this.attachProcessHost(launchContext, client, opening);
     return { launchContext, toolSupport };
+  }
+
+  /** Puts a launch in its workspace's sandbox, when there is one and the provider accepts a wrap. */
+  private async containLaunch(
+    client: AgentClient,
+    workspaceId: string | null | undefined,
+    launch: { wrap?: AgentLaunchContext["wrap"]; env: Record<string, string> | undefined },
+  ): Promise<typeof launch> {
+    if (!this.workspaceSandbox || !workspaceId || client.supportsLaunchWrap !== true) return launch;
+    return this.workspaceSandbox.prepareLaunch(workspaceId, launch);
   }
 
   private async attachProjectResourceApproval(

@@ -66,6 +66,7 @@ export async function startPackagedWebDaemon(input: {
     NODE_ENV: "development",
     PASEO_NODE_ENV: "development",
     PASEO_SERVER_ID: serverId,
+    PASEO_LAN_DISCOVERY: "0",
   };
 
   try {

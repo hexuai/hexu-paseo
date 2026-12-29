@@ -48,6 +48,7 @@ nav: 配置
 | `daemon.terminalProfiles`                  | `TerminalProfile[]`  | 内置默认值                               | 命名的终端启动命令。每项接受 `{ id, name, command, args?, icon? }`。显式设为 `[]` 会移除内置默认值。                                               |
 | `daemon.agentProfiles`                     | `AgentProfile[]`     | —                                        | 命名的 Agent 启动配置组合。每项接受 `{ id, name, provider, icon?, color?, model?, modeId?, thinkingOptionId?, options?, systemPrompt?, notes? }`。 |
 | `daemon.cors.allowedOrigins`               | `string[]`           | `["https://app.paseo.sh"]`               | 允许浏览器访问的 CORS 来源列表。                                                                                                                   |
+| `daemon.lanPairing.enabled`                | `boolean`            | `true`                                   | 在局域网中公布此 daemon，并接受来自局域网的 PIN 配对。参见[局域网配对](#lan-pairing)。                                                             |
 | `daemon.relay.enabled`                     | `boolean`            | `false`（新建主目录）                    | 启用到 Paseo 中继的出站连接。启动时未设置该字段的旧主目录在显式配置前保持旧版默认开启行为。                                                        |
 | `daemon.relay.requireProtectedSecurity`    | `boolean`            | `true`                                   | 仅允许协商受保护端点安全模式（防重放保护）的中继客户端连接。仅在需要兼容旧版中继客户端时设为 `false`。                                             |
 | `daemon.relay.endpoint`                    | `string`             | `"relay.paseo.sh:443"`                   | daemon 连接的中继服务器。可以填写 `host`、`host:port`，或以 `wss://`、`https://`、`ws://`、`http://` 开头的地址。                                  |
@@ -61,6 +62,17 @@ nav: 配置
 | `daemon.mcpServer.auth.bearerTokens`       | `boolean`            | `true`                                   | 接受在 Paseo 中创建的 Bearer 令牌。当 `bearerTokens` 和 `oauth` 同为 `false` 时，`/mcp` 接受无令牌请求并授予 `defaultPermissions`。                |
 | `daemon.mcpServer.auth.oauth`              | `boolean`            | `false`                                  | 接受由已连接设备批准的 OAuth 2.1 登录。                                                                                                            |
 | `daemon.mcpServer.auth.defaultPermissions` | `DaemonPermission[]` | —                                        | 当 `bearerTokens` 和 `oauth` 同为 `false` 时授予未认证 `/mcp` 请求的权限列表。                                                                     |
+
+### 局域网配对 {#lan-pairing}
+
+局域网配对默认开启，即使 `daemon.listen` 是回环地址也是如此。开启时，daemon 会在所有网络接口上打开两个端口：
+
+- UDP `46767`：向组播组 `239.255.77.67` 公布自身并查找其他 daemon。公布内容包括主机名、daemon 版本、机器类型、密钥指纹、配对端口，以及是否启用中继。
+- TCP `46768`：接收配对请求以及已配对设备的加密连接。端口被占用时，daemon 会改用随机空闲端口。
+
+daemon 只响应私有地址、链路本地地址、Tailscale 地址（`100.64.0.0/10`）和回环地址。设备需要输入目标 daemon 上显示的 6 位 PIN 才能完成配对。**已配对的设备拥有所有者权限**，可以完全控制 daemon 及其 Agent。如果配对请求要求使用中继，配对还会启用中继。
+
+要关闭局域网配对，请将 `daemon.lanPairing.enabled` 设为 `false` 并运行 `paseo daemon restart`，或在启动 daemon 时设置 `PASEO_LAN_DISCOVERY=0`。关闭后，daemon 不会打开这两个端口，不会发送公布信息，并会拒绝客户端的配对请求。已配对的设备保留访问权限，但无法再通过配对端口连接。
 
 ### worktrees {#worktrees}
 
@@ -78,6 +90,7 @@ nav: 配置
 | `agents.idleRuntimeCleanup`              | `boolean`                                                                | `true`              | 在可恢复的 Agent 空闲 1 小时后释放其运行时进程。                                           |
 | `agents.resumeOnStartup`                 | `boolean`                                                                | `false`             | daemon 启动时自动恢复被中断的 Agent。                                                      |
 | `agents.resumePrompt`                    | `string`                                                                 | `"Resume working."` | 由 `agents.resumeOnStartup` 恢复 Agent 时发送的提示词。                                    |
+| `agents.shell`                           | `string`                                                                 | 已安装的 `bash`     | 启动 Agent 的 Shell 路径（`SHELL`）。无 `bash` 或在 Windows 上时继承。不影响交互式终端。   |
 | `agents.catalogRefreshTimeoutMs`         | `number`                                                                 | Provider 默认值     | 刷新 Provider 模型目录的超时时间（毫秒，正整数，最大 `2147483647`）。                      |
 | `agents.metadataGeneration.providers`    | `Array<{ provider: string, model?: string, thinkingOptionId?: string }>` | `[]`（自动模式）    | 用于生成工作区标题、分支名、提交信息和 PR 文案的模型优先级列表。为空或省略时使用自动模式。 |
 | `agents.metadataGeneration.instructions` | `string`                                                                 | —                   | 应用于主机上所有元数据生成任务的指令。与项目级 `paseo.json` 指令冲突时以项目级为准。       |
@@ -88,7 +101,7 @@ nav: 配置
 | 键                                          | 类型                  | 默认值                        | 说明                                                                                                                                                                                                                                                                                                                |
 | ------------------------------------------- | --------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `features.dictation.enabled`                | `boolean`             | `false`                       | 启用语音听写。                                                                                                                                                                                                                                                                                                      |
-| `features.dictation.stt`                    | `SpeechSttConfig`     | —                             | 听写语音转文字配置。本地：`{ provider: "local", model?, language? }`；OpenAI：`{ provider: "openai", apiKey?, baseUrl?, model?, language?, confidenceThreshold? }`。                                                                                                                                                |
+| `features.dictation.stt`                    | `SpeechSttConfig`     | —                             | 听写语音转文字配置。本地：`{ provider: "local", model?, device?, language? }`（`device` 可选 `auto`、`gpu` 或 `cpu`）。OpenAI：`{ provider: "openai", apiKey?, baseUrl?, model?, language?, confidenceThreshold? }`。                                                                                               |
 | `features.voiceMode.enabled`                | `boolean`             | `false`                       | 启用交互式语音模式。                                                                                                                                                                                                                                                                                                |
 | `features.voiceMode.llm.provider`           | `string`              | —                             | 语音模式使用的 Agent Provider ID。                                                                                                                                                                                                                                                                                  |
 | `features.voiceMode.llm.model`              | `string`              | —                             | 语音模式使用的模型 ID。                                                                                                                                                                                                                                                                                             |
@@ -136,6 +149,7 @@ nav: 配置
 - `agents.providers`
 - `agents.idleRuntimeCleanup`
 - `agents.resumeOnStartup` 与 `agents.resumePrompt`
+- `agents.shell`
 - `agents.catalogRefreshTimeoutMs`
 - `agents.metadataGeneration`
 - `agents.skills.selection`
@@ -146,6 +160,7 @@ nav: 配置
 ### 需要重启（`paseo daemon restart`） {#require-restart}
 
 - `daemon.listen`：修改第一个（主）监听地址
+- `daemon.lanPairing.enabled`
 - `daemon.mcpServer.*`（通过 MCP Server 设置与 RPC 可实时生效；直接编辑 `config.json` 需要重启）
 - `worktrees.*`（`worktrees.root`、`worktrees.servicePorts`）
 - `features.webUi.*`（`enabled`、`distDir`）
@@ -206,35 +221,38 @@ nav: 配置
 
 在前台 `paseo daemon run`、Docker 和直接进程管理器启动下生效。托管的 `paseo daemon start` 和桌面应用会移除这些变量，以确保 `config.json` 具有最终决定权。
 
-| 变量                                 | 覆盖项或行为                                                                                           |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------ |
-| `PORT`                               | 未设置 `--listen`、`PASEO_LISTEN` 与 `daemon.listen` 时，作为 `127.0.0.1:<PORT>` 的后备 TCP 端口。     |
-| `PASEO_LISTEN`                       | 覆盖 `daemon.listen`。                                                                                 |
-| `PASEO_HOSTNAMES`                    | 以逗号分隔的条目追加到 `daemon.hostnames`（`true` 允许任意主机）。替代已弃用的 `PASEO_ALLOWED_HOSTS`。 |
-| `PASEO_CORS_ORIGINS`                 | 以逗号分隔的来源追加到 `daemon.cors.allowedOrigins`。                                                  |
-| `PASEO_TRUSTED_PROXIES`              | 覆盖 `daemon.trustedProxies`（`true`、`false` 或逗号分隔的代理列表）。                                 |
-| `PASEO_APP_BASE_URL`                 | 覆盖 `app.baseUrl`。                                                                                   |
-| `PASEO_RELAY_ENABLED`                | 覆盖 `daemon.relay.enabled`（`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`）。                          |
-| `PASEO_RELAY_ENDPOINT`               | 覆盖 `daemon.relay.endpoint`。                                                                         |
-| `PASEO_RELAY_PUBLIC_ENDPOINT`        | 覆盖 `daemon.relay.publicEndpoint`。                                                                   |
-| `PASEO_RELAY_USE_TLS`                | 覆盖 `daemon.relay.useTls`。非布尔值会导致启动失败，避免静默降级 TLS。                                 |
-| `PASEO_RELAY_PUBLIC_USE_TLS`         | 覆盖 `daemon.relay.publicUseTls`。非布尔值会导致启动失败。                                             |
-| `PASEO_WEB_UI_ENABLED`               | 覆盖 `features.webUi.enabled`。                                                                        |
-| `PASEO_WEB_UI_DIST_DIR`              | 覆盖 `features.webUi.distDir`。                                                                        |
-| `PASEO_PLUGIN_REGISTRY`              | 覆盖默认插件仓库 URL（`https://plugins.paseo.sh`）。                                                   |
-| `PASEO_GIT_MAX_PROCESSES_PER_SECOND` | 覆盖 `daemon.git.maxProcessesPerSecond`。                                                              |
-| `PASEO_GIT_MAX_PROCESS_CONCURRENCY`  | 覆盖 `daemon.git.maxProcessConcurrency`。替代已弃用的 `PASEO_GIT_CONCURRENCY`。                        |
-| `PASEO_LOG_CONSOLE_LEVEL`            | 覆盖 `log.console.level`。                                                                             |
-| `PASEO_LOG_CONSOLE_FORMAT`           | 覆盖 `log.console.format`（`json` 或 `pretty`）。                                                      |
-| `PASEO_LOG_FILE_LEVEL`               | 覆盖 `log.file.level`。                                                                                |
-| `PASEO_LOG_FILE_PATH`                | 覆盖 `log.file.path`。                                                                                 |
-| `PASEO_LOG_FILE_ROTATE_SIZE`         | 在 daemon 配置解析中覆盖 `log.file.rotate.maxSize`。                                                   |
-| `PASEO_LOG_FILE_ROTATE_COUNT`        | 在 daemon 配置解析中覆盖 `log.file.rotate.maxFiles`。                                                  |
-| `PASEO_LOG_ROTATE_SIZE`              | 未设置 `log.file.rotate.maxSize` 时，作为进程管理器的日志轮转最大文件体积后备值（默认 `"10m"`）。      |
-| `PASEO_LOG_ROTATE_COUNT`             | 未设置 `log.file.rotate.maxFiles` 时，作为进程管理器的日志轮转保留文件数后备值（默认 `3`）。           |
-| `PASEO_LOG_LEVEL`、`PASEO_LOG`       | 旧版全局日志级别覆盖项（`PASEO_LOG_LEVEL` 优先于 `PASEO_LOG`）。                                       |
-| `PASEO_LOG_FORMAT`                   | 旧版控制台日志格式覆盖项。                                                                             |
-| `MCP_DEBUG`                          | 设为 `1` 以启用详细的内部 MCP 调试日志。                                                               |
+| 变量                                                 | 覆盖项或行为                                                                                           |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `PORT`                                               | 未设置 `--listen`、`PASEO_LISTEN` 与 `daemon.listen` 时，作为 `127.0.0.1:<PORT>` 的后备 TCP 端口。     |
+| `PASEO_LISTEN`                                       | 覆盖 `daemon.listen`。                                                                                 |
+| `PASEO_HOSTNAMES`                                    | 以逗号分隔的条目追加到 `daemon.hostnames`（`true` 允许任意主机）。替代已弃用的 `PASEO_ALLOWED_HOSTS`。 |
+| `PASEO_CORS_ORIGINS`                                 | 以逗号分隔的来源追加到 `daemon.cors.allowedOrigins`。                                                  |
+| `PASEO_TRUSTED_PROXIES`                              | 覆盖 `daemon.trustedProxies`（`true`、`false` 或逗号分隔的代理列表）。                                 |
+| `PASEO_APP_BASE_URL`                                 | 覆盖 `app.baseUrl`。                                                                                   |
+| `PASEO_LAN_DISCOVERY`                                | 覆盖 `daemon.lanPairing.enabled`：`1` 开启，`0` 关闭，其他值会被忽略。                                 |
+| `PASEO_LAN_DISCOVERY_PORT`、`PASEO_LAN_PAIRING_PORT` | UDP 发现端口（默认 `46767`）和 TCP 配对端口（默认 `46768`，`0` 表示选择空闲端口）。                    |
+| `PASEO_LAN_DISCOVERY_GROUP`                          | 用于发现的组播组（默认 `239.255.77.67`）。                                                             |
+| `PASEO_RELAY_ENABLED`                                | 覆盖 `daemon.relay.enabled`（`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`）。                          |
+| `PASEO_RELAY_ENDPOINT`                               | 覆盖 `daemon.relay.endpoint`。                                                                         |
+| `PASEO_RELAY_PUBLIC_ENDPOINT`                        | 覆盖 `daemon.relay.publicEndpoint`。                                                                   |
+| `PASEO_RELAY_USE_TLS`                                | 覆盖 `daemon.relay.useTls`。非布尔值会导致启动失败，避免静默降级 TLS。                                 |
+| `PASEO_RELAY_PUBLIC_USE_TLS`                         | 覆盖 `daemon.relay.publicUseTls`。非布尔值会导致启动失败。                                             |
+| `PASEO_WEB_UI_ENABLED`                               | 覆盖 `features.webUi.enabled`。                                                                        |
+| `PASEO_WEB_UI_DIST_DIR`                              | 覆盖 `features.webUi.distDir`。                                                                        |
+| `PASEO_PLUGIN_REGISTRY`                              | 覆盖默认插件仓库 URL（`https://plugins.paseo.sh`）。                                                   |
+| `PASEO_GIT_MAX_PROCESSES_PER_SECOND`                 | 覆盖 `daemon.git.maxProcessesPerSecond`。                                                              |
+| `PASEO_GIT_MAX_PROCESS_CONCURRENCY`                  | 覆盖 `daemon.git.maxProcessConcurrency`。替代已弃用的 `PASEO_GIT_CONCURRENCY`。                        |
+| `PASEO_LOG_CONSOLE_LEVEL`                            | 覆盖 `log.console.level`。                                                                             |
+| `PASEO_LOG_CONSOLE_FORMAT`                           | 覆盖 `log.console.format`（`json` 或 `pretty`）。                                                      |
+| `PASEO_LOG_FILE_LEVEL`                               | 覆盖 `log.file.level`。                                                                                |
+| `PASEO_LOG_FILE_PATH`                                | 覆盖 `log.file.path`。                                                                                 |
+| `PASEO_LOG_FILE_ROTATE_SIZE`                         | 在 daemon 配置解析中覆盖 `log.file.rotate.maxSize`。                                                   |
+| `PASEO_LOG_FILE_ROTATE_COUNT`                        | 在 daemon 配置解析中覆盖 `log.file.rotate.maxFiles`。                                                  |
+| `PASEO_LOG_ROTATE_SIZE`                              | 未设置 `log.file.rotate.maxSize` 时，作为进程管理器的日志轮转最大文件体积后备值（默认 `"10m"`）。      |
+| `PASEO_LOG_ROTATE_COUNT`                             | 未设置 `log.file.rotate.maxFiles` 时，作为进程管理器的日志轮转保留文件数后备值（默认 `3`）。           |
+| `PASEO_LOG_LEVEL`、`PASEO_LOG`                       | 旧版全局日志级别覆盖项（`PASEO_LOG_LEVEL` 优先于 `PASEO_LOG`）。                                       |
+| `PASEO_LOG_FORMAT`                                   | 旧版控制台日志格式覆盖项。                                                                             |
+| `MCP_DEBUG`                                          | 设为 `1` 以启用详细的内部 MCP 调试日志。                                                               |
 
 ### 语音与听写 {#speech-and-voice}
 
@@ -243,6 +261,7 @@ nav: 配置
 | `PASEO_DICTATION_ENABLED`                   | 覆盖 `features.dictation.enabled`。                                                                                                                                         |
 | `PASEO_DICTATION_STT_PROVIDER`              | 覆盖 `features.dictation.stt.provider`（`local` 或 `openai`）。                                                                                                             |
 | `PASEO_DICTATION_LOCAL_STT_MODEL`           | 覆盖本地听写 STT 模型 ID。                                                                                                                                                  |
+| `PASEO_DICTATION_LOCAL_STT_DEVICE`          | 覆盖本地 STT 的 `features.dictation.stt.device`（`auto`、`gpu` 或 `cpu`）。                                                                                                 |
 | `PASEO_DICTATION_LANGUAGE`                  | 覆盖听写 STT 语言（同时作为语音模式 STT 语言的后备项）。                                                                                                                    |
 | `PASEO_VOICE_MODE_ENABLED`                  | 覆盖 `features.voiceMode.enabled`。                                                                                                                                         |
 | `PASEO_VOICE_LLM_PROVIDER`                  | 覆盖 `features.voiceMode.llm.provider`。                                                                                                                                    |
@@ -250,6 +269,7 @@ nav: 配置
 | `PASEO_VOICE_TTS_PROVIDER`                  | 覆盖 `features.voiceMode.tts.provider`（`local` 或 `openai`）。                                                                                                             |
 | `PASEO_VOICE_TURN_DETECTION_PROVIDER`       | 覆盖 `features.voiceMode.turnDetection.provider`（`local` 或 `openai`）。                                                                                                   |
 | `PASEO_VOICE_LOCAL_STT_MODEL`               | 覆盖本地语音模式 STT 模型 ID。                                                                                                                                              |
+| `PASEO_VOICE_LOCAL_STT_DEVICE`              | 覆盖本地 STT 的 `features.voiceMode.stt.device`（`auto`、`gpu` 或 `cpu`）。                                                                                                 |
 | `PASEO_VOICE_LOCAL_TTS_MODEL`               | 覆盖本地语音模式 TTS 模型 ID。                                                                                                                                              |
 | `PASEO_VOICE_LOCAL_TTS_SPEAKER_ID`          | 覆盖本地 TTS 的 `features.voiceMode.tts.speakerId`。                                                                                                                        |
 | `PASEO_VOICE_LOCAL_TTS_SPEED`               | 覆盖本地 TTS 的 `features.voiceMode.tts.speed`。                                                                                                                            |

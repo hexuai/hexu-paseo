@@ -133,8 +133,10 @@ export class OpenCodeV2AgentClient implements AgentClient {
     options?: AgentCreateSessionOptions,
   ): Promise<AgentSession> {
     const prepared = await this.prepareLaunch(config, launch, false);
+    const shell =
+      this.options.settings?.env?.SHELL === undefined ? (launch?.env?.SHELL ?? null) : undefined;
     try {
-      const connection = await this.runtime.acquire({ dedicated: dedicatedLaunch(launch) });
+      const connection = await this.runtime.acquire({ dedicated: dedicatedLaunch(launch), shell });
       try {
         const info = await connection.client.session.create({
           location: { directory: config.cwd },
@@ -174,7 +176,11 @@ export class OpenCodeV2AgentClient implements AgentClient {
           : this.connections.get(handle.nativeHandle ?? handle.sessionId)?.retain();
         if (live) return live;
         const adopt = takeover?.server ?? undefined;
-        return this.runtime.acquire({ dedicated: dedicatedLaunch(launch), adopt });
+        const shell =
+          this.options.settings?.env?.SHELL === undefined
+            ? (launch?.env?.SHELL ?? null)
+            : undefined;
+        return this.runtime.acquire({ dedicated: dedicatedLaunch(launch), adopt, shell });
       },
       {
         handle,

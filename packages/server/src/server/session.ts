@@ -6,6 +6,7 @@ import {
 import { DiffSession } from "./diff/index.js";
 import pLimit from "p-limit";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
+import type { WorkspaceSandboxManager } from "./workspace-sandbox/index.js";
 import {
   projectAgentMessageReceipt,
   type AgentPromptSource,
@@ -23,6 +24,7 @@ import {
   type ListedAgent,
 } from "./agent/directory.js";
 import { ConnectedHostSession } from "./connected-hosts/index.js";
+import { LanPairingSession, type LanSessionRuntime } from "./lan-discovery/index.js";
 import {
   closeWorkspaceServiceTunnels,
   TunnelSession,
@@ -757,6 +759,7 @@ export interface SessionOptions {
   beforeAccessPolicyChange?: AccessSessionOptions["beforePolicyChange"];
   beforeAccessInvitationCreate?: AccessSessionOptions["beforeInvitationCreate"];
   connectedHosts?: ConnectedHosts;
+  lanRuntime?: LanSessionRuntime;
   tunnelManager?: TunnelManager;
   mcpServer?: PaseoMcpServer;
   sourceId?: string;
@@ -820,6 +823,7 @@ export interface SessionOptions {
   workspaceGitService: WorkspaceGitService;
   workspaceRuntimeStore: WorkspaceRuntimeStore;
   workspaceAutoName: WorkspaceAutoName;
+  workspaceSandbox?: WorkspaceSandboxManager;
   daemonConfigStore: DaemonConfigStore;
   pluginRuntime?: {
     wait: import("./plugins/lifecycle/index.js").PluginLifecycle["wait"];
@@ -1089,6 +1093,7 @@ function isPlacementListed(
 
 export class Session {
   private readonly connectedHostSession: ConnectedHostSession | null;
+  private readonly lanPairingSession: LanPairingSession;
   private readonly tunnelSession: TunnelSession | null;
   private readonly mcpServerSession: McpServerSession | null;
   private readonly accessSession: AccessSession | null;
@@ -1177,6 +1182,7 @@ export class Session {
   private readonly workspaceGitService: WorkspaceGitService;
   private readonly workspaceRuntimeStore: WorkspaceRuntimeStore;
   private readonly workspaceAutoName: WorkspaceAutoName;
+  private readonly workspaceSandbox: WorkspaceSandboxManager | undefined;
   private readonly gitMutation: GitMutationService;
   private readonly workspaceProvisioning: WorkspaceProvisioningService;
   private readonly workspaceRecovery: WorkspaceRecoveryService;
@@ -1351,6 +1357,7 @@ export class Session {
     this.sessionId = uuidv4();
     this.hostSourceId = hostSource(options);
     this.connectedHostSession = createHostSession(options, this);
+    this.lanPairingSession = createLanPairingSession(options, this);
     this.tunnelSession = createTunnelSession(options, this);
     this.mcpServerSession = createMcpServerSession(options, this);
     this.accessSession = createAccessSession(options, this);
@@ -1771,6 +1778,7 @@ export class Session {
         })
       : null;
     this.daemonConfigStore = daemonConfigStore;
+    this.workspaceSandbox = options.workspaceSandbox;
     this.terminalManager = terminalManager;
     this.terminalController = new TerminalSessionController({
       terminalManager,
@@ -1892,6 +1900,7 @@ export class Session {
         assertWorkspaceAutomationAllowedForWorkspace(this.workspaceRegistry, workspaceId),
       getGlobalServicePorts: () => this.daemonConfigStore.readServicePorts(),
       lifecycle: this.commandLifecycle,
+      workspaceSandbox: this.workspaceSandbox,
     });
     this.workspaceDirectory = new WorkspaceDirectory({
       getArchivingAt: (workspaceId) => this.workspaceArchiveOperations.getArchivingAt(workspaceId),
@@ -3804,6 +3813,7 @@ export class Session {
   private dispatchDomainSessionMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     return (
       this.connectedHostSession?.dispatch(msg) ??
+      this.lanPairingSession.dispatch(msg) ??
       this.tunnelSession?.dispatch(msg) ??
       this.mcpServerSession?.dispatch(msg) ??
       this.accessSession?.dispatch(msg)
@@ -10109,6 +10119,7 @@ export class Session {
     return createWorktreeWorkflow(
       {
         lifecycle: this.commandLifecycle,
+        workspaceSandbox: this.workspaceSandbox,
         paseoHome: this.paseoHome,
         worktreesRoot: this.worktreesRoot,
         createPaseoWorktree: (workflowInput) => this.createPaseoWorktree(workflowInput),
@@ -12803,6 +12814,16 @@ function createHostSession(options: SessionOptions, session: Session): Connected
     () => session.isRouted(),
     session.getSessionId(),
     (source) => options.getTransportBufferedAmount?.(source) ?? 0,
+  );
+}
+
+function createLanPairingSession(options: SessionOptions, session: Session): LanPairingSession {
+  return new LanPairingSession(
+    options.lanRuntime ?? null,
+    session.delivery,
+    () => session.getHostSourceId(),
+    () => session.getPermissions(),
+    (message) => session.publish(message),
   );
 }
 
