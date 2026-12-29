@@ -7,6 +7,7 @@ import {
   type PersistedConfig,
 } from "./persisted-config.js";
 import { ProviderOverrideSchema, ProviderOverridesSchema } from "./agent/provider-launch-config.js";
+import { normalizeAgentShell } from "./agent/agent-shell.js";
 import {
   convertLegacyClaudeUltracode,
   convertLegacyOptions,
@@ -67,6 +68,7 @@ interface SupportedMutableConfigPatch {
   idleRuntimeCleanup?: boolean;
   resumeOnStartup?: boolean;
   resumePrompt?: string;
+  agentShell?: string | null;
   appendSystemPrompt?: string;
   defaultSystemPrompt?: boolean;
   terminalProfiles?: MutableDaemonConfig["terminalProfiles"];
@@ -75,6 +77,7 @@ interface SupportedMutableConfigPatch {
   pluginsEnabled?: boolean;
   plugins?: MutableDaemonConfig["plugins"];
   features?: SpeechSettingsPatch;
+  workspaceSandbox?: MutableDaemonConfigPatch["workspaceSandbox"];
 }
 
 const SPEECH_PERSISTED_PATHS = ["features.dictation", "features.voiceMode"];
@@ -343,6 +346,7 @@ const RELOADABLE_PATHS = [
   "agents.idleRuntimeCleanup",
   "agents.resumeOnStartup",
   "agents.resumePrompt",
+  "agents.shell",
   "agents.providers",
   "agents.catalogRefreshTimeoutMs",
   "agents.metadataGeneration",
@@ -382,6 +386,7 @@ const PERSISTED_TO_MUTABLE_PATH = new Map<string, string>([
   ["agents.idleRuntimeCleanup", "idleRuntimeCleanup"],
   ["agents.resumeOnStartup", "resumeOnStartup"],
   ["agents.resumePrompt", "resumePrompt"],
+  ["agents.shell", "agentShell"],
   ["agents.providers", "providers"],
   ["agents.catalogRefreshTimeoutMs", "catalogRefreshTimeoutMs"],
   ["agents.metadataGeneration", "metadataGeneration"],
@@ -592,6 +597,9 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
     ...(patch.idleRuntimeCleanup !== undefined
       ? { idleRuntimeCleanup: patch.idleRuntimeCleanup }
       : {}),
+    ...(patch.agentShell !== undefined
+      ? { agentShell: normalizeAgentShell(patch.agentShell) }
+      : {}),
     ...(patch.appendSystemPrompt !== undefined
       ? { appendSystemPrompt: patch.appendSystemPrompt }
       : {}),
@@ -603,6 +611,7 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
     ...(patch.pluginsEnabled !== undefined ? { pluginsEnabled: patch.pluginsEnabled } : {}),
     ...(patch.plugins !== undefined ? { plugins: patch.plugins } : {}),
     ...(patch.features !== undefined ? { features: patch.features } : {}),
+    ...(patch.workspaceSandbox !== undefined ? { workspaceSandbox: patch.workspaceSandbox } : {}),
   };
 }
 
@@ -662,6 +671,13 @@ export interface DaemonPasswordReloadOwner {
   reloadFromPersisted(persistedHash: string | undefined): { changed: boolean };
 }
 
+export interface DaemonWorkspaceSandboxReloadOwner {
+  reloadFromPersisted(
+    persisted: NonNullable<PersistedConfig["daemon"]>["workspaceSandbox"],
+  ): Promise<{ changed: boolean }>;
+  getWireConfig(): NonNullable<MutableDaemonConfig["workspaceSandbox"]>;
+}
+
 export class DaemonConfigStore {
   private mutations: Promise<unknown> = Promise.resolve();
   private current: MutableDaemonConfig;
@@ -675,6 +691,7 @@ export class DaemonConfigStore {
   private readonly startupPersisted: PersistedConfig;
   private readonly speechOwner: SpeechSettingsOwner | undefined;
   private passwordOwner?: DaemonPasswordReloadOwner;
+  private workspaceSandboxOwner?: DaemonWorkspaceSandboxReloadOwner;
   private listeners?: ReturnType<typeof createDaemonListeners>;
   private lastKnownPersisted: PersistedConfig;
 
@@ -701,6 +718,7 @@ export class DaemonConfigStore {
       relay: initial.relay ?? { enabled: true },
       worktrees: this.readWorktrees(this.startupPersisted.worktrees?.root),
       ...this.readSpeech(this.startupPersisted),
+      workspaceSandbox: this.readWorkspaceSandbox(this.startupPersisted),
     });
   }
 
@@ -749,10 +767,27 @@ export class DaemonConfigStore {
     removedProviders: readonly string[];
   }): MutableDaemonConfig {
     const { parsedPatch, patch, removedProviders } = input;
-    const { features: speechPatch, providers: providersPatch, worktrees, ...configPatch } = patch;
+    const {
+      features: speechPatch,
+      providers: providersPatch,
+      worktrees,
+      workspaceSandbox,
+      ...configPatch
+    } = patch;
     const merged = deepMerge(this.current, configPatch);
     if (worktrees !== undefined) {
       merged.worktrees = this.readWorktrees(worktrees.root);
+    }
+    if (workspaceSandbox !== undefined) {
+      const currentWs = this.current.workspaceSandbox ?? { mode: "none" as const };
+      merged.workspaceSandbox = {
+        ...currentWs,
+        ...(workspaceSandbox.mode !== undefined ? { mode: workspaceSandbox.mode } : {}),
+        ...(workspaceSandbox.memory !== undefined ? { memory: workspaceSandbox.memory } : {}),
+        ...(workspaceSandbox.swap !== undefined ? { swap: workspaceSandbox.swap } : {}),
+        ...(workspaceSandbox.cpu !== undefined ? { cpu: workspaceSandbox.cpu } : {}),
+        ...(workspaceSandbox.tasks !== undefined ? { tasks: workspaceSandbox.tasks } : {}),
+      };
     }
     if (providersPatch !== undefined) {
       merged.providers = mergePatchedProviderOverrides(this.current.providers, providersPatch);
@@ -802,15 +837,48 @@ export class DaemonConfigStore {
     }
 
     const knownBefore = this.lastKnownPersisted;
+    const previousCurrent = this.current;
     await this.commit(this.persistedPatch(patch, removedProviders), () => {
       if (configChanged) this.applyReplacement(next, { removedProviders });
       return true;
     });
+    if (patch.workspaceSandbox !== undefined && this.workspaceSandboxOwner) {
+      try {
+        await this.workspaceSandboxOwner.reloadFromPersisted(
+          this.lastKnownPersisted.daemon?.workspaceSandbox,
+        );
+        this.current = MutableDaemonConfigSchema.parse({
+          ...this.current,
+          workspaceSandbox: this.workspaceSandboxOwner.getWireConfig(),
+        });
+      } catch (error) {
+        await savePersistedConfigAsync(this.paseoHome, knownBefore, this.logger).catch(() => {});
+        this.lastKnownPersisted = knownBefore;
+        this.applyReplacement(previousCurrent, { removedProviders: [] });
+        throw error;
+      }
+    }
     if (this.speechPersistedChanged(knownBefore, this.lastKnownPersisted)) {
       this.speechOwner?.apply(this.lastKnownPersisted);
     }
 
     return this.current;
+  }
+
+  private readWorkspaceSandbox(
+    persisted: PersistedConfig,
+  ): NonNullable<MutableDaemonConfig["workspaceSandbox"]> {
+    if (this.workspaceSandboxOwner) {
+      return this.workspaceSandboxOwner.getWireConfig();
+    }
+    const ws = persisted.daemon?.workspaceSandbox;
+    return {
+      mode: ws?.mode ?? "none",
+      memory: ws?.memory ?? null,
+      swap: ws?.swap ?? null,
+      cpu: ws?.cpu ?? null,
+      tasks: ws?.tasks ?? null,
+    };
   }
 
   private readWorktrees(
@@ -848,6 +916,14 @@ export class DaemonConfigStore {
 
   public attachPasswordOwner(owner: DaemonPasswordReloadOwner): void {
     this.passwordOwner = owner;
+  }
+
+  public attachWorkspaceSandboxOwner(owner: DaemonWorkspaceSandboxReloadOwner): void {
+    this.workspaceSandboxOwner = owner;
+    this.current = MutableDaemonConfigSchema.parse({
+      ...this.current,
+      workspaceSandbox: owner.getWireConfig(),
+    });
   }
 
   public persistAuthPasswordHash(hash: string | null): Promise<void> {
@@ -947,6 +1023,7 @@ export class DaemonConfigStore {
       plugins: this.current.plugins,
       worktrees: this.readWorktrees(persisted.worktrees?.root),
       ...this.readSpeech(persisted),
+      workspaceSandbox: this.readWorkspaceSandbox(persisted),
     });
     assertPluginsDisableAllowed(desired);
     const changedSinceLastApply = diffPaths(this.lastKnownPersisted, persisted);
@@ -986,10 +1063,28 @@ export class DaemonConfigStore {
         ? this.passwordOwner.reloadFromPersisted(persisted.daemon?.auth?.password)
         : null;
     if (passwordChange?.changed) appliedPaths.push("daemon.auth.password");
+    const workspaceSandboxChanged = changedSinceLastApply.filter((path) =>
+      pathBelongsTo(path, "daemon.workspaceSandbox"),
+    );
+    if (this.workspaceSandboxOwner && workspaceSandboxChanged.length > 0) {
+      const result = await this.workspaceSandboxOwner.reloadFromPersisted(
+        persisted.daemon?.workspaceSandbox,
+      );
+      if (result.changed) {
+        desired.workspaceSandbox = this.workspaceSandboxOwner.getWireConfig();
+        for (const path of workspaceSandboxChanged) {
+          if (!resolved.overrideControlledPaths.some((owner) => pathBelongsTo(path, owner))) {
+            appliedPaths.push(path);
+          }
+        }
+      }
+    }
     const restartRequiredPaths = compactOwnedPaths(
       diffPaths(this.startupPersisted, persisted).filter((path) => {
         if (path === "daemon.listen" && listenChange) return false;
         if (this.passwordOwner && pathBelongsTo(path, "daemon.auth.password")) return false;
+        if (this.workspaceSandboxOwner && pathBelongsTo(path, "daemon.workspaceSandbox"))
+          return false;
         if (path === "$schema" || path === "version") return false;
         if (RELOADABLE_PATHS.some((owner) => pathBelongsTo(path, owner))) return false;
         if (this.speechOwner && SPEECH_PERSISTED_PATHS.some((owner) => pathBelongsTo(path, owner)))
@@ -1312,6 +1407,7 @@ function mergeMutableAgentPatch(
     patch.skills === undefined &&
     !hasRestartRecoveryPatch(patch) &&
     patch.idleRuntimeCleanup === undefined &&
+    patch.agentShell === undefined &&
     removeProviders.length === 0
   ) {
     return persistedAgents;
@@ -1345,6 +1441,11 @@ function mergeMutableAgentPatch(
   if (patch.idleRuntimeCleanup !== undefined) {
     next["idleRuntimeCleanup"] = patch.idleRuntimeCleanup;
   }
+  if (patch.agentShell !== undefined) {
+    const normalized = normalizeAgentShell(patch.agentShell);
+    if (normalized) next["shell"] = normalized;
+    else delete next["shell"];
+  }
 
   return Object.keys(next).length > 0 ? (next as PersistedConfig["agents"]) : undefined;
 }
@@ -1376,6 +1477,36 @@ function mergeMutableDaemonPatch(
   if (patch.defaultSystemPrompt !== undefined) next.defaultSystemPrompt = patch.defaultSystemPrompt;
   if (patch.terminalProfiles !== undefined) next.terminalProfiles = patch.terminalProfiles;
   if (patch.agentProfiles !== undefined) next.agentProfiles = patch.agentProfiles;
+  if (patch.workspaceSandbox !== undefined) {
+    const wsNext: NonNullable<NonNullable<PersistedConfig["daemon"]>["workspaceSandbox"]> = {
+      ...next.workspaceSandbox,
+    };
+    if (patch.workspaceSandbox.mode !== undefined) {
+      if (patch.workspaceSandbox.mode === "none") delete wsNext.mode;
+      else wsNext.mode = patch.workspaceSandbox.mode;
+    }
+    if (patch.workspaceSandbox.memory !== undefined) {
+      const val = patch.workspaceSandbox.memory?.trim();
+      if (!val || val === "none") delete wsNext.memory;
+      else wsNext.memory = val;
+    }
+    if (patch.workspaceSandbox.swap !== undefined) {
+      const val = patch.workspaceSandbox.swap?.trim();
+      if (!val || val === "none") delete wsNext.swap;
+      else wsNext.swap = val;
+    }
+    if (patch.workspaceSandbox.cpu !== undefined) {
+      const val = patch.workspaceSandbox.cpu?.trim();
+      if (!val || val === "none") delete wsNext.cpu;
+      else wsNext.cpu = val;
+    }
+    if (patch.workspaceSandbox.tasks !== undefined) {
+      if (patch.workspaceSandbox.tasks === null) delete wsNext.tasks;
+      else wsNext.tasks = patch.workspaceSandbox.tasks;
+    }
+    if (Object.keys(wsNext).length > 0) next.workspaceSandbox = wsNext;
+    else delete next.workspaceSandbox;
+  }
   return Object.keys(next).length > 0 ? next : undefined;
 }
 

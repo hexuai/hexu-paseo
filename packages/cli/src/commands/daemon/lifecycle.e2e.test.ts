@@ -23,13 +23,14 @@ function cliInvocation(args: string[]): [string, string[]] {
 async function copyNativeCliWithSlowWorker(cliPath: string, root: string): Promise<string> {
   const directory = path.join(root, "slow-native");
   await mkdir(directory);
-  for (const name of ["paseo", "paseo-daemon", "package.json"]) {
+  const cliName = path.basename(cliPath);
+  for (const name of [cliName, "paseo-daemon", "package.json"]) {
     await copyFile(path.join(path.dirname(cliPath), name), path.join(directory, name));
   }
   await writeFile(path.join(directory, "paseo-worker"), "#!/bin/sh\nexec sleep 30\n", {
     mode: 0o755,
   });
-  return path.join(directory, "paseo");
+  return path.join(directory, cliName);
 }
 
 // Reserved ports come from below every OS's ephemeral range (Linux starts at

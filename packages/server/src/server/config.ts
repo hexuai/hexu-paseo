@@ -1,4 +1,5 @@
 import { configurationEnvironment } from "./config-environment.js";
+import { normalizeAgentShell } from "./agent/agent-shell.js";
 import { DEFAULT_DAEMON_PORT } from "./daemon-config-layout.js";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -32,6 +33,7 @@ import {
 import type { RelayLaunchSources } from "./relay-settings.js";
 import { resolveGitProcessPolicy } from "../utils/git-process-scheduler.js";
 import { normalizeDaemonToolGroups, type ResolvedDaemonToolsConfig } from "./tools-config.js";
+import { resolveWorkspaceSandboxConfig } from "./workspace-sandbox/config.js";
 
 export {
   loadPersistedConfig,
@@ -716,6 +718,7 @@ export type ResolvedDaemonSettings = Pick<
   | "idleRuntimeCleanup"
   | "resumeOnStartup"
   | "resumePrompt"
+  | "agentShell"
   | "providerCatalogRefreshTimeoutMs"
   | "metadataGeneration"
   | "providerOverrides"
@@ -754,6 +757,10 @@ export function resolveConfigFromPersisted(
     voiceLlmProvider: voiceLlm.provider,
     voiceLlmProviderExplicit: voiceLlm.providerExplicit,
     voiceLlmModel: voiceLlm.model,
+    workspaceSandbox: resolveWorkspaceSandboxConfig({
+      persisted: persisted.daemon?.workspaceSandbox,
+      env,
+    }).config,
     agentProviderSettings: extractAgentProviderSettings(settings.providerOverrides),
     log: resolveLogConfigFromEnv(env, persisted),
     configReload: {
@@ -795,6 +802,7 @@ export function resolveReloadableConfig(
     relayPublicUseTls: relay.publicUseTls,
     idleRuntimeCleanup: persisted.agents?.idleRuntimeCleanup ?? true,
     ...resolveRestartRecoveryConfig(persisted.agents),
+    agentShell: normalizeAgentShell(persisted.agents?.shell),
     providerCatalogRefreshTimeoutMs: persisted.agents?.catalogRefreshTimeoutMs,
     metadataGeneration: persisted.agents?.metadataGeneration,
     providerOverrides: extractProviderOverrides(
@@ -872,6 +880,11 @@ function resolveCoreDaemonOverridePaths(
   }
   if (env.PASEO_APP_BASE_URL !== undefined) paths.push("app.baseUrl");
   if (env.PASEO_PASSWORD?.trim()) paths.push("daemon.auth.password");
+  if (env.PASEO_WORKSPACE_SANDBOX?.trim()) paths.push("daemon.workspaceSandbox.mode");
+  if (env.PASEO_WORKSPACE_MEMORY?.trim()) paths.push("daemon.workspaceSandbox.memory");
+  if (env.PASEO_WORKSPACE_SWAP?.trim()) paths.push("daemon.workspaceSandbox.swap");
+  if (env.PASEO_WORKSPACE_CPU?.trim()) paths.push("daemon.workspaceSandbox.cpu");
+  if (env.PASEO_WORKSPACE_TASKS?.trim()) paths.push("daemon.workspaceSandbox.tasks");
   return paths;
 }
 

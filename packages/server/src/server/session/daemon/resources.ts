@@ -77,6 +77,18 @@ export interface ResourceNetIface {
   txBps: number;
 }
 
+export interface ResourceWorkspaceCgroup {
+  name: string;
+  workspaceId?: string;
+  memoryBytes: number;
+  memoryMaxBytes: number | null;
+  swapBytes: number;
+  pidsCurrent: number;
+  pidsMax: number | null;
+  cpuUsageUsec: number;
+  oomKills: number;
+}
+
 export interface ResourcesSnapshot {
   hostname: string;
   platform: string;
@@ -110,6 +122,7 @@ export interface ResourcesSnapshot {
   nvme: ResourceNvme[];
   mounts: ResourceMount[];
   processes: ResourceProcess[];
+  workspaceCgroups?: ResourceWorkspaceCgroup[];
 }
 
 interface PrevSampleState {
@@ -1591,6 +1604,92 @@ function parseSysctlCount(raw: string | null): number {
   return Number(raw?.trim() ?? 0) || 0;
 }
 
+/** Maps cgroup leaf names back to workspace ids via workspace-sandboxes.json, if available. */
+async function readWorkspaceIdsByCgroupName(paseoHome?: string): Promise<Map<string, string>> {
+  const idByCgroupName = new Map<string, string>();
+  if (!paseoHome) return idByCgroupName;
+  const ledgerText = await readText(path.join(paseoHome, "workspace-sandboxes.json"));
+  if (!ledgerText) return idByCgroupName;
+  try {
+    const parsed = JSON.parse(ledgerText) as {
+      workspaces?: Record<string, { cgroupPaths?: string[] }>;
+    };
+    for (const [workspaceId, entry] of Object.entries(parsed.workspaces ?? {})) {
+      for (const cgPath of entry.cgroupPaths ?? []) {
+        idByCgroupName.set(path.posix.basename(cgPath), workspaceId);
+      }
+    }
+  } catch {
+    // Ignore unreadable ledger.
+  }
+  return idByCgroupName;
+}
+
+async function collectLinuxWorkspaceCgroups(
+  paseoHome?: string,
+): Promise<ResourceWorkspaceCgroup[]> {
+  let wsRoot = process.env.PASEO_WORKSPACE_CGROUP_ROOT?.trim();
+  if (!wsRoot) {
+    const selfCg = /^0::(.*)$/m.exec((await readText("/proc/self/cgroup")) ?? "")?.[1]?.trim();
+    if (selfCg?.endsWith("/daemon")) {
+      wsRoot = path.posix.join("/sys/fs/cgroup", path.posix.dirname(selfCg), "workspaces");
+    }
+  }
+  if (!wsRoot) return [];
+
+  const idByCgroupName = await readWorkspaceIdsByCgroupName(paseoHome);
+
+  let entries: string[];
+  try {
+    entries = (await fs.readdir(wsRoot)).filter((name) => name.startsWith("ws_")).sort();
+  } catch {
+    return [];
+  }
+
+  const parseNum = (raw: string | null): number => {
+    const n = Number(raw?.trim());
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+  const parseOptNum = (raw: string | null): number | null => {
+    const t = raw?.trim();
+    if (!t || t === "max") return null;
+    const n = Number(t);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+
+  const stats = await Promise.all(
+    entries.map(async (name): Promise<ResourceWorkspaceCgroup | null> => {
+      const dir = path.posix.join(wsRoot!, name);
+      const [memCur, memMax, swapCur, pidsCur, pidsMax, cpuStat, memEvents] = await Promise.all([
+        readText(path.posix.join(dir, "memory.current")),
+        readText(path.posix.join(dir, "memory.max")),
+        readText(path.posix.join(dir, "memory.swap.current")),
+        readText(path.posix.join(dir, "pids.current")),
+        readText(path.posix.join(dir, "pids.max")),
+        readText(path.posix.join(dir, "cpu.stat")),
+        readText(path.posix.join(dir, "memory.events")),
+      ]);
+      if (memCur === null && pidsCur === null) return null;
+      const cpuUsage = Number(/^usage_usec\s+(\d+)/m.exec(cpuStat ?? "")?.[1] ?? 0);
+      const oomKills = Number(/^oom_kill\s+(\d+)/m.exec(memEvents ?? "")?.[1] ?? 0);
+      const workspaceId = idByCgroupName.get(name);
+      return {
+        name,
+        workspaceId,
+        memoryBytes: parseNum(memCur),
+        memoryMaxBytes: parseOptNum(memMax),
+        swapBytes: parseNum(swapCur),
+        pidsCurrent: parseNum(pidsCur),
+        pidsMax: parseOptNum(pidsMax),
+        cpuUsageUsec: Number.isFinite(cpuUsage) ? cpuUsage : 0,
+        oomKills: Number.isFinite(oomKills) ? oomKills : 0,
+      };
+    }),
+  );
+
+  return stats.filter((item): item is ResourceWorkspaceCgroup => item !== null);
+}
+
 async function collectLinuxSnapshot(
   hostname: string,
   nowMs: number,
@@ -1598,6 +1697,7 @@ async function collectLinuxSnapshot(
   elapsedSec: number,
   prev: PrevSampleState | null,
   includeFs: boolean,
+  paseoHome?: string,
 ): Promise<ResourcesSnapshot> {
   const gpuData = await collectLinuxGpus();
   const [
@@ -1610,6 +1710,7 @@ async function collectLinuxSnapshot(
     homeStat,
     fsData,
     procData,
+    workspaceCgroups,
   ] = await Promise.all([
     readText("/proc/meminfo"),
     readText("/proc/vmstat"),
@@ -1625,6 +1726,7 @@ async function collectLinuxSnapshot(
       prev?.procSockets ?? new Map(),
       gpuData.nvProcVram,
     ),
+    collectLinuxWorkspaceCgroups(paseoHome),
   ]);
 
   const mem = memText ? parseMeminfo(memText) : defaultMeminfo();
@@ -1680,10 +1782,14 @@ async function collectLinuxSnapshot(
     nvme: fsData.nvme,
     mounts: fsData.mounts,
     processes: procData.processes,
+    ...(workspaceCgroups.length > 0 ? { workspaceCgroups } : {}),
   };
 }
 
-export async function collectHostResourcesSnapshot(includeFs = true): Promise<ResourcesSnapshot> {
+export async function collectHostResourcesSnapshot(
+  includeFs = true,
+  options?: { paseoHome?: string },
+): Promise<ResourcesSnapshot> {
   const nowMs = Date.now();
   const hostname = os.hostname();
   const platform = process.platform;
@@ -1695,5 +1801,13 @@ export async function collectHostResourcesSnapshot(includeFs = true): Promise<Re
   if (platform !== "linux") {
     return collectNonLinuxSnapshot(platform, hostname, nowMs, cores, elapsedSec, prev);
   }
-  return collectLinuxSnapshot(hostname, nowMs, cores, elapsedSec, prev, includeFs);
+  return collectLinuxSnapshot(
+    hostname,
+    nowMs,
+    cores,
+    elapsedSec,
+    prev,
+    includeFs,
+    options?.paseoHome,
+  );
 }

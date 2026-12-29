@@ -128,6 +128,12 @@ import { createSpeechSettingsOwner } from "./speech/speech-settings.js";
 import { ensureUnarchivedAgentLoaded } from "./agent/agent-loading.js";
 import { AgentProcessStore } from "./agent/agent-process/agent-process-store.js";
 import { AgentManager } from "./agent/agent-manager.js";
+import {
+  discoverAvailableAgentShells,
+  hasExplicitProviderShell,
+  normalizeAgentShell,
+  resolveInheritedAgentShell,
+} from "./agent/agent-shell.js";
 import { AgentProjector } from "./agent/agent-projections.js";
 import {
   createStoredAgentTimeline,
@@ -199,6 +205,15 @@ import {
 import { withTerminalCreateHook } from "../terminal/terminal-create-hook.js";
 import { applyTerminalAgentHookSetting } from "../terminal/agent-hooks/terminal-agent-hook-setting.js";
 import { daemonKeyFingerprint, loadOrCreateDaemonKeyPair } from "./daemon-keypair.js";
+import {
+  computeDiscoveryId,
+  computeShortKeyFingerprint,
+  DEFAULT_LAN_DISCOVERY_GROUP,
+  DEFAULT_LAN_DISCOVERY_PORT,
+  DEFAULT_LAN_PAIRING_PORT,
+  LanDiscoveryService,
+  LanPairingService,
+} from "./lan-discovery/index.js";
 import { createRelayControl } from "./relay-control.js";
 import { createRelayRuntime } from "./relay-runtime.js";
 import { resolveRelayLocks, resolveRelayRuntimeConfig } from "./relay-settings.js";
@@ -289,6 +304,11 @@ import {
 import { BuiltinPluginLoader } from "./plugins/builtin/index.js";
 import { ManagedPluginSources } from "./plugins/managed-source.js";
 import { ProjectIconStore } from "../utils/project-custom-icon.js";
+import {
+  resolveWorkspaceSandboxConfig,
+  WorkspaceSandboxManager,
+  type ResolvedWorkspaceSandboxConfig,
+} from "./workspace-sandbox/index.js";
 
 const MCP_DEBUG_BATCH_LIMIT = 10;
 const MCP_DEBUG_SECRET = "[redacted]";
@@ -462,12 +482,14 @@ export interface PaseoDaemonConfig {
   voiceLlmProvider?: AgentProvider | null;
   voiceLlmProviderExplicit?: boolean;
   voiceLlmModel?: string | null;
+  workspaceSandbox?: ResolvedWorkspaceSandboxConfig;
   dictationFinalTimeoutMs?: number;
   downloadTokenTtlMs?: number;
   agentProviderSettings?: AgentProviderRuntimeSettingsMap;
   idleRuntimeCleanup?: boolean;
   resumeOnStartup?: boolean;
   resumePrompt?: string;
+  agentShell?: string | null;
   providerCatalogRefreshTimeoutMs?: number;
   metadataGeneration?: {
     providers?: Array<{
@@ -635,7 +657,15 @@ function isListenOverridden(config: PaseoDaemonConfig): boolean {
   return config.configReload?.overrideControlledPaths.includes("daemon.listen") === true;
 }
 
-function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): MutableDaemonConfig {
+interface AgentShellHostMetadata {
+  defaultAgentShell: string | null;
+  availableAgentShells: string[];
+}
+
+function createInitialMutableDaemonConfig(
+  config: ResolvedDaemonSettings,
+  shellMetadata?: AgentShellHostMetadata,
+): MutableDaemonConfig {
   const providers = config.providerOverrides ?? {};
   const tools = resolveDaemonToolsFromConfigOptions({
     tools: config.tools,
@@ -673,6 +703,13 @@ function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): Mutab
     idleRuntimeCleanup: config.idleRuntimeCleanup !== false,
     resumeOnStartup: config.resumeOnStartup === true,
     resumePrompt: config.resumePrompt ?? "Resume working.",
+    agentShell: normalizeAgentShell(config.agentShell),
+    ...(shellMetadata
+      ? {
+          defaultAgentShell: shellMetadata.defaultAgentShell,
+          availableAgentShells: shellMetadata.availableAgentShells,
+        }
+      : {}),
     appendSystemPrompt: config.appendSystemPrompt ?? "",
     defaultSystemPrompt: config.defaultSystemPrompt ?? false,
     pluginsEnabled: config.pluginsEnabled ?? false,
@@ -798,7 +835,11 @@ async function assemblePaseoDaemon({
   const bootstrapStart = performance.now();
   const elapsed = () => `${(performance.now() - bootstrapStart).toFixed(0)}ms`;
   const daemonVersion = config.daemonVersion ?? resolveDaemonVersion(import.meta.url);
-  const initialMutableConfig = createInitialMutableDaemonConfig(config);
+  const agentShellMetadata: AgentShellHostMetadata = {
+    defaultAgentShell: resolveInheritedAgentShell(),
+    availableAgentShells: await discoverAvailableAgentShells(),
+  };
+  const initialMutableConfig = createInitialMutableDaemonConfig(config, agentShellMetadata);
   const speechService =
     dependencies.speechService ??
     createSpeechService({
@@ -826,7 +867,7 @@ async function assemblePaseoDaemon({
           relayEnabledFallback: config.configReload?.relayEnabledFallback,
         });
         return {
-          mutable: createInitialMutableDaemonConfig(reloaded),
+          mutable: createInitialMutableDaemonConfig(reloaded, agentShellMetadata),
           listen: config.configReload
             ? resolveListenAddress(resolveReloadEnv(config), config.configReload.cli, persisted)
             : persisted.daemon?.listen,
@@ -878,6 +919,30 @@ async function assemblePaseoDaemon({
   });
 
   const serverId = getOrCreateServerId(config.paseoHome, { logger });
+  const workspaceSandboxConfig =
+    config.workspaceSandbox ??
+    resolveWorkspaceSandboxConfig({
+      persisted: config.configReload?.startupPersisted?.daemon?.workspaceSandbox,
+      env: resolveReloadEnv(config),
+    }).config;
+  const workspaceSandbox = new WorkspaceSandboxManager({
+    paseoHome: config.paseoHome,
+    config: workspaceSandboxConfig,
+    env: resolveReloadEnv(config),
+    logger: logger.child({ module: "workspace-sandbox" }),
+  });
+  await workspaceSandbox.initialize();
+  daemonConfigStore.attachWorkspaceSandboxOwner(workspaceSandbox);
+  if (workspaceSandbox.enabled) {
+    logger.info(
+      {
+        mode: workspaceSandboxConfig.mode,
+        activeBackend: workspaceSandbox.activeBackend,
+        cgroupRoot: workspaceSandbox.getStatus().cgroupRoot,
+      },
+      "Workspace sandbox initialized",
+    );
+  }
   let boundListenTarget: ListenTarget | null = null;
   let loopbackAgentEndpoint: LoopbackAgentEndpoint | null = null;
   let workspaceRegistry: SqliteWorkspaceRegistry | null = null;
@@ -892,7 +957,7 @@ async function assemblePaseoDaemon({
       terminalWorkerReady = ready;
     },
   }).then((manager) => {
-    const hooked = withTerminalCreateHook(manager, pluginRuntime);
+    const hooked = withTerminalCreateHook(manager, pluginRuntime, workspaceSandbox);
     onTerminalManagerCreated(hooked);
     return hooked;
   });
@@ -996,6 +1061,7 @@ async function assemblePaseoDaemon({
     appBaseUrl = typeof value === "string" ? value : "https://app.paseo.sh";
   });
   let wsServer: VoiceAssistantWebSocketServer | null = null;
+  let lanServices: { discovery: LanDiscoveryService; pairing: LanPairingService } | null = null;
   let scriptHealthMonitor!: ScriptHealthMonitor;
   const emitScriptStatus = createScriptStatusEmitter({
     sessions: () =>
@@ -1411,12 +1477,16 @@ async function assemblePaseoDaemon({
   const agentManager = new AgentManager({
     pluginLifecycle: pluginRuntime,
     pluginSessions: pluginRuntime,
+    workspaceSandbox,
     clients: initialAgentManagerState.clients,
     providerDefinitions: initialAgentManagerState.providerDefinitions,
     registry: agentStorage,
     timeline,
     appendSystemPrompt: config.appendSystemPrompt,
     defaultSystemPromptEnabled: config.defaultSystemPrompt,
+    agentShell: normalizeAgentShell(config.agentShell),
+    hasExplicitProviderShell: (provider) =>
+      hasExplicitProviderShell(provider, daemonConfigStore.get().providers),
     resolvePaseoToolsConfig: () => resolveDaemonToolsFromMutableConfig(daemonConfigStore.get()),
     onWorkspaceStateMayHaveChanged: ({ cwd }) => {
       workspaceGitService.onWorkspaceStateMayHaveChanged(cwd);
@@ -1674,11 +1744,15 @@ async function assemblePaseoDaemon({
     getWorkspace: (workspaceIdToCheck) => workspaceRegistry.get(workspaceIdToCheck),
   });
   const workspaceArchiveFactory: WorkspaceArchiveFactory = (archiveDeps) =>
-    createWorkspaceArchive(archiveDeps, { extraChecks: [pluginWorkspaceArchiveCheck] });
+    createWorkspaceArchive(
+      { ...archiveDeps, workspaceSandbox: archiveDeps.workspaceSandbox ?? workspaceSandbox },
+      { extraChecks: [pluginWorkspaceArchiveCheck] },
+    );
   const buildDaemonWorkspaceArchiveDependencies = (
     overrides: Partial<ArchiveDependencies> = {},
   ): ArchiveDependencies => ({
     lifecycle: pluginRuntime,
+    workspaceSandbox,
     paseoHome: config.paseoHome,
     paseoWorktreesBaseRoot: config.worktreesRoot,
     worktreeManagers: pluginRuntime,
@@ -1748,6 +1822,7 @@ async function assemblePaseoDaemon({
     return createPaseoWorktreeWorkflow(
       {
         lifecycle: pluginRuntime,
+        workspaceSandbox,
         paseoHome: config.paseoHome,
         worktreesRoot: config.worktreesRoot,
         createPaseoWorktree: async (workflowInput) => {
@@ -2193,6 +2268,7 @@ async function assemblePaseoDaemon({
         assertWorkspaceAutomationAllowedForWorkspace(workspaceRegistry, workspaceId),
       getGlobalServicePorts: () => daemonConfigStore.readServicePorts(),
       lifecycle: pluginRuntime,
+      workspaceSandbox,
     }),
     markWorkspaceArchiving,
     clearWorkspaceArchiving,
@@ -2579,6 +2655,9 @@ async function assemblePaseoDaemon({
             daemonConfigStore.onFieldChange("defaultSystemPrompt", (value) => {
               agentManager.setDefaultSystemPromptEnabled(value === true);
             });
+            daemonConfigStore.onFieldChange("agentShell", (value) => {
+              agentManager.setAgentShell(typeof value === "string" ? value : null);
+            });
             if (boundListenTarget.type === "tcp") {
               logger.info(
                 {
@@ -2621,6 +2700,7 @@ async function assemblePaseoDaemon({
                 startPaused: true,
                 workspaceFileObserver,
                 projectConfigStore,
+                workspaceSandbox,
                 database,
               },
               workspaceAutoName,
@@ -2725,6 +2805,73 @@ async function assemblePaseoDaemon({
             wsServer.beginAcceptingConnections();
             relayRuntime.start();
             await hubRelationships.start();
+
+            const lanDiscoveryEnabled =
+              process.env.PASEO_LAN_DISCOVERY === "1" ||
+              (process.env.PASEO_LAN_DISCOVERY !== "0" && !process.env.VITEST);
+            if (lanDiscoveryEnabled) {
+              const envDiscoveryPort = Number(process.env.PASEO_LAN_DISCOVERY_PORT);
+              const discoveryPort =
+                Number.isInteger(envDiscoveryPort) &&
+                envDiscoveryPort >= 1 &&
+                envDiscoveryPort <= 65535
+                  ? envDiscoveryPort
+                  : DEFAULT_LAN_DISCOVERY_PORT;
+              const envPairingPort = Number(process.env.PASEO_LAN_PAIRING_PORT);
+              const pairingPort =
+                Number.isInteger(envPairingPort) && envPairingPort >= 0 && envPairingPort <= 65535
+                  ? envPairingPort
+                  : DEFAULT_LAN_PAIRING_PORT;
+              const discoveryGroup =
+                process.env.PASEO_LAN_DISCOVERY_GROUP?.trim() || DEFAULT_LAN_DISCOVERY_GROUP;
+              const lanDiscoveryId = computeDiscoveryId(serverId, daemonKeyPair.publicKeyB64);
+              const lanKeyFingerprint = computeShortKeyFingerprint(daemonKeyPair.publicKeyB64);
+              let pairingServiceRef: LanPairingService | null = null;
+              const discoveryService = new LanDiscoveryService({
+                discoveryId: lanDiscoveryId,
+                keyFingerprint: lanKeyFingerprint,
+                getLabel: () => getHostName(),
+                getMachineKind: () => getCachedHostMachineKind(),
+                version: daemonVersion,
+                getPairingPort: () => pairingServiceRef?.getPairingPort() ?? null,
+                getRelayEnabled: () => relayControl.settings().enabled,
+                enabled: true,
+                multicastGroup: discoveryGroup,
+                port: discoveryPort,
+                allowLoopback: true,
+                logger,
+              });
+              const pairingService = new LanPairingService({
+                paseoHome: config.paseoHome,
+                serverId,
+                daemonKeyPair: daemonKeyPair.keyPair,
+                daemonPublicKeyB64: daemonKeyPair.publicKeyB64,
+                getLabel: () => getHostName(),
+                accessService,
+                connectedHosts: wsServer.getConnectedHosts(),
+                discovery: discoveryService,
+                relayControl,
+                appBaseUrl,
+                attachLanSocket: async (ws, metadata) => {
+                  await wsServer?.attachExternalSocket(ws, metadata);
+                },
+                enabled: true,
+                preferredPort: pairingPort,
+                allowLoopback: true,
+                logger,
+              });
+              pairingServiceRef = pairingService;
+              const boundPairingPort = await pairingService.start();
+              if (boundPairingPort !== null) {
+                await discoveryService.start();
+                wsServer.setLanRuntime({
+                  discovery: discoveryService,
+                  pairing: pairingService,
+                  connectedHosts: wsServer.getConnectedHosts(),
+                });
+                lanServices = { discovery: discoveryService, pairing: pairingService };
+              }
+            }
           };
 
           logAndResolve().then(resolve, reject);
@@ -2753,6 +2900,11 @@ async function assemblePaseoDaemon({
       restartRecovery.close();
       await disposeWorkspaceReconciliation();
       await scheduleService.stop().catch(() => undefined);
+      if (lanServices) {
+        await lanServices.discovery.stop().catch(() => undefined);
+        await lanServices.pairing.stop().catch(() => undefined);
+        lanServices = null;
+      }
       agentMcpTokens.clear();
       await ownerListener?.close().catch(() => undefined);
       ownerListener = null;
@@ -2882,6 +3034,11 @@ async function assemblePaseoDaemon({
       }
       await speechService.stop();
       await scheduleService.stop().catch(() => undefined);
+      if (lanServices) {
+        await lanServices.discovery.stop().catch(() => undefined);
+        await lanServices.pairing.stop().catch(() => undefined);
+        lanServices = null;
+      }
       await relayRuntime.stop().catch(() => undefined);
       await listeners.stop();
       if (wsServer) {

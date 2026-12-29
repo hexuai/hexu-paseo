@@ -150,6 +150,8 @@ export interface AccessHelloEvidence<Admission = AccessAdmission> {
   /** Carries the host password sent in the hello, the device key and the invitation. */
   hello: WSHelloMessage;
   transport?: "direct" | "relay";
+  /** When true, this socket strictly forbids unprotected admission (e.g. encrypted LAN listener). */
+  requireAuth?: boolean;
   /** Caller source key for password attempt backoff isolation. */
   sourceKey?: string;
   /** The host password sent as a direct connection opened. */
@@ -705,11 +707,11 @@ export class AccessService {
         authMethod: "password",
       };
     }
-    if (this.isInviteMandatoryOn(evidence.transport ?? "direct")) {
+    if (evidence.requireAuth || this.isInviteMandatoryOn(evidence.transport ?? "direct")) {
       return {
         kind: "rejected",
         reason: "auth_required",
-        message: "Invite required",
+        message: evidence.requireAuth ? "Pairing or sign-in required" : "Invite required",
         authMethod: provenDevice ? "device_key" : "unprotected",
       };
     }
@@ -905,6 +907,40 @@ export class AccessService {
         provenDevice,
       }),
     };
+  }
+
+  /** Enrolls an Ed25519 device key verified through an authenticated LAN PIN pairing handshake. */
+  enrollLanPairedDevice(input: {
+    publicKeyB64: string;
+    label: string;
+    clientType: string;
+  }): AccessCredentialSummary {
+    if (!isValidEd25519PublicKeyB64(input.publicKeyB64)) {
+      throw new AccessError("invalid_input", "Invalid Ed25519 device public key");
+    }
+    const enrolled = this.store.enrollCallerDevice({
+      accountId: "owner",
+      alg: "ed25519",
+      publicKeyB64: input.publicKeyB64,
+      label: sanitizeClientDisplayText(input.label, 128) ?? input.clientType,
+      clientType: input.clientType,
+      onSavedSignIn: false,
+    });
+    this.emitReplacedSignIn(enrolled.replaced);
+    if (enrolled.created) {
+      this.emit({ kind: "accounts_changed" });
+    }
+    return enrolled.credential;
+  }
+
+  /**
+   * Ensures relay requires authentication when no host password is set, so enabling relay
+   * automatically during pairing never exposes an unauthenticated daemon.
+   */
+  ensureRelayProtectedIfNoPassword(): void {
+    if (this.hasHostPassword() || this.getPolicy().relayRequiresAuth) return;
+    const change = this.applyPolicy(undefined, { relayRequiresAuth: true });
+    this.emit({ kind: "policy_changed", ...change });
   }
 
   private saveOwnerSignIn(device: ProvenDeviceIdentity): AccessCredentialSummary {
