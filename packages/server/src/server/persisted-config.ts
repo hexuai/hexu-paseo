@@ -418,6 +418,17 @@ export const PersistedConfigSchema = z
           })
           .strict()
           .optional(),
+        lanPairing: z
+          .object({
+            enabled: z
+              .boolean()
+              .optional()
+              .describe(
+                "Announce this daemon on the local network and accept PIN pairing from it. Defaults to true. Read at daemon start.",
+              ),
+          })
+          .strict()
+          .optional(),
         // COMPAT(serviceProxyRemoved): added in v0.19.0, remove after 2027-06-01.
         // Parsed and ignored so existing config.json files do not fail strict validation on boot.
         serviceProxy: z

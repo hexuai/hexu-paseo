@@ -39,6 +39,16 @@ export function isLoopbackAddress(raw: string | undefined | null): boolean {
   return octets !== null && octets[0] === 127;
 }
 
+function isPrivateIpv4([a, b]: [number, number, number, number]): boolean {
+  return (
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
 /**
  * Accepts RFC 1918 private LAN, IPv4/IPv6 link-local, CGNAT/Tailscale (100.64.0.0/10),
  * IPv6 ULA (fc00::/7), and optionally loopback. Rejects public, multicast, unspecified,
@@ -49,42 +59,12 @@ export function isAllowedLanAddress(
   options?: { allowLoopback?: boolean },
 ): boolean {
   const addr = normalizeRemoteAddress(raw);
-  if (!addr) return false;
-  const allowLoopback = options?.allowLoopback ?? true;
-
   const family = isIP(addr);
-  if (family === 4) {
-    const octets = parseIpv4Octets(addr);
-    if (!octets) return false;
-    const [a, b, , d] = octets;
-    if (a === 0 || a >= 224) return false; // unspecified, multicast, reserved, broadcast
-    if (a === 127) return allowLoopback;
-    if (a === 10) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (d === 255) return false;
-    return false;
-  }
-
-  if (family === 6) {
-    const lower = addr.toLowerCase();
-    if (lower === "::1") return allowLoopback;
-    if (lower === "::" || lower.startsWith("ff")) return false;
-    if (
-      lower.startsWith("fe8") ||
-      lower.startsWith("fe9") ||
-      lower.startsWith("fea") ||
-      lower.startsWith("feb")
-    ) {
-      return true;
-    }
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
-    return false;
-  }
-
-  return false;
+  if (family === 0) return false;
+  if (isLoopbackAddress(addr)) return options?.allowLoopback ?? true;
+  if (family === 6) return /^(?:fe[89ab]|f[cd])/i.test(addr);
+  const octets = parseIpv4Octets(addr);
+  return octets !== null && isPrivateIpv4(octets);
 }
 
 /** Whether a saved connection is the encrypted direct URL that LAN pairing produces. */
@@ -156,7 +136,7 @@ export function sanitizeLanLabel(
 ): string {
   if (typeof raw !== "string") return fallback;
   const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+    .replace(/\p{Cc}/gu, "")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 64);

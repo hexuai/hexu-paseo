@@ -62,6 +62,7 @@ describe("isolated test daemon env", () => {
     expect(isolated.USERPROFILE).toBe("/tmp/throwaway-home");
     expect(isolated.PATH).toBe("/usr/local/bin:/usr/bin");
     expect(isolated.UNRELATED_FLAG).toBe("keep-me");
+    expect(isolated.PASEO_LAN_DISCOVERY).toBe("0");
     for (const key of Object.keys(REPRESENTATIVE_PROTECTED_ENV_VARS)) {
       expect(isolated[key]).toBeUndefined();
       expect(key in isolated).toBe(false);

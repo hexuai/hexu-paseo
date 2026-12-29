@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import dgram from "node:dgram";
+import { once } from "node:events";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { ed25519 } from "@noble/curves/ed25519.js";
@@ -26,6 +28,9 @@ import { DaemonPasswordStore } from "../auth/daemon-password-store.js";
 import { ConnectedHosts } from "../connected-hosts/index.js";
 import { isPairedLanConnection } from "./network.js";
 import type { RelayControl } from "../relay-control.js";
+
+// Pairing loads this on first use. Compiling it here keeps those seconds out of a test's time limit.
+await import("@getpaseo/client/node");
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -147,9 +152,27 @@ describe("SPAKE2 PAKE & AES-256-GCM pairing crypto", () => {
 });
 
 describe("Two-daemon LAN discovery and PIN pairing end-to-end", () => {
+  /** A free port and a random group, used on loopback only. */
+  async function createDiscoveryNetwork() {
+    const probe = dgram.createSocket("udp4");
+    probe.bind(0);
+    await once(probe, "listening");
+    const { port } = probe.address();
+    probe.close();
+    await once(probe, "close");
+    const [high, low] = randomBytes(2);
+    return {
+      port,
+      multicastGroup: `239.254.${high}.${low}`,
+      listInterfaces: () => [
+        { name: "lo", address: "127.0.0.1", netmask: "255.0.0.0", internal: true },
+      ],
+    };
+  }
+
   async function createTestNode(
     name: string,
-    discoveryPort: number,
+    network: Awaited<ReturnType<typeof createDiscoveryNetwork>>,
     relayInitiallyEnabled: boolean,
   ) {
     const home = await createTempDir(`paseo-lan-${name}-`);
@@ -224,7 +247,7 @@ describe("Two-daemon LAN discovery and PIN pairing end-to-end", () => {
       version: "0.23.0",
       getPairingPort: () => pairingRef?.getPairingPort() ?? null,
       getRelayEnabled: () => relayEnabled,
-      port: discoveryPort,
+      ...network,
       allowLoopback: true,
     });
     const pairing = new LanPairingService({
@@ -262,20 +285,17 @@ describe("Two-daemon LAN discovery and PIN pairing end-to-end", () => {
   }
 
   test("discovers peer, enforces PIN attempt cap, pairs with SPAKE2, enrolls keys, and enables protected relay", async () => {
-    const discoveryPort = 47000 + Math.floor(Math.random() * 10000);
-    const nodeA = await createTestNode("laptop-a", discoveryPort, false);
-    const nodeB = await createTestNode("studio-b", discoveryPort, false);
-
-    // Wait for UDP multicast discovery to find nodeB from nodeA
-    const deadline = Date.now() + 4000;
-    while (
-      Date.now() < deadline &&
-      !nodeA.discovery.listPeers().some((p) => p.label === "studio-b")
-    ) {
-      nodeA.discovery.probe();
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    const peerB = nodeA.discovery.listPeers().find((p) => p.label === "studio-b");
+    const network = await createDiscoveryNetwork();
+    const nodeA = await createTestNode("laptop-a", network, false);
+    const findB = () => nodeA.discovery.listPeers().find((p) => p.label === "studio-b");
+    const discovered = new Promise<void>((resolve) => {
+      nodeA.discovery.observe(() => {
+        if (findB()) resolve();
+      });
+    });
+    const nodeB = await createTestNode("studio-b", network, false);
+    await discovered;
+    const peerB = findB();
     expect(peerB).toBeDefined();
     expect(peerB!.keyFingerprint).toBe(computeShortKeyFingerprint(nodeB.daemonPublicKeyB64));
     expect(peerB!.relayEnabled).toBe(false);
@@ -373,8 +393,8 @@ describe("Two-daemon LAN discovery and PIN pairing end-to-end", () => {
   });
 
   test("LAN encrypted listener enforces authentication even when daemon access mode is open", async () => {
-    const discoveryPort = 47000 + Math.floor(Math.random() * 10000);
-    const nodeB = await createTestNode("open-host-b", discoveryPort, false);
+    const network = await createDiscoveryNetwork();
+    const nodeB = await createTestNode("open-host-b", network, false);
 
     // Access mode is open and no password is set.
     expect(nodeB.accessService.getPolicy().mode).toBe("open");

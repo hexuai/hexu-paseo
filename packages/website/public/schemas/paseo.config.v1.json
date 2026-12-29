@@ -264,6 +264,16 @@
           },
           "additionalProperties": false
         },
+        "lanPairing": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "description": "Announce this daemon on the local network and accept PIN pairing from it. Defaults to true. Read at daemon start.",
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "serviceProxy": {
           "description": "Deprecated and ignored. Removed in favor of tunnel providers such as Cloudflare Tunnel and Tailscale Funnel.",
           "type": "object",

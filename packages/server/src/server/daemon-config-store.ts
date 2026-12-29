@@ -1063,21 +1063,14 @@ export class DaemonConfigStore {
         ? this.passwordOwner.reloadFromPersisted(persisted.daemon?.auth?.password)
         : null;
     if (passwordChange?.changed) appliedPaths.push("daemon.auth.password");
-    const workspaceSandboxChanged = changedSinceLastApply.filter((path) =>
-      pathBelongsTo(path, "daemon.workspaceSandbox"),
+    const sandboxReload = await this.reloadWorkspaceSandbox(
+      persisted,
+      changedSinceLastApply,
+      resolved.overrideControlledPaths,
     );
-    if (this.workspaceSandboxOwner && workspaceSandboxChanged.length > 0) {
-      const result = await this.workspaceSandboxOwner.reloadFromPersisted(
-        persisted.daemon?.workspaceSandbox,
-      );
-      if (result.changed) {
-        desired.workspaceSandbox = this.workspaceSandboxOwner.getWireConfig();
-        for (const path of workspaceSandboxChanged) {
-          if (!resolved.overrideControlledPaths.some((owner) => pathBelongsTo(path, owner))) {
-            appliedPaths.push(path);
-          }
-        }
-      }
+    if (sandboxReload) {
+      desired.workspaceSandbox = sandboxReload.config;
+      appliedPaths.push(...sandboxReload.appliedPaths);
     }
     const restartRequiredPaths = compactOwnedPaths(
       diffPaths(this.startupPersisted, persisted).filter((path) => {
@@ -1118,6 +1111,29 @@ export class DaemonConfigStore {
       appliedPaths: [...appliedPaths].sort(),
       restartRequiredPaths,
       overrideControlledPaths,
+    };
+  }
+
+  /** Null when the workspace sandbox settings did not change. */
+  private async reloadWorkspaceSandbox(
+    persisted: PersistedConfig,
+    changedPaths: readonly string[],
+    overrideControlledPaths: readonly string[],
+  ): Promise<{
+    config: MutableDaemonConfig["workspaceSandbox"];
+    appliedPaths: string[];
+  } | null> {
+    const changed = changedPaths.filter((path) => pathBelongsTo(path, "daemon.workspaceSandbox"));
+    if (!this.workspaceSandboxOwner || changed.length === 0) return null;
+    const result = await this.workspaceSandboxOwner.reloadFromPersisted(
+      persisted.daemon?.workspaceSandbox,
+    );
+    if (!result.changed) return null;
+    return {
+      config: this.workspaceSandboxOwner.getWireConfig(),
+      appliedPaths: changed.filter(
+        (path) => !overrideControlledPaths.some((owner) => pathBelongsTo(path, owner)),
+      ),
     };
   }
 
@@ -1450,6 +1466,31 @@ function mergeMutableAgentPatch(
   return Object.keys(next).length > 0 ? (next as PersistedConfig["agents"]) : undefined;
 }
 
+/** "none", null and blank text remove a saved value. */
+function mergeWorkspaceSandboxDaemonPatch(
+  next: NonNullable<PersistedConfig["daemon"]>,
+  patch: SupportedMutableConfigPatch["workspaceSandbox"],
+): void {
+  if (patch === undefined) return;
+  const merged: NonNullable<typeof next.workspaceSandbox> = { ...next.workspaceSandbox };
+  if (patch.mode !== undefined) {
+    if (patch.mode === "none") delete merged.mode;
+    else merged.mode = patch.mode;
+  }
+  for (const key of ["memory", "swap", "cpu"] as const) {
+    if (patch[key] === undefined) continue;
+    const value = patch[key]?.trim();
+    if (!value || value === "none") delete merged[key];
+    else merged[key] = value;
+  }
+  if (patch.tasks !== undefined) {
+    if (patch.tasks === null) delete merged.tasks;
+    else merged.tasks = patch.tasks;
+  }
+  if (Object.keys(merged).length > 0) next.workspaceSandbox = merged;
+  else delete next.workspaceSandbox;
+}
+
 function mergeMutableDaemonPatch(
   persistedDaemon: PersistedConfig["daemon"],
   patch: Omit<SupportedMutableConfigPatch, "removeProviders">,
@@ -1477,36 +1518,7 @@ function mergeMutableDaemonPatch(
   if (patch.defaultSystemPrompt !== undefined) next.defaultSystemPrompt = patch.defaultSystemPrompt;
   if (patch.terminalProfiles !== undefined) next.terminalProfiles = patch.terminalProfiles;
   if (patch.agentProfiles !== undefined) next.agentProfiles = patch.agentProfiles;
-  if (patch.workspaceSandbox !== undefined) {
-    const wsNext: NonNullable<NonNullable<PersistedConfig["daemon"]>["workspaceSandbox"]> = {
-      ...next.workspaceSandbox,
-    };
-    if (patch.workspaceSandbox.mode !== undefined) {
-      if (patch.workspaceSandbox.mode === "none") delete wsNext.mode;
-      else wsNext.mode = patch.workspaceSandbox.mode;
-    }
-    if (patch.workspaceSandbox.memory !== undefined) {
-      const val = patch.workspaceSandbox.memory?.trim();
-      if (!val || val === "none") delete wsNext.memory;
-      else wsNext.memory = val;
-    }
-    if (patch.workspaceSandbox.swap !== undefined) {
-      const val = patch.workspaceSandbox.swap?.trim();
-      if (!val || val === "none") delete wsNext.swap;
-      else wsNext.swap = val;
-    }
-    if (patch.workspaceSandbox.cpu !== undefined) {
-      const val = patch.workspaceSandbox.cpu?.trim();
-      if (!val || val === "none") delete wsNext.cpu;
-      else wsNext.cpu = val;
-    }
-    if (patch.workspaceSandbox.tasks !== undefined) {
-      if (patch.workspaceSandbox.tasks === null) delete wsNext.tasks;
-      else wsNext.tasks = patch.workspaceSandbox.tasks;
-    }
-    if (Object.keys(wsNext).length > 0) next.workspaceSandbox = wsNext;
-    else delete next.workspaceSandbox;
-  }
+  mergeWorkspaceSandboxDaemonPatch(next, patch.workspaceSandbox);
   return Object.keys(next).length > 0 ? next : undefined;
 }
 

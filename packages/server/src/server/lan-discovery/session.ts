@@ -18,7 +18,7 @@ export interface LanSessionRuntime {
 /** Adapts LAN discovery and PIN pairing to source-owned session delivery. */
 export class LanPairingSession {
   constructor(
-    private readonly runtime: LanSessionRuntime,
+    private readonly runtime: LanSessionRuntime | null,
     private readonly delivery: SessionDelivery,
     private readonly getSourceId: () => string,
     private readonly getPermissions: () => readonly DaemonPermission[],
@@ -49,11 +49,11 @@ export class LanPairingSession {
     }
   }
 
-  private async listEnrichedPeers(): Promise<LanDiscoveredPeer[]> {
-    const peers = this.runtime.discovery.listPeers();
+  private async listEnrichedPeers(runtime: LanSessionRuntime): Promise<LanDiscoveredPeer[]> {
+    const peers = runtime.discovery.listPeers();
     if (peers.length === 0) return peers;
     try {
-      const dir = await this.runtime.connectedHosts.list();
+      const dir = await runtime.connectedHosts.list();
       const byAddressPort = new Map<string, string>();
       for (const host of dir.hosts) {
         // ConnectedHosts targetDescription is e.g. `relay://192.168.1.20:46768/srv_...`
@@ -78,20 +78,27 @@ export class LanPairingSession {
   }
 
   private async execute(message: SessionInboundMessage): Promise<void> {
+    const { runtime } = this;
+    if (!runtime) {
+      throw new LanPairingError(
+        "lan_pairing_disabled",
+        "LAN pairing is off on this daemon. Check daemon.lanPairing.enabled and PASEO_LAN_DISCOVERY, then restart the daemon.",
+      );
+    }
     switch (message.type) {
       case "lan.discovery.list.request": {
         if (message.probe) {
-          this.runtime.discovery.probe();
+          runtime.discovery.probe();
         }
         if (!message.observe) {
           this.emit({
             type: "lan.discovery.list.response",
             payload: {
               requestId: message.requestId,
-              peers: await this.listEnrichedPeers(),
-              enabled: this.runtime.discovery.isEnabled(),
-              pairingPort: this.runtime.pairing.getPairingPort(),
-              selfFingerprint: this.runtime.pairing.getKeyFingerprint(),
+              peers: await this.listEnrichedPeers(runtime),
+              enabled: runtime.discovery.isEnabled(),
+              pairingPort: runtime.pairing.getPairingPort(),
+              selfFingerprint: runtime.pairing.getKeyFingerprint(),
             },
           });
           return;
@@ -99,14 +106,14 @@ export class LanPairingSession {
         let stop = () => {};
         const owner = this.delivery.begin("lan-discovery", undefined, () => stop());
         try {
-          stop = this.runtime.discovery.observe(() => {
-            void this.listEnrichedPeers()
-              .then((peers) => {
+          stop = runtime.discovery.observe(() => {
+            void this.listEnrichedPeers(runtime)
+              .then((peers) =>
                 owner.emit({
                   type: "lan.discovery.changed",
                   payload: { subscriptionId: owner.id, peers },
-                });
-              })
+                }),
+              )
               .catch(() => owner.release());
           });
           this.emit({
@@ -114,10 +121,10 @@ export class LanPairingSession {
             payload: {
               requestId: message.requestId,
               subscriptionId: owner.id,
-              peers: await this.listEnrichedPeers(),
-              enabled: this.runtime.discovery.isEnabled(),
-              pairingPort: this.runtime.pairing.getPairingPort(),
-              selfFingerprint: this.runtime.pairing.getKeyFingerprint(),
+              peers: await this.listEnrichedPeers(runtime),
+              enabled: runtime.discovery.isEnabled(),
+              pairingPort: runtime.pairing.getPairingPort(),
+              selfFingerprint: runtime.pairing.getKeyFingerprint(),
             },
           });
         } catch (error) {
@@ -133,7 +140,7 @@ export class LanPairingSession {
             type: "lan.pairing.pending.list.response",
             payload: {
               requestId: message.requestId,
-              requests: this.runtime.pairing.listPendingIncoming(),
+              requests: runtime.pairing.listPendingIncoming(),
             },
           });
           return;
@@ -141,7 +148,7 @@ export class LanPairingSession {
         let stop = () => {};
         const owner = this.delivery.begin("lan-pairing", undefined, () => stop());
         try {
-          stop = this.runtime.pairing.observe((event) => {
+          stop = runtime.pairing.observe((event) => {
             if (event.type === "incoming") {
               owner.emit({
                 type: "lan.pairing.incoming",
@@ -164,7 +171,7 @@ export class LanPairingSession {
             payload: {
               requestId: message.requestId,
               subscriptionId: owner.id,
-              requests: this.runtime.pairing.listPendingIncoming(),
+              requests: runtime.pairing.listPendingIncoming(),
             },
           });
         } catch (error) {
@@ -175,7 +182,7 @@ export class LanPairingSession {
       }
 
       case "lan.pairing.start.request": {
-        const started = await this.runtime.pairing.startPairing({
+        const started = await runtime.pairing.startPairing({
           discoveryId: message.discoveryId,
           includeRelay: message.includeRelay,
         });
@@ -190,7 +197,7 @@ export class LanPairingSession {
       }
 
       case "lan.pairing.submit_pin.request": {
-        const paired = await this.runtime.pairing.submitPin({
+        const paired = await runtime.pairing.submitPin({
           pairingId: message.pairingId,
           pin: message.pin,
           includeRelay: message.includeRelay,
@@ -210,7 +217,7 @@ export class LanPairingSession {
       }
 
       case "lan.pairing.cancel.request": {
-        await this.runtime.pairing.cancelPairing(message.pairingId);
+        await runtime.pairing.cancelPairing(message.pairingId);
         this.emit({
           type: "lan.pairing.cancel.response",
           payload: { requestId: message.requestId },

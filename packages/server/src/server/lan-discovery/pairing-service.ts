@@ -46,6 +46,7 @@ import {
   timingSafeHexEqual,
   type EncryptedEnvelope,
   type Spake2Context,
+  type Spake2InitiatorExchange,
   type Spake2ResponderState,
 } from "./pake.js";
 import type { LanDiscoveryService } from "./discovery.js";
@@ -123,6 +124,68 @@ interface ExchangeResponsePayload {
   directUrl: string;
   relayUrl: string | null;
   relayError: string | null;
+}
+
+interface ExchangeResponseBody {
+  confirmBHex?: string;
+  encryptedResponse?: EncryptedEnvelope;
+  error?: string;
+  attemptsRemaining?: number;
+}
+
+function exchangeRefusal(response: {
+  status: number;
+  body: ExchangeResponseBody | null;
+}): LanPairingError {
+  const remaining = response.body?.attemptsRemaining;
+  const suffix =
+    typeof remaining === "number" && remaining > 0
+      ? ` (${remaining} attempt${remaining === 1 ? "" : "s"} left)`
+      : "";
+  return new LanPairingError(
+    response.status === 403 ? "wrong_pin" : "pairing_failed",
+    `${response.body?.error ?? "Pairing verification failed."}${suffix}`,
+  );
+}
+
+/** Decrypts the peer's answer after checking that it knew the PIN and is the announced daemon. */
+function openExchangeResponse(
+  session: OutboundSession,
+  exchange: Spake2InitiatorExchange,
+  body: ExchangeResponseBody,
+): ExchangeResponsePayload {
+  const { confirmBHex, encryptedResponse } = body;
+  if (
+    typeof confirmBHex !== "string" ||
+    !timingSafeHexEqual(confirmBHex, exchange.confirmBHex) ||
+    !encryptedResponse
+  ) {
+    throw new LanPairingError(
+      "peer_verification_failed",
+      "Peer failed cryptographic verification. Pairing aborted.",
+    );
+  }
+  let decrypted: ExchangeResponsePayload;
+  try {
+    decrypted = decryptPairingPayload<ExchangeResponsePayload>(
+      exchange.keyBtoA,
+      exchange.prk,
+      encryptedResponse,
+    );
+  } catch {
+    throw new LanPairingError("decrypt_failed", "Could not decrypt peer pairing response.");
+  }
+  const { serverId, daemonPublicKeyB64 } = decrypted;
+  if (
+    computeDiscoveryId(serverId, daemonPublicKeyB64) !== session.peer.discoveryId ||
+    computeShortKeyFingerprint(daemonPublicKeyB64) !== session.peer.keyFingerprint
+  ) {
+    throw new LanPairingError(
+      "identity_mismatch",
+      "Peer credentials did not match the announced identity. Pairing aborted.",
+    );
+  }
+  return decrypted;
 }
 
 export type LanPairingObserverEvent =
@@ -502,81 +565,32 @@ export class LanPairingService {
     };
     const encryptedRequest = encryptPairingPayload(exchange.keyAtoB, exchange.prk, requestPayload);
 
-    const response = await this.postPeerJson<{
-      confirmBHex?: string;
-      encryptedResponse?: EncryptedEnvelope;
-      error?: string;
-      attemptsRemaining?: number;
-    }>(session.peer.address, session.peer.pairingPort, "/lan-pair/v1/exchange", {
-      pairingId: session.pairingId,
-      pAHex: exchange.pAHex,
-      confirmAHex: exchange.confirmAHex,
-      encryptedRequest,
-    });
+    const response = await this.postPeerJson<ExchangeResponseBody>(
+      session.peer.address,
+      session.peer.pairingPort,
+      "/lan-pair/v1/exchange",
+      {
+        pairingId: session.pairingId,
+        pAHex: exchange.pAHex,
+        confirmAHex: exchange.confirmAHex,
+        encryptedRequest,
+      },
+    );
 
     if (response.status !== 200 || !response.body) {
-      const remaining = response.body?.attemptsRemaining;
-      if (remaining === 0 || response.status === 404 || response.status === 410) {
-        clearTimeout(session.expiryTimer);
-        this.outbound.delete(session.pairingId);
+      if (
+        response.body?.attemptsRemaining === 0 ||
+        response.status === 404 ||
+        response.status === 410
+      ) {
+        this.endOutbound(session);
       }
-      const suffix =
-        typeof remaining === "number" && remaining > 0
-          ? ` (${remaining} attempt${remaining === 1 ? "" : "s"} left)`
-          : "";
-      throw new LanPairingError(
-        response.status === 403 ? "wrong_pin" : "pairing_failed",
-        `${response.body?.error ?? "Pairing verification failed."}${suffix}`,
-      );
+      throw exchangeRefusal(response);
     }
 
-    const { confirmBHex, encryptedResponse } = response.body;
-    if (
-      typeof confirmBHex !== "string" ||
-      !timingSafeHexEqual(confirmBHex, exchange.confirmBHex) ||
-      !encryptedResponse
-    ) {
-      clearTimeout(session.expiryTimer);
-      this.outbound.delete(session.pairingId);
-      throw new LanPairingError(
-        "peer_verification_failed",
-        "Peer failed cryptographic verification. Pairing aborted.",
-      );
-    }
-
-    let decrypted: ExchangeResponsePayload;
-    try {
-      decrypted = decryptPairingPayload<ExchangeResponsePayload>(
-        exchange.keyBtoA,
-        exchange.prk,
-        encryptedResponse,
-      );
-    } catch {
-      clearTimeout(session.expiryTimer);
-      this.outbound.delete(session.pairingId);
-      throw new LanPairingError("decrypt_failed", "Could not decrypt peer pairing response.");
-    }
-
-    // Cryptographically verify that the decrypted serverId and daemonPublicKeyB64 match the beacon!
-    const verifiedDiscoveryId = computeDiscoveryId(
-      decrypted.serverId,
-      decrypted.daemonPublicKeyB64,
-    );
-    const verifiedFingerprint = computeShortKeyFingerprint(decrypted.daemonPublicKeyB64);
-    if (
-      verifiedDiscoveryId !== session.peer.discoveryId ||
-      verifiedFingerprint !== session.peer.keyFingerprint
-    ) {
-      clearTimeout(session.expiryTimer);
-      this.outbound.delete(session.pairingId);
-      throw new LanPairingError(
-        "identity_mismatch",
-        "Peer credentials did not match the announced identity. Pairing aborted.",
-      );
-    }
-
-    clearTimeout(session.expiryTimer);
-    this.outbound.delete(session.pairingId);
+    // Past this point the peer has consumed its session, so this one ends whatever the outcome.
+    this.endOutbound(session);
+    const decrypted = openExchangeResponse(session, exchange, response.body);
 
     // Build direct URL pinned to the verified UDP source IP + pairingPort + daemonPublicKeyB64.
     const directUrl = buildEncryptedLanUrl({
@@ -586,52 +600,51 @@ export class LanPairingService {
       daemonPublicKeyB64: decrypted.daemonPublicKeyB64,
     });
 
-    let registrationId: string | null = null;
-    try {
-      const directory = await this.connectedHosts.list();
-      const existing = directory.hosts.find((host) => host.serverId === decrypted.serverId);
-      const actor = {
-        sourceId: input.actorSourceId,
-        manageSources: input.actorManageSources,
-      };
-      if (existing) {
-        const updated = await this.connectedHosts.update(
-          existing.registrationId,
-          {
-            label: sanitizeLanLabel(decrypted.label, session.peer.label),
-            connection: directUrl,
-            enabled: true,
-          },
-          actor,
-        );
-        registrationId = updated.registrationId;
-      } else {
-        const added = await this.connectedHosts.add(
-          {
-            connection: directUrl,
-            label: sanitizeLanLabel(decrypted.label, session.peer.label),
-            sourceKey: `lan:${decrypted.serverId}`,
-          },
-          actor,
-        );
-        registrationId = added.registrationId;
-      }
-    } catch (err) {
-      this.logger?.warn(
-        { err, serverId: decrypted.serverId },
-        "lan_pairing_connected_host_save_failed",
-      );
-    }
+    const registrationId = await this.saveConnectedHost(session, decrypted, directUrl, {
+      sourceId: input.actorSourceId,
+      manageSources: input.actorManageSources,
+    });
 
     return {
       serverId: decrypted.serverId,
       label: sanitizeLanLabel(decrypted.label, session.peer.label),
-      keyFingerprint: verifiedFingerprint,
+      keyFingerprint: session.peer.keyFingerprint,
       directUrl,
       relayUrl: decrypted.relayUrl ?? null,
       relayError: decrypted.relayError ?? null,
       registrationId,
     };
+  }
+
+  private endOutbound(session: OutboundSession): void {
+    clearTimeout(session.expiryTimer);
+    this.outbound.delete(session.pairingId);
+  }
+
+  /** Adds or updates the paired daemon's saved host. Null when saving failed. */
+  private async saveConnectedHost(
+    session: OutboundSession,
+    paired: ExchangeResponsePayload,
+    connection: string,
+    actor: { sourceId: string; manageSources: boolean },
+  ): Promise<string | null> {
+    const { serverId } = paired;
+    const label = sanitizeLanLabel(paired.label, session.peer.label);
+    try {
+      const directory = await this.connectedHosts.list();
+      const existing = directory.hosts.find((host) => host.serverId === serverId);
+      const saved = existing
+        ? await this.connectedHosts.update(
+            existing.registrationId,
+            { label, connection, enabled: true },
+            actor,
+          )
+        : await this.connectedHosts.add({ connection, label, sourceKey: `lan:${serverId}` }, actor);
+      return saved.registrationId;
+    } catch (err) {
+      this.logger?.warn({ err, serverId }, "lan_pairing_connected_host_save_failed");
+      return null;
+    }
   }
 
   /** Cancels either an outbound pairing session (initiator) or denies an incoming one (responder). */
@@ -976,23 +989,8 @@ export class LanPairingService {
     const rate = this.getRateState(remoteAddress);
     rate.failedAttempts = 0;
 
-    // Enroll initiator daemon device key (and optional desktop client device key) under owner account.
     const initiatorLabel = sanitizeLanLabel(payload.initiatorLabel, session.requesterLabel);
-    this.accessService.enrollLanPairedDevice({
-      publicKeyB64: payload.daemonDevicePublicKeyB64,
-      label: `Daemon: ${initiatorLabel}`,
-      clientType: "daemon",
-    });
-    if (
-      typeof payload.clientDevicePublicKeyB64 === "string" &&
-      isValidEd25519PublicKeyB64(payload.clientDevicePublicKeyB64)
-    ) {
-      this.accessService.enrollLanPairedDevice({
-        publicKeyB64: payload.clientDevicePublicKeyB64,
-        label: sanitizeLanLabel(payload.clientLabel, `TurboPaseo (${initiatorLabel})`),
-        clientType: "desktop",
-      });
-    }
+    this.enrollInitiator(payload, initiatorLabel);
 
     // Optionally enable relay safely and produce a Noise_NK relay pairing offer.
     let relayUrl: string | null = null;
@@ -1037,6 +1035,26 @@ export class LanPairingService {
       confirmBHex: verified.confirmBHex,
       encryptedResponse,
     });
+  }
+
+  /** Enrolls the initiator daemon, and its desktop client when given, under the owner account. */
+  private enrollInitiator(payload: ExchangeRequestPayload, initiatorLabel: string): void {
+    this.accessService.enrollLanPairedDevice({
+      publicKeyB64: payload.daemonDevicePublicKeyB64,
+      label: `Daemon: ${initiatorLabel}`,
+      clientType: "daemon",
+    });
+    const { clientDevicePublicKeyB64 } = payload;
+    if (
+      typeof clientDevicePublicKeyB64 === "string" &&
+      isValidEd25519PublicKeyB64(clientDevicePublicKeyB64)
+    ) {
+      this.accessService.enrollLanPairedDevice({
+        publicKeyB64: clientDevicePublicKeyB64,
+        label: sanitizeLanLabel(payload.clientLabel, `TurboPaseo (${initiatorLabel})`),
+        clientType: "desktop",
+      });
+    }
   }
 
   private handleHttpCancel(
