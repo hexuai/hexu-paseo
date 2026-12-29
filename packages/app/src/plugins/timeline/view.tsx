@@ -15,6 +15,7 @@ import { PluginInstallationProvider } from "../installation-provider";
 import { SurfaceErrorBoundary } from "../surface-error-boundary";
 import { toPluginTheme } from "../theme";
 import { resolvePluginPlatform } from "../platform";
+import { postReplyFallback } from "./post-reply";
 
 const pluginThemeMapping = (theme: Theme) => ({ theme: toPluginTheme(theme) });
 
@@ -73,6 +74,9 @@ function PluginTimelineItemBody({
   );
 
   if (!plugin || !renderer || !parsed) {
+    const fallback = postReplyFallback(item, agentId);
+    if (fallback === "empty") return null;
+    if (fallback) return <Text style={styles.unavailable}>{fallback.text}</Text>;
     return <TimelineItemUnavailable />;
   }
 
