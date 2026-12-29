@@ -1,12 +1,12 @@
 import {
-  accessSync,
+  access,
   constants as fsConstants,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
-import { mkdir, readdir, readFile, rmdir, writeFile } from "node:fs/promises";
+  mkdir,
+  readdir,
+  readFile,
+  rmdir,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import type { LaunchWrap } from "../../utils/launch-wrap.js";
 import { daemonHomeTag, workspaceSandboxTag, type WorkspaceSandboxLimits } from "./config.js";
@@ -38,11 +38,12 @@ export interface LinuxWorkspaceCgroupStats {
   oomKills: number | null;
 }
 
-function readTextSync(filePath: string): string | undefined {
+async function exists(file: string): Promise<boolean> {
   try {
-    return readFileSync(filePath, "utf8");
+    await access(file);
+    return true;
   } catch {
-    return undefined;
+    return false;
   }
 }
 
@@ -54,10 +55,10 @@ async function readText(filePath: string): Promise<string | undefined> {
   }
 }
 
-function isWritableDir(dirPath: string): boolean {
+async function isWritableDir(dirPath: string): Promise<boolean> {
   try {
-    accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
-    return existsSync(path.join(dirPath, "cgroup.controllers"));
+    await access(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+    return exists(path.join(dirPath, "cgroup.controllers"));
   } catch {
     return false;
   }
@@ -75,11 +76,11 @@ export function isSafeWorkspaceCgroupPath(cgroupDir: string): boolean {
   return leaf.startsWith("ws_");
 }
 
-function collectSelfAndAncestors(): Set<number> {
+async function collectSelfAndAncestors(): Promise<Set<number>> {
   const protectedPids = new Set<number>([process.pid]);
   let current = process.pid;
   for (let depth = 0; depth < 64 && current > 1; depth += 1) {
-    const status = readTextSync(`/proc/${current}/status`);
+    const status = await readText(`/proc/${current}/status`);
     const ppid = Number(/^PPid:\s+(\d+)/m.exec(status ?? "")?.[1] ?? 0);
     if (!Number.isInteger(ppid) || ppid <= 1 || protectedPids.has(ppid)) break;
     protectedPids.add(ppid);
@@ -88,14 +89,14 @@ function collectSelfAndAncestors(): Set<number> {
   return protectedPids;
 }
 
-function enableAvailableControllers(cgroupDir: string): string[] {
+export async function enableAvailableControllers(cgroupDir: string): Promise<string[]> {
   const available = new Set(
-    (readTextSync(path.join(cgroupDir, "cgroup.controllers")) ?? "").trim().split(/\s+/),
+    ((await readText(path.join(cgroupDir, "cgroup.controllers"))) ?? "").trim().split(/\s+/),
   );
   const desired = ["memory", "cpu", "io", "pids"].filter((controller) => available.has(controller));
   if (desired.length === 0) return [];
   try {
-    writeFileSync(
+    await writeFile(
       path.join(cgroupDir, "cgroup.subtree_control"),
       desired.map((controller) => `+${controller}`).join(" "),
     );
@@ -105,7 +106,7 @@ function enableAvailableControllers(cgroupDir: string): string[] {
     const enabled: string[] = [];
     for (const controller of desired) {
       try {
-        writeFileSync(path.join(cgroupDir, "cgroup.subtree_control"), `+${controller}`);
+        await writeFile(path.join(cgroupDir, "cgroup.subtree_control"), `+${controller}`);
         enabled.push(controller);
       } catch {
         // Ignore unavailable controller.
@@ -122,46 +123,47 @@ function enableAvailableControllers(cgroupDir: string): string[] {
  * 3. Direct writable `/sys/fs/cgroup` (e.g. root container without `tp`), creating
  *    `/sys/fs/cgroup/paseo-workspaces-<homeTag>`.
  */
-export function discoverLinuxCgroupWorkspaceRoot(input: {
+export async function discoverLinuxCgroupWorkspaceRoot(input: {
   paseoHome: string;
   env?: NodeJS.ProcessEnv;
   selfCgroupPath?: string;
-}): string | null {
+}): Promise<string | null> {
   if (process.platform !== "linux") return null;
-  if (!existsSync(path.join(CGROUP_FS_ROOT, "cgroup.controllers"))) return null;
+  if (!(await exists(path.join(CGROUP_FS_ROOT, "cgroup.controllers")))) return null;
 
   const env = input.env ?? process.env;
   const envRoot = env[WORKSPACE_CGROUP_ROOT_ENV]?.trim();
   if (envRoot) {
     const normalized = path.posix.normalize(envRoot);
-    if (normalized.startsWith(`${CGROUP_FS_ROOT}/`) && isWritableDir(normalized)) {
-      enableAvailableControllers(normalized);
+    if (normalized.startsWith(`${CGROUP_FS_ROOT}/`) && (await isWritableDir(normalized))) {
+      await enableAvailableControllers(normalized);
       return normalized;
     }
   }
 
   const selfRel =
-    input.selfCgroupPath ?? /^0::(.*)$/m.exec(readTextSync("/proc/self/cgroup") ?? "")?.[1]?.trim();
+    input.selfCgroupPath ??
+    /^0::(.*)$/m.exec((await readText("/proc/self/cgroup")) ?? "")?.[1]?.trim();
   if (selfRel && selfRel.endsWith("/daemon")) {
     const parentAbs = path.posix.join(CGROUP_FS_ROOT, path.posix.dirname(selfRel));
     const workspacesAbs = path.posix.join(parentAbs, "workspaces");
-    if (isWritableDir(workspacesAbs)) {
-      enableAvailableControllers(workspacesAbs);
+    if (await isWritableDir(workspacesAbs)) {
+      await enableAvailableControllers(workspacesAbs);
       return workspacesAbs;
     }
   }
 
   // Direct cgroupfs root fallback (e.g. root in a container without tp).
-  if (isWritableDir(CGROUP_FS_ROOT)) {
+  if (await isWritableDir(CGROUP_FS_ROOT)) {
     const directRoot = path.posix.join(
       CGROUP_FS_ROOT,
       `paseo-workspaces-${daemonHomeTag(input.paseoHome)}`,
     );
     try {
-      mkdirSync(directRoot, { recursive: true });
-      enableAvailableControllers(CGROUP_FS_ROOT);
-      enableAvailableControllers(directRoot);
-      if (isWritableDir(directRoot)) {
+      await mkdir(directRoot, { recursive: true });
+      await enableAvailableControllers(CGROUP_FS_ROOT);
+      await enableAvailableControllers(directRoot);
+      if (await isWritableDir(directRoot)) {
         return directRoot;
       }
     } catch {
@@ -175,18 +177,9 @@ export function discoverLinuxCgroupWorkspaceRoot(input: {
 export class LinuxCgroupBackend {
   readonly kind = "cgroup" as const;
   readonly root: string;
-  readonly controllers: readonly string[];
 
   constructor(root: string) {
     this.root = path.posix.normalize(root);
-    this.controllers = enableAvailableControllers(this.root);
-    if (this.controllers.length === 0) {
-      const subtree = (readTextSync(path.join(this.root, "cgroup.subtree_control")) ?? "")
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean);
-      this.controllers = subtree;
-    }
   }
 
   workspaceDir(workspaceId: string): string {
@@ -251,12 +244,12 @@ export class LinuxCgroupBackend {
 
   async teardownPath(wsDir: string): Promise<void> {
     if (!isSafeWorkspaceCgroupPath(wsDir)) return;
-    if (!existsSync(wsDir)) return;
+    if (!(await exists(wsDir))) return;
 
     const killFile = path.posix.join(wsDir, "cgroup.kill");
     const procsFile = path.posix.join(wsDir, "cgroup.procs");
     const eventsFile = path.posix.join(wsDir, "cgroup.events");
-    const protectedPids = collectSelfAndAncestors();
+    const protectedPids = await collectSelfAndAncestors();
 
     const killAll = async (): Promise<void> => {
       // Defensive check: never invoke cgroup.kill on a cgroup containing this daemon.
@@ -287,7 +280,7 @@ export class LinuxCgroupBackend {
 
     const deadline = Date.now() + TEARDOWN_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      if (!existsSync(wsDir)) return;
+      if (!(await exists(wsDir))) return;
       await killAll();
       const events = await readText(eventsFile);
       const pids = await readCgroupPids(procsFile);
@@ -328,7 +321,7 @@ export class LinuxCgroupBackend {
   }
 
   async readStats(wsDir: string): Promise<LinuxWorkspaceCgroupStats | null> {
-    if (!isSafeWorkspaceCgroupPath(wsDir) || !existsSync(wsDir)) return null;
+    if (!isSafeWorkspaceCgroupPath(wsDir) || !(await exists(wsDir))) return null;
     const parseOptNum = (raw: string | undefined): number | null => {
       const trimmed = raw?.trim();
       if (!trimmed || trimmed === "max") return null;

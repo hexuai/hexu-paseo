@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { LaunchWrap } from "../../utils/launch-wrap.js";
@@ -19,20 +18,20 @@ const PID_RECORD_TRAMPOLINE = 'printf "%d\\n" "$$" >> "$1" && shift && exec "$@"
 const GRACE_WAIT_MS = 400;
 const POLL_MS = 25;
 
-function readTextSync(filePath: string): string | undefined {
+async function readText(filePath: string): Promise<string | undefined> {
   try {
-    return readFileSync(filePath, "utf8");
+    return await readFile(filePath, "utf8");
   } catch {
     return undefined;
   }
 }
 
-function collectProtectedPids(): Set<number> {
+async function collectProtectedPids(): Promise<Set<number>> {
   const protectedPids = new Set<number>([process.pid]);
   if (process.platform === "linux") {
     let current = process.pid;
     for (let depth = 0; depth < 64 && current > 1; depth += 1) {
-      const status = readTextSync(`/proc/${current}/status`);
+      const status = await readText(`/proc/${current}/status`);
       const ppid = Number(/^PPid:\s+(\d+)/m.exec(status ?? "")?.[1] ?? 0);
       if (!Number.isInteger(ppid) || ppid <= 1 || protectedPids.has(ppid)) break;
       protectedPids.add(ppid);
@@ -95,6 +94,25 @@ async function isPidAlive(pid: number): Promise<boolean> {
   }
 }
 
+async function findLinuxTaggedProcesses(
+  homeNeedle: string,
+  wsNeedle: string,
+  protectedPids: ReadonlySet<number>,
+): Promise<number[]> {
+  const found: number[] = [];
+  const entries = await readdir("/proc").catch(() => []);
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid <= 1 || protectedPids.has(pid)) continue;
+    const raw = await readText(`/proc/${entry}/environ`);
+    if (!raw?.includes(wsNeedle) || !raw.includes(homeNeedle)) continue;
+    const vars = raw.split("\0");
+    if (vars.includes(homeNeedle) && vars.includes(wsNeedle)) found.push(pid);
+  }
+  return found;
+}
+
 /**
  * Finds live processes carrying both `PASEO_WORKSPACE_SANDBOX_HOME=<homeTag>` and
  * `PASEO_WORKSPACE_SANDBOX_ID=<workspaceId>` (catches `setsid()` / double-forked orphans).
@@ -109,29 +127,7 @@ async function findEnvTaggedProcesses(
   const found: number[] = [];
 
   if (process.platform === "linux") {
-    let entries: string[];
-    try {
-      entries = readdirSync("/proc");
-    } catch {
-      return found;
-    }
-    for (const entry of entries) {
-      if (!/^\d+$/.test(entry)) continue;
-      const pid = Number(entry);
-      if (protectedPids.has(pid)) continue;
-      let raw: string;
-      try {
-        raw = readFileSync(`/proc/${entry}/environ`, "utf8");
-      } catch {
-        continue;
-      }
-      if (!raw.includes(wsNeedle) || !raw.includes(homeNeedle)) continue;
-      const vars = raw.split("\0");
-      if (vars.includes(homeNeedle) && vars.includes(wsNeedle)) {
-        found.push(pid);
-      }
-    }
-    return found;
+    return findLinuxTaggedProcesses(homeNeedle, wsNeedle, protectedPids);
   }
 
   if (process.platform === "darwin") {
@@ -204,10 +200,18 @@ export class PosixProcessGroupBackend {
   }
 
   async teardownWorkspace(workspaceId: string, pidFiles: readonly string[]): Promise<void> {
-    const protectedPids = collectProtectedPids();
+    const protectedPids = await collectProtectedPids();
     const selfPgid = await readProcessGroupId(process.pid);
     const targetPids = new Set<number>();
     const targetPgids = new Set<number>();
+
+    const include = async (pid: number) => {
+      targetPids.add(pid);
+      const pgid = await readProcessGroupId(pid);
+      if (pgid !== null && pgid !== selfPgid && !protectedPids.has(pgid)) {
+        targetPgids.add(pgid);
+      }
+    };
 
     const allPidFiles = new Set([this.pidFilePath(workspaceId), ...pidFiles]);
     for (const file of allPidFiles) {
@@ -221,22 +225,12 @@ export class PosixProcessGroupBackend {
         const pid = Number.parseInt(line, 10);
         if (!Number.isInteger(pid) || pid <= 1 || protectedPids.has(pid)) continue;
         if (!(await isPidAlive(pid))) continue;
-        targetPids.add(pid);
-        const pgid = await readProcessGroupId(pid);
-        if (pgid !== null && pgid !== selfPgid && !protectedPids.has(pgid)) {
-          targetPgids.add(pgid);
-        }
+        await include(pid);
       }
     }
 
     const envPids = await findEnvTaggedProcesses(this.homeTag, workspaceId, protectedPids);
-    for (const pid of envPids) {
-      targetPids.add(pid);
-      const pgid = await readProcessGroupId(pid);
-      if (pgid !== null && pgid !== selfPgid && !protectedPids.has(pgid)) {
-        targetPgids.add(pgid);
-      }
-    }
+    for (const pid of envPids) await include(pid);
 
     const sendSignal = (signal: NodeJS.Signals): void => {
       for (const pgid of targetPgids) {

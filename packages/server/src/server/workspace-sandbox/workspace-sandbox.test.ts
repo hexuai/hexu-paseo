@@ -14,7 +14,7 @@ import {
   WorkspaceSandboxManager,
   WorkspaceSandboxUnavailableError,
 } from "./index.js";
-import { LinuxCgroupBackend } from "./linux-cgroup.js";
+import { enableAvailableControllers } from "./linux-cgroup.js";
 import { isTerminatedLinuxProcess } from "./posix-process-group.js";
 import { createTempDirSync } from "../../test-utils/temp-dir.js";
 
@@ -57,11 +57,10 @@ describe("workspace-sandbox config validation", () => {
   it.each([
     ["memory cpu io pids", "+memory +cpu +io +pids"],
     ["memory cpu pids", "+memory +cpu +pids"],
-  ])("enables only delegated controllers for %s", (available, enabled) => {
+  ])("enables only delegated controllers for %s", async (available, enabled) => {
     const root = makeTempDir();
     writeFileSync(path.join(root, "cgroup.controllers"), available);
-    const backend = new LinuxCgroupBackend(root);
-    expect(backend.controllers).toEqual(available.split(" "));
+    expect(await enableAvailableControllers(root)).toEqual(available.split(" "));
     expect(readFileSync(path.join(root, "cgroup.subtree_control"), "utf8")).toBe(enabled);
   });
 
@@ -165,49 +164,46 @@ describe("workspace-sandbox config validation", () => {
 });
 
 describe("workspace-sandbox backend selection and composition", () => {
-  it("rejects explicitly requested unsupported backends on the current platform", () => {
+  it("rejects explicitly requested unsupported backends on the current platform", async () => {
     const home = makeTempDir();
-    expect(
-      () =>
-        new WorkspaceSandboxManager({
-          paseoHome: home,
-          config: resolveWorkspaceSandboxConfig({
-            persisted: { mode: "job" },
-            env: {},
-          }).config,
+    await expect(
+      new WorkspaceSandboxManager({
+        paseoHome: home,
+        config: resolveWorkspaceSandboxConfig({
+          persisted: { mode: "job" },
           env: {},
-          platform: "linux",
-        }),
-    ).toThrow(WorkspaceSandboxUnavailableError);
+        }).config,
+        env: {},
+        platform: "linux",
+      }).initialize(),
+    ).rejects.toThrow(WorkspaceSandboxUnavailableError);
 
-    expect(
-      () =>
-        new WorkspaceSandboxManager({
-          paseoHome: home,
-          config: resolveWorkspaceSandboxConfig({
-            persisted: { mode: "cgroup" },
-            env: {},
-          }).config,
+    await expect(
+      new WorkspaceSandboxManager({
+        paseoHome: home,
+        config: resolveWorkspaceSandboxConfig({
+          persisted: { mode: "cgroup" },
           env: {},
-          platform: "darwin",
-        }),
-    ).toThrow(WorkspaceSandboxUnavailableError);
+        }).config,
+        env: {},
+        platform: "darwin",
+      }).initialize(),
+    ).rejects.toThrow(WorkspaceSandboxUnavailableError);
 
-    expect(
-      () =>
-        new WorkspaceSandboxManager({
-          paseoHome: home,
-          config: resolveWorkspaceSandboxConfig({
-            persisted: { mode: "cgroup" },
-            env: {},
-          }).config,
-          env: { [WORKSPACE_CGROUP_ROOT_ENV]: "/sys/fs/cgroup/nonexistent-paseo-test" },
-          platform: "linux",
-        }),
-    ).toThrow(WorkspaceSandboxUnavailableError);
+    await expect(
+      new WorkspaceSandboxManager({
+        paseoHome: home,
+        config: resolveWorkspaceSandboxConfig({
+          persisted: { mode: "cgroup" },
+          env: {},
+        }).config,
+        env: { [WORKSPACE_CGROUP_ROOT_ENV]: "/sys/fs/cgroup/nonexistent-paseo-test" },
+        platform: "linux",
+      }).initialize(),
+    ).rejects.toThrow(WorkspaceSandboxUnavailableError);
   });
 
-  it("uses best-effort process-group on macOS and warns when resource limits are configured", () => {
+  it("uses best-effort process-group on macOS and warns when resource limits are configured", async () => {
     const home = makeTempDir();
     const warn = vi.fn();
     const manager = new WorkspaceSandboxManager({
@@ -220,6 +216,7 @@ describe("workspace-sandbox backend selection and composition", () => {
       platform: "darwin",
       logger: { warn },
     });
+    await manager.initialize();
     expect(manager.activeBackend).toBe("process-group");
     expect(manager.getStatus().enforcesResourceLimits).toBe(false);
     expect(warn).toHaveBeenCalledOnce();
@@ -237,6 +234,7 @@ describe("workspace-sandbox backend selection and composition", () => {
       platform: "linux",
     });
 
+    await sandbox.initialize();
     expect(composeLaunchWraps(["/outer", "-a"], ["/inner", "-b"])).toEqual([
       "/outer",
       "-a",

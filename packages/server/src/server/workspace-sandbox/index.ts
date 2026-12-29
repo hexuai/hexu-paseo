@@ -141,8 +141,6 @@ export class WorkspaceSandboxManager {
     this.config = options.config;
     this.ledger = new WorkspaceSandboxLedger(options.paseoHome);
     this.posixCleaner = new PosixProcessGroupBackend(options.paseoHome);
-    this.backend = this.resolveBackend(options.config.mode);
-    this.warnIfLimitsUnsupported();
   }
 
   get enabled(): boolean {
@@ -158,6 +156,8 @@ export class WorkspaceSandboxManager {
   }
 
   async initialize(): Promise<void> {
+    this.backend = await this.resolveBackend(this.config.mode);
+    this.warnIfLimitsUnsupported();
     await this.ledger.load();
   }
 
@@ -282,44 +282,7 @@ export class WorkspaceSandboxManager {
           pidFiles.add(this.backend.pidFilePath(workspaceId));
         }
 
-        if (cgroupPaths.size > 0 && this.platform === "linux") {
-          const cleaner =
-            this.backend instanceof LinuxCgroupBackend
-              ? this.backend
-              : (this.fallbackCgroupCleaner ??= new LinuxCgroupBackend(
-                  discoverLinuxCgroupWorkspaceRoot({
-                    paseoHome: this.paseoHome,
-                    env: this.env,
-                  }) ?? "/sys/fs/cgroup",
-                ));
-          for (const wsDir of cgroupPaths) {
-            await cleaner.teardownPath(wsDir);
-          }
-        }
-
-        if (systemdSlices.size > 0 && this.platform === "linux") {
-          const cleaner =
-            this.backend instanceof LinuxSystemdBackend
-              ? this.backend
-              : this.getFallbackSystemdCleaner();
-          if (cleaner) {
-            for (const slice of systemdSlices) {
-              await cleaner.teardownSlice(slice);
-            }
-          }
-        }
-
-        if (windowsJobNames.size > 0 && this.platform === "win32") {
-          const cleaner =
-            this.backend instanceof WindowsJobBackend
-              ? this.backend
-              : this.getFallbackWindowsCleaner();
-          if (cleaner) {
-            for (const jobName of windowsJobNames) {
-              await cleaner.teardownJob(jobName);
-            }
-          }
-        }
+        await this.teardownGroups(cgroupPaths, systemdSlices, windowsJobNames);
 
         if (pidFiles.size > 0 || this.backend instanceof PosixProcessGroupBackend) {
           if (this.platform !== "win32") {
@@ -348,7 +311,7 @@ export class WorkspaceSandboxManager {
     const changed = JSON.stringify(this.config.raw) !== JSON.stringify(next.raw);
     if (!changed) return { changed: false };
 
-    const nextBackend = this.resolveBackend(next.mode);
+    const nextBackend = await this.resolveBackend(next.mode);
     this.config = next;
     this.backend = nextBackend;
     this.warnedNoResourceLimits = false;
@@ -386,7 +349,7 @@ export class WorkspaceSandboxManager {
     return this.backend.readStats(this.backend.workspaceDir(workspaceId));
   }
 
-  private resolveBackend(mode: WorkspaceSandboxMode): SandboxBackend | null {
+  private async resolveBackend(mode: WorkspaceSandboxMode): Promise<SandboxBackend | null> {
     if (mode === "none") return null;
 
     if (mode === "cgroup") {
@@ -396,7 +359,7 @@ export class WorkspaceSandboxManager {
           "workspace-sandbox=cgroup requires Linux cgroup v2",
         );
       }
-      const root = discoverLinuxCgroupWorkspaceRoot({
+      const root = await discoverLinuxCgroupWorkspaceRoot({
         paseoHome: this.paseoHome,
         env: this.env,
       });
@@ -416,7 +379,7 @@ export class WorkspaceSandboxManager {
           "workspace-sandbox=systemd requires Linux with systemd",
         );
       }
-      const probe = probeLinuxSystemd();
+      const probe = await probeLinuxSystemd();
       if (!probe) {
         throw new WorkspaceSandboxUnavailableError(
           mode,
@@ -433,7 +396,7 @@ export class WorkspaceSandboxManager {
           "workspace-sandbox=job requires Windows Job Objects",
         );
       }
-      const probe = probeWindowsJobSupport();
+      const probe = await probeWindowsJobSupport();
       if (!probe) {
         throw new WorkspaceSandboxUnavailableError(
           mode,
@@ -453,15 +416,18 @@ export class WorkspaceSandboxManager {
       return new PosixProcessGroupBackend(this.paseoHome);
     }
 
-    // mode === "auto"
+    return this.resolveAutoBackend();
+  }
+
+  private async resolveAutoBackend(): Promise<SandboxBackend | null> {
     if (this.platform === "linux") {
-      const root = discoverLinuxCgroupWorkspaceRoot({
+      const root = await discoverLinuxCgroupWorkspaceRoot({
         paseoHome: this.paseoHome,
         env: this.env,
       });
       if (root) return new LinuxCgroupBackend(root);
 
-      const systemdProbe = probeLinuxSystemd();
+      const systemdProbe = await probeLinuxSystemd();
       if (systemdProbe) return new LinuxSystemdBackend(this.paseoHome, systemdProbe);
 
       this.logger?.warn?.(
@@ -471,7 +437,7 @@ export class WorkspaceSandboxManager {
     }
 
     if (this.platform === "win32") {
-      const winProbe = probeWindowsJobSupport();
+      const winProbe = await probeWindowsJobSupport();
       if (winProbe) return new WindowsJobBackend(this.paseoHome, winProbe.powershellPath);
       this.logger?.warn?.(
         "Windows Job Object helper is unavailable; running without per-workspace containment",
@@ -501,17 +467,57 @@ export class WorkspaceSandboxManager {
     }
   }
 
-  private getFallbackSystemdCleaner(): LinuxSystemdBackend | null {
+  private async teardownGroups(
+    cgroupPaths: Set<string>,
+    systemdSlices: Set<string>,
+    windowsJobNames: Set<string>,
+  ): Promise<void> {
+    if (cgroupPaths.size > 0 && this.platform === "linux") {
+      const cleaner =
+        this.backend instanceof LinuxCgroupBackend
+          ? this.backend
+          : (this.fallbackCgroupCleaner ??= new LinuxCgroupBackend("/sys/fs/cgroup"));
+      for (const wsDir of cgroupPaths) {
+        await cleaner.teardownPath(wsDir);
+      }
+    }
+
+    if (systemdSlices.size > 0 && this.platform === "linux") {
+      const cleaner =
+        this.backend instanceof LinuxSystemdBackend
+          ? this.backend
+          : await this.getFallbackSystemdCleaner();
+      if (cleaner) {
+        for (const slice of systemdSlices) {
+          await cleaner.teardownSlice(slice);
+        }
+      }
+    }
+
+    if (windowsJobNames.size > 0 && this.platform === "win32") {
+      const cleaner =
+        this.backend instanceof WindowsJobBackend
+          ? this.backend
+          : await this.getFallbackWindowsCleaner();
+      if (cleaner) {
+        for (const jobName of windowsJobNames) {
+          await cleaner.teardownJob(jobName);
+        }
+      }
+    }
+  }
+
+  private async getFallbackSystemdCleaner(): Promise<LinuxSystemdBackend | null> {
     if (!this.fallbackSystemdCleaner) {
-      const probe = probeLinuxSystemd();
+      const probe = await probeLinuxSystemd();
       if (probe) this.fallbackSystemdCleaner = new LinuxSystemdBackend(this.paseoHome, probe);
     }
     return this.fallbackSystemdCleaner;
   }
 
-  private getFallbackWindowsCleaner(): WindowsJobBackend | null {
+  private async getFallbackWindowsCleaner(): Promise<WindowsJobBackend | null> {
     if (!this.fallbackWindowsCleaner) {
-      const probe = probeWindowsJobSupport();
+      const probe = await probeWindowsJobSupport();
       if (probe) {
         this.fallbackWindowsCleaner = new WindowsJobBackend(this.paseoHome, probe.powershellPath);
       }

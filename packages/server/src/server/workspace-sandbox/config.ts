@@ -173,64 +173,50 @@ export function resolveWorkspaceSandboxConfig(input: {
   const hostCpuCount = input.hostCpuCount ?? cpus().length;
   const overrideControlledPaths: string[] = [];
 
-  const envModeRaw = env.PASEO_WORKSPACE_SANDBOX?.trim();
-  let mode: WorkspaceSandboxMode = persisted?.mode ?? "none";
-  if (envModeRaw) {
-    const parsed = WorkspaceSandboxModeSchema.safeParse(envModeRaw);
+  const raw = { ...persisted };
+  const mode = env.PASEO_WORKSPACE_SANDBOX?.trim();
+  if (mode) {
+    const parsed = WorkspaceSandboxModeSchema.safeParse(mode);
     if (!parsed.success) {
       throw new Error(
-        `Invalid PASEO_WORKSPACE_SANDBOX value ${JSON.stringify(envModeRaw)}. Expected one of: ${WORKSPACE_SANDBOX_MODES.join(", ")}.`,
+        `Invalid PASEO_WORKSPACE_SANDBOX value ${JSON.stringify(mode)}. Expected one of: ${WORKSPACE_SANDBOX_MODES.join(", ")}.`,
       );
     }
-    mode = parsed.data;
+    raw.mode = parsed.data;
     overrideControlledPaths.push("daemon.workspaceSandbox.mode");
   }
+  const override = (
+    key: "memory" | "swap" | "cpu" | "tasks",
+    valid: (value: string) => boolean,
+  ) => {
+    const name = `PASEO_WORKSPACE_${key.toUpperCase()}`;
+    const value = env[name]?.trim();
+    if (!value) return undefined;
+    if (!valid(value)) throw new Error(`Invalid ${name} value ${JSON.stringify(value)}.`);
+    overrideControlledPaths.push(`daemon.workspaceSandbox.${key}`);
+    return value;
+  };
+  const memory = override("memory", (value) => isValidWorkspaceMemory(value, hostTotalMem));
+  const swap = override("swap", isValidWorkspaceSwap);
+  const cpu = override("cpu", isValidWorkspaceCpu);
+  const tasks = override("tasks", isValidWorkspaceTasks);
+  if (memory) raw.memory = normalizeSizeValue(memory);
+  if (swap) raw.swap = normalizeSizeValue(swap);
+  if (cpu) raw.cpu = cpu;
+  if (tasks) raw.tasks = tasks === "none" ? undefined : Number.parseInt(tasks, 10);
 
-  const envMemoryRaw = env.PASEO_WORKSPACE_MEMORY?.trim();
-  let memory = persisted?.memory;
-  if (envMemoryRaw) {
-    if (!isValidWorkspaceMemory(envMemoryRaw, hostTotalMem)) {
-      throw new Error(`Invalid PASEO_WORKSPACE_MEMORY value ${JSON.stringify(envMemoryRaw)}.`);
-    }
-    memory = envMemoryRaw === "none" ? undefined : normalizeSizeValue(envMemoryRaw);
-    overrideControlledPaths.push("daemon.workspaceSandbox.memory");
-  } else if (memory === "none") {
-    memory = undefined;
-  }
+  return { config: resolvedLimits(raw, hostTotalMem, hostCpuCount), overrideControlledPaths };
+}
 
-  const envSwapRaw = env.PASEO_WORKSPACE_SWAP?.trim();
-  let swap = persisted?.swap;
-  if (envSwapRaw) {
-    if (!isValidWorkspaceSwap(envSwapRaw)) {
-      throw new Error(`Invalid PASEO_WORKSPACE_SWAP value ${JSON.stringify(envSwapRaw)}.`);
-    }
-    swap = envSwapRaw === "none" ? undefined : normalizeSizeValue(envSwapRaw);
-    overrideControlledPaths.push("daemon.workspaceSandbox.swap");
-  } else if (swap === "none") {
-    swap = undefined;
-  }
-
-  const envCpuRaw = env.PASEO_WORKSPACE_CPU?.trim();
-  let cpu = persisted?.cpu;
-  if (envCpuRaw) {
-    if (!isValidWorkspaceCpu(envCpuRaw)) {
-      throw new Error(`Invalid PASEO_WORKSPACE_CPU value ${JSON.stringify(envCpuRaw)}.`);
-    }
-    cpu = envCpuRaw === "none" ? undefined : envCpuRaw;
-    overrideControlledPaths.push("daemon.workspaceSandbox.cpu");
-  } else if (cpu === "none") {
-    cpu = undefined;
-  }
-
-  const envTasksRaw = env.PASEO_WORKSPACE_TASKS?.trim();
-  let tasks = persisted?.tasks;
-  if (envTasksRaw) {
-    if (!isValidWorkspaceTasks(envTasksRaw)) {
-      throw new Error(`Invalid PASEO_WORKSPACE_TASKS value ${JSON.stringify(envTasksRaw)}.`);
-    }
-    tasks = envTasksRaw === "none" ? undefined : Number.parseInt(envTasksRaw, 10);
-    overrideControlledPaths.push("daemon.workspaceSandbox.tasks");
-  }
+function resolvedLimits(
+  raw: WorkspaceSandboxPersistedConfig,
+  hostTotalMem: number,
+  hostCpuCount: number,
+): ResolvedWorkspaceSandboxConfig {
+  const { mode = "none", tasks } = raw;
+  const memory = raw.memory === "none" ? undefined : raw.memory;
+  const swap = raw.swap === "none" ? undefined : raw.swap;
+  const cpu = raw.cpu === "none" ? undefined : raw.cpu;
 
   const limits: WorkspaceSandboxLimits = {
     ...(memory !== undefined ? { memoryBytes: parseMemoryBytes(memory, hostTotalMem) } : {}),
@@ -240,18 +226,15 @@ export function resolveWorkspaceSandboxConfig(input: {
   };
 
   return {
-    config: {
+    mode,
+    limits,
+    raw: {
       mode,
-      limits,
-      raw: {
-        mode,
-        ...(memory !== undefined ? { memory } : {}),
-        ...(swap !== undefined ? { swap } : {}),
-        ...(cpu !== undefined ? { cpu } : {}),
-        ...(tasks !== undefined ? { tasks } : {}),
-      },
+      ...(memory !== undefined ? { memory } : {}),
+      ...(swap !== undefined ? { swap } : {}),
+      ...(cpu !== undefined ? { cpu } : {}),
+      ...(tasks !== undefined ? { tasks } : {}),
     },
-    overrideControlledPaths,
   };
 }
 

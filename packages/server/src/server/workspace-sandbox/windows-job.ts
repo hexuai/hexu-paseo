@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants as fsConstants } from "node:fs";
+import { access, constants as fsConstants } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { LaunchWrap } from "../../utils/launch-wrap.js";
@@ -271,7 +271,7 @@ try {
 }
 `;
 
-function resolvePowerShellPath(): string | null {
+async function resolvePowerShellPath(): Promise<string | null> {
   if (process.platform !== "win32") return null;
   const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
   const candidate = path.win32.join(
@@ -282,15 +282,15 @@ function resolvePowerShellPath(): string | null {
     "powershell.exe",
   );
   try {
-    accessSync(candidate, fsConstants.X_OK);
+    await access(candidate, fsConstants.X_OK);
     return candidate;
   } catch {
     return null;
   }
 }
 
-export function probeWindowsJobSupport(): { powershellPath: string } | null {
-  const powershellPath = resolvePowerShellPath();
+export async function probeWindowsJobSupport(): Promise<{ powershellPath: string } | null> {
+  const powershellPath = await resolvePowerShellPath();
   if (!powershellPath) return null;
   return { powershellPath };
 }
