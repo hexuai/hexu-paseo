@@ -47,6 +47,8 @@ Set `PASEO_DESKTOP_BROWSER_PROFILES_ONLY=1` to run only the per-tab profile jour
 | `*.real.e2e.test.ts`  | Real-provider E2E test (CI uses `OPENROUTER_API_KEY` only)             |
 | `*.local.e2e.test.ts` | Local-only E2E test (local models, CLI logins, or non-OpenRouter APIs) |
 
+Tests other than `*.e2e.test.ts` cannot start the OpenCode installed on the machine: `packages/server/src/test-utils/vitest-setup.ts` puts an `opencode` that only fails first on `PATH`. OpenCode servers are detached and would outlive the test run. An E2E test that starts one MUST shut its client or daemon down.
+
 ## Real-provider tests and agent auth
 
 Agent providers handle their own authentication. Never add auth checks, environment gates, or conditional skips to tests.
