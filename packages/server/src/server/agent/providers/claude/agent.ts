@@ -106,7 +106,12 @@ import {
   type ClaudeProviderOptions,
 } from "./options.js";
 import { renderPromptAttachmentAsText } from "../../prompt-attachments.js";
-import { discoverClaudeModels, killExitingClaudeModelDiscoveries } from "./model-discovery.js";
+import { ClaudeModelAccess, withoutRefusedModels } from "./model-access.js";
+import {
+  type ClaudeDiscoveryResult,
+  discoverClaudeModels,
+  killExitingClaudeModelDiscoveries,
+} from "./model-discovery.js";
 import {
   claudeQuery,
   probeClaudeLaunchVersion,
@@ -637,6 +642,7 @@ export interface ClaudeContentChunk {
 
 interface ClaudeAgentClientOptions {
   discoverModels?: typeof discoverClaudeModels;
+  modelAccess?: Pick<ClaudeModelAccess, "refusedModels">;
   defaults?: { agents?: Record<string, AgentDefinition> };
   logger: Logger;
   runtimeSettings?: ProviderRuntimeSettings;
@@ -1893,6 +1899,7 @@ export function readEventIdentifiers(message: SDKMessage): EventIdentifiers {
 
 export class ClaudeAgentClient implements AgentClient {
   private readonly discoverModels: typeof discoverClaudeModels;
+  private readonly modelAccess: Pick<ClaudeModelAccess, "refusedModels">;
   readonly provider = "claude" as const;
   readonly capabilities = CLAUDE_CAPABILITIES;
   readonly installation: AgentClientInstallation = {
@@ -1962,6 +1969,7 @@ export class ClaudeAgentClient implements AgentClient {
 
   constructor(options: ClaudeAgentClientOptions) {
     this.discoverModels = options.discoverModels ?? discoverClaudeModels;
+    this.modelAccess = options.modelAccess ?? new ClaudeModelAccess();
     this.defaults = options.defaults;
     this.logger = options.logger.child({ module: "agent", provider: "claude" });
     this.runtimeSettings = options.runtimeSettings;
@@ -2117,6 +2125,10 @@ export class ClaudeAgentClient implements AgentClient {
       );
     }
 
+    if (discovery?.apiProvider === "vertex") {
+      discovery = await this.dropRefusedModels(discovery, env, options.force === true, context);
+    }
+
     const claudeCodeVersion = await this.resolveCatalogVersion(discovery, context);
 
     let resolvedCatalog: ResolvedClaudeCatalog | null = null;
@@ -2168,6 +2180,37 @@ export class ClaudeAgentClient implements AgentClient {
       ...(incomplete ? { incomplete } : {}),
       onPublished: publish,
     };
+  }
+
+  /** On Vertex AI, Claude Code lists models the project has no access to and refuses them only when a turn runs. */
+  private async dropRefusedModels(
+    discovery: ClaudeDiscoveryResult,
+    env: NodeJS.ProcessEnv,
+    force: boolean,
+    context?: ProviderRefreshContext,
+  ): Promise<ClaudeDiscoveryResult> {
+    try {
+      const refused = await runProviderRefreshActivity(context, "model-access", async () =>
+        this.modelAccess.refusedModels(
+          discovery.models.map((row) => row.resolvedModel ?? row.value),
+          {
+            resolveBinary: this.resolveBinary,
+            runtimeSettings: this.runtimeSettings,
+            env,
+            signal: context?.signal,
+          },
+          { fingerprint: await this.getCatalogBinaryFingerprint(), force },
+        ),
+      );
+      if (refused.size > 0) {
+        this.logger.info({ refused: [...refused] }, "Vertex AI refuses some Claude models");
+      }
+      return { ...discovery, models: withoutRefusedModels(discovery.models, refused) };
+    } catch (error) {
+      context?.signal.throwIfAborted();
+      this.logger.warn({ err: error }, "Could not check which Claude models Vertex AI offers");
+      return discovery;
+    }
   }
 
   private async resolveCatalogVersion(
