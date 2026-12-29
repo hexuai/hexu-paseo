@@ -24,11 +24,13 @@ export function resolvePaseoCliExecutablePath(): string | null {
   }
 
   if (process.versions.v8 === "0.0.0") {
-    const directory = dirname(process.execPath);
-    const ext = process.platform === "win32" ? ".exe" : "";
-    for (const name of ["paseo-tp", "paseo"]) {
-      const sibling = join(directory, name + ext);
-      if (existsSync(sibling)) return sibling;
+    for (const name of process.platform === "win32"
+      ? ["paseo-tp.exe", "paseo.exe"]
+      : ["paseo-tp", "paseo"]) {
+      const sibling = join(dirname(process.execPath), name);
+      if (existsSync(sibling)) {
+        return sibling;
+      }
     }
     return null;
   }
