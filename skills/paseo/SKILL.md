@@ -81,7 +81,7 @@ paseo script stop <name> [--cwd <path> | --workspace <workspace-id>]
 Use the `browser_*` tools to read and operate the browser tabs of your workspace, including tabs the user opened. They need a connected desktop client and the browser tool group, which is off by default. If the tools are missing, ask the user to turn on browser tools in the host's settings.
 
 1. Find the tab with `browser_list_tabs`, or open one with `browser_new_tab` (`{ url?, browserHostId? }`). When several clients are connected, choose the `browserHostId` from `browser_list_hosts`.
-2. Call `browser_snapshot` for the page's text and element refs (`@e1`). Use `browser_screenshot` to judge appearance and to see frames, whose contents snapshots omit.
+2. Call `browser_snapshot` for the page's text and element refs (`@e1`). Use `browser_screenshot` to judge appearance and to see frames that the snapshot lists without contents.
 3. Act on refs with `browser_click`, `browser_fill`, `browser_type`, `browser_keypress`, `browser_select`, `browser_hover`, `browser_drag`, `browser_scroll`, or `browser_upload`.
 4. Confirm the result with `browser_wait` (`text` or `url`) or a new snapshot. Refs expire when the page changes; on `browser_stale_ref`, take another snapshot.
 
