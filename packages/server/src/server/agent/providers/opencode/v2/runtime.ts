@@ -105,6 +105,15 @@ export interface V2RuntimeAcquireOptions {
 }
 
 // The runtime owns a credential for each subprocess; sessions only receive its authenticated client.
+/** Settings a started server gets before provider settings and its launch override them. */
+function inheritedLaunchEnv(shell: string | undefined): Record<string, string> {
+  const inheritedConfig = globalThis.process.env.OPENCODE_CONFIG_CONTENT;
+  return {
+    ...(inheritedConfig ? { OPENCODE_CONFIG_CONTENT: inheritedConfig } : {}),
+    ...(shell ? { SHELL: shell } : {}),
+  };
+}
+
 export class V2Runtime {
   private current: Promise<Generation> | null = null;
   private currentShell: string | null = null;
@@ -306,10 +315,8 @@ export class V2Runtime {
     const cwd = resolveOpenCodeHomeDir();
     await mkdir(cwd, { recursive: true });
     const password = randomBytes(32).toString("base64url");
-    const inheritedConfig = globalThis.process.env.OPENCODE_CONFIG_CONTENT;
     const configured = {
-      ...(inheritedConfig ? { OPENCODE_CONFIG_CONTENT: inheritedConfig } : {}),
-      ...(shell ? { SHELL: shell } : {}),
+      ...inheritedLaunchEnv(shell),
       ...settings?.env,
       ...dedicated?.env,
     };
