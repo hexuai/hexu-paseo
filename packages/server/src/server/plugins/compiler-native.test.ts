@@ -59,4 +59,30 @@ describe.skipIf(process.platform === "win32")("compileNativePlugin", () => {
     expect(failure).toContain(`ld: error: no space in ${path.join(cache, "build")}`);
     expect(failure).not.toContain("warning");
   });
+
+  test("serializes concurrent builds on the shared build directory and reuses cached output", async () => {
+    await setPorffor(
+      `echo run >> "${root}/runs"; sleep 0.15; for out; do :; done; cp plugin.mjs "$out"`,
+    );
+    const [firstA, firstB, secondA] = await Promise.all([
+      compileNativePlugin("bundle alpha", runtime, cache),
+      compileNativePlugin("bundle beta", runtime, cache),
+      compileNativePlugin("bundle alpha", runtime, cache),
+    ]);
+    expect(firstA).toBe(secondA);
+    expect(firstA).not.toBe(firstB);
+    expect(await readFile(firstA, "utf8")).toBe("bundle alpha");
+    expect(await readFile(firstB, "utf8")).toBe("bundle beta");
+    expect(await runs()).toBe(2);
+  });
+
+  test("reclaims a stale build lock left behind by a dead compiler process", async () => {
+    const lockDir = path.join(cache, "build.lock");
+    await mkdir(lockDir, { recursive: true });
+    await writeFile(path.join(lockDir, "pid"), "99999999\n");
+
+    const executable = await compileNativePlugin("bundle recovered", runtime, cache);
+    expect(await readFile(executable, "utf8")).toBe("bundle recovered");
+    expect(await runs()).toBe(1);
+  });
 });

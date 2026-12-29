@@ -14,11 +14,14 @@ import {
 } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { NATIVE_PLUGIN_CACHE_ENV } from "./native-sidecar.js";
 
 const OUTPUT_LIMIT = 4_000;
 /** Built executables kept in the cache, newest first. */
 const CACHE_LIMIT = 24;
+const LOCK_POLL_MS = 100;
+const STALE_LOCK_MS = 10 * 60_000;
 
 /**
  * Compiles a plugin's ESM server bundle to an executable and returns its path. The result is
@@ -39,29 +42,74 @@ export async function compileNativePlugin(
   if (await exists(executable)) return executable;
 
   // One fixed entry path: Porffor keys its object cache by it, so plugins share the SDK's objects.
-  const work = path.join(cache, "build");
-  await mkdir(work, { recursive: true });
-  const dependencies = path.join(work, ".cache", "porffor", "deps");
-  if (!(await exists(dependencies))) {
-    await cp(path.join(runtime, "porffor-deps"), dependencies, { recursive: true });
+  // Serialize access across workers/processes so concurrent builds never clobber shared files.
+  return await withBuildLock(cache, async () => {
+    if (await exists(executable)) return executable;
+    const work = path.join(cache, "build");
+    await mkdir(work, { recursive: true });
+    const dependencies = path.join(work, ".cache", "porffor", "deps");
+    if (!(await exists(dependencies))) {
+      await cp(path.join(runtime, "porffor-deps"), dependencies, { recursive: true });
+    }
+    await rm(path.join(work, "node_modules"), { force: true });
+    await symlink(
+      path.join(runtime, "sdk", "node_modules"),
+      path.join(work, "node_modules"),
+      isWin ? "junction" : "dir",
+    );
+    await writeFile(path.join(work, "plugin.mjs"), bundle);
+    const runner = path.join(runtime, "sdk/packages/server/src/server/plugins/native-plugin.ts");
+    await writeFile(
+      path.join(work, "entry.mjs"),
+      `import contribute from "./plugin.mjs";\nimport { runNativePlugin } from ${JSON.stringify(runner)};\nrunNativePlugin(contribute);\n`,
+    );
+    const output = path.join(work, `plugin${exe}`);
+    await runPorffor(path.join(runtime, `porf${exe}`), work, output);
+    await rename(output, executable);
+    await pruneCache(cache, path.basename(executable), `.plugin${exe}`);
+    return executable;
+  });
+}
+
+async function withBuildLock<T>(cache: string, operation: () => Promise<T>): Promise<T> {
+  await mkdir(cache, { recursive: true });
+  const lockDir = path.join(cache, "build.lock");
+  const pidFile = path.join(lockDir, "pid");
+  for (;;) {
+    try {
+      await mkdir(lockDir);
+      await writeFile(pidFile, `${process.pid}\n`);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+      if (await isStaleLock(lockDir, pidFile)) {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
+        continue;
+      }
+      await delay(LOCK_POLL_MS);
+    }
   }
-  await rm(path.join(work, "node_modules"), { force: true });
-  await symlink(
-    path.join(runtime, "sdk", "node_modules"),
-    path.join(work, "node_modules"),
-    isWin ? "junction" : "dir",
-  );
-  await writeFile(path.join(work, "plugin.mjs"), bundle);
-  const runner = path.join(runtime, "sdk/packages/server/src/server/plugins/native-plugin.ts");
-  await writeFile(
-    path.join(work, "entry.mjs"),
-    `import contribute from "./plugin.mjs";\nimport { runNativePlugin } from ${JSON.stringify(runner)};\nrunNativePlugin(contribute);\n`,
-  );
-  const output = path.join(work, `plugin${exe}`);
-  await runPorffor(path.join(runtime, `porf${exe}`), work, output);
-  await rename(output, executable);
-  await pruneCache(cache, path.basename(executable));
-  return executable;
+  try {
+    return await operation();
+  } finally {
+    await rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function isStaleLock(lockDir: string, pidFile: string): Promise<boolean> {
+  const pidText = await readFile(pidFile, "utf8").catch(() => "");
+  const pid = Number.parseInt(pidText.trim(), 10);
+  if (Number.isInteger(pid) && pid > 0) {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ESRCH") return true;
+      return false;
+    }
+  }
+  const info = await stat(lockDir).catch(() => null);
+  return info !== null && Date.now() - info.mtimeMs > STALE_LOCK_MS;
 }
 
 function runPorffor(porffor: string, work: string, output: string): Promise<void> {
@@ -99,10 +147,8 @@ function compilerErrors(log: string): string {
   return errors.length > 0 ? errors.join("\n") : log;
 }
 
-async function pruneCache(cache: string, current: string): Promise<void> {
-  const names = (await readdir(cache)).filter(
-    (name) => name.endsWith(".plugin") && name !== current,
-  );
+async function pruneCache(cache: string, current: string, suffix: string): Promise<void> {
+  const names = (await readdir(cache)).filter((name) => name.endsWith(suffix) && name !== current);
   const entries = await Promise.all(
     names.map(async (name) => ({ name, time: (await stat(path.join(cache, name))).mtimeMs })),
   );
