@@ -190,7 +190,7 @@ export class ProcessFiles {
   }
 
   saveRecord(record: ProcessRecord): void {
-    this.write(() => writePrivateFileAtomic(this.record, JSON.stringify(record)));
+    this.write(() => writePrivateFileAtomic(this.record, JSON.stringify(record), { flush: false }));
   }
 
   /** Saved together with the next input, so no daemon finds a turn whose prompt was not sent. */
@@ -216,7 +216,7 @@ export class ProcessFiles {
   saveNotes(update: ProcessNotes): void {
     this.notes_ = { ...this.notes_, ...update };
     const notes = JSON.stringify(this.notes_);
-    this.write(() => writePrivateFileAtomic(this.notesPath, notes));
+    this.write(() => writePrivateFileAtomic(this.notesPath, notes, { flush: false }));
   }
 
   saveAnswered(requestId: string): void {

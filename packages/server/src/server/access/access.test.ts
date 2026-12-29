@@ -122,6 +122,7 @@ describe("AccessService", () => {
         }
         return realDatabase.write(fn);
       },
+      flush: () => realDatabase.flush(),
       close: () => realDatabase.close(),
     };
     const passwordStore =

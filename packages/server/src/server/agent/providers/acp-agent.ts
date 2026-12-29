@@ -20,6 +20,7 @@ import { Readable, Writable } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 
 import type { ProviderCatalogRefreshMode, ProviderLaunch } from "@getpaseo/plugin/server/provider";
+import { overwriteFile } from "../../atomic-file.js";
 import { resolveDaemonVersion } from "../../daemon-version.js";
 import { terminateWithTreeKill } from "../../../utils/tree-kill.js";
 import type { ProcessTerminator, TreeKillTarget } from "../../../utils/tree-kill.js";
@@ -1930,7 +1931,7 @@ export class ACPAgentClient implements AgentClient {
       },
       async writeTextFile(params: WriteTextFileRequest) {
         await fs.mkdir(path.dirname(params.path), { recursive: true });
-        await fs.writeFile(params.path, params.content, "utf8");
+        await overwriteFile(params.path, params.content);
         return {};
       },
       async createTerminal() {
@@ -3681,7 +3682,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
   async writeTextFile(params: WriteTextFileRequest): Promise<Record<string, never>> {
     await fs.mkdir(path.dirname(params.path), { recursive: true });
-    await fs.writeFile(params.path, params.content, "utf8");
+    await overwriteFile(params.path, params.content);
     return {};
   }
 

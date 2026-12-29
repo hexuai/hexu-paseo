@@ -82,6 +82,7 @@ export class CreationService {
       legacyDirectory,
       logger,
       pruneBatchSize: PRUNE_BATCH_SIZE,
+      flush: () => database.flush(),
       prune: (beforeMs, limit) => table.pruneExpired(beforeMs, limit),
       importLegacy: (cutoffMs, signal) =>
         importLegacyCreations({ directory: legacyDirectory, table, cutoffMs, signal, logger }),

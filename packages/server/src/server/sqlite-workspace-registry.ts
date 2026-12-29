@@ -500,6 +500,7 @@ export class SqliteWorkspaceRegistry implements WorkspaceRegistry, WorkspaceLabe
   // The database is authoritative from the import on, so a failure here only delays the cleanup.
   private async retireLegacyFiles(imported: LegacyImport): Promise<void> {
     try {
+      if (imported.legacyFiles === "pending") this.database.flush();
       await retireLegacyWorkspaceRegistry(this.legacyFiles, imported.legacyFiles);
       if (imported.legacyFiles === "retired") return;
       this.table.markLegacyImport({ ...imported, legacyFiles: "retired" });

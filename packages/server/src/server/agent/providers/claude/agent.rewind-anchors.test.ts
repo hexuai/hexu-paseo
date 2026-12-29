@@ -100,12 +100,14 @@ function failedResult(): Record<string, unknown> {
 
 interface Conversation {
   queryFactory: ReturnType<typeof vi.fn>;
+  rewindFiles: ReturnType<typeof vi.fn>;
   /** The uuid Paseo minted for each prompt, in the order the turns ran. */
   userMessageIds: string[];
 }
 
 function createConversation(outcomes: TurnOutcome[]): Conversation {
   const userMessageIds: string[] = [];
+  const rewindFiles = vi.fn(async () => ({ canRewind: true }));
   const queryFactory = vi.fn(({ prompt }: { prompt: AsyncIterable<unknown> }) => {
     const queued: Array<Record<string, unknown>> = [];
     const waiters: Array<() => void> = [];
@@ -168,13 +170,13 @@ function createConversation(outcomes: TurnOutcome[]): Conversation {
       setModel: vi.fn(async () => undefined),
       supportedModels: vi.fn(async () => []),
       supportedCommands: vi.fn(async () => []),
-      rewindFiles: vi.fn(async () => ({ canRewind: true })),
+      rewindFiles,
       [Symbol.asyncIterator]() {
         return this;
       },
     };
   });
-  return { queryFactory, userMessageIds };
+  return { queryFactory, rewindFiles, userMessageIds };
 }
 
 async function createSession(
@@ -279,6 +281,50 @@ describe("Claude rewind outcome", () => {
       await expect(rewind).rejects.toBeInstanceOf(RewindNotAppliedError);
       await expect(rewind).rejects.toThrow("transcript is locked");
       expect((await session.getRuntimeInfo()).sessionId).toBe(SESSION_ID);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("rewinding both leaves the files alone when the fork fails", async () => {
+    const conversation = createConversation([
+      { assistantMessageId: "assistant-1" },
+      { assistantMessageId: "assistant-2" },
+    ]);
+    const rewindSdk = new FakeClaudeSdk();
+    rewindSdk.forkError = new Error("transcript is locked");
+    const session = await createSession(conversation, rewindSdk);
+
+    try {
+      await runTurns(session, 2);
+      const messageId = conversation.userMessageIds[1];
+      await expect(session.revertBoth?.({ messageId })).rejects.toBeInstanceOf(
+        RewindNotAppliedError,
+      );
+      expect(conversation.rewindFiles).not.toHaveBeenCalled();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("rewinding both keeps the conversation when the files cannot be rewound", async () => {
+    const conversation = createConversation([
+      { assistantMessageId: "assistant-1" },
+      { assistantMessageId: "assistant-2" },
+    ]);
+    conversation.rewindFiles.mockResolvedValue({ canRewind: false });
+    const session = await createSession(conversation, new FakeClaudeSdk());
+
+    try {
+      await runTurns(session, 2);
+      const messageId = conversation.userMessageIds[1];
+      await expect(session.revertBoth?.({ messageId })).rejects.toBeInstanceOf(
+        RewindNotAppliedError,
+      );
+      expect((await session.getRuntimeInfo()).sessionId).toBe(SESSION_ID);
+      conversation.rewindFiles.mockResolvedValue({ canRewind: true });
+      await session.revertBoth?.({ messageId });
+      expect((await session.getRuntimeInfo()).sessionId).toBe("forked-session-1");
     } finally {
       await session.close();
     }

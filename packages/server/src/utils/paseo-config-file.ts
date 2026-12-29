@@ -3,6 +3,7 @@ import { lstat, open, realpath, rename, rm, stat, writeFile } from "node:fs/prom
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import pLimit from "p-limit";
+import { flushFile } from "../server/atomic-file.js";
 import { parseConfigText } from "../server/daemon-config-layout.js";
 import { withTimeout } from "./promise-timeout.js";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -759,6 +760,7 @@ export class ProjectConfigStore {
         );
         try {
           await writeFile(tempPath, content, { flag: "wx" });
+          await flushFile(tempPath);
           const savedStats = await stat(tempPath);
           const savedRevision = revision(savedStats);
           const { stats: currentStats } = await inspect(root);

@@ -2,7 +2,13 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { renameWithWindowsRetry, writeFileAtomic, writeJsonFileAtomic } from "./atomic-file.js";
+import {
+  overwriteFile,
+  renameToFreeName,
+  renameWithWindowsRetry,
+  writeFileAtomic,
+  writeJsonFileAtomic,
+} from "./atomic-file.js";
 
 let directory: string;
 beforeEach(async () => {
@@ -372,4 +378,53 @@ it("retries transient Windows lock errors when renaming a directory and fails im
     }),
   ).rejects.toBe(posixError);
   expect(posixAttempts).toBe(1);
+});
+
+it("replaces an existing file as a new one with the same mode, through a symlink", async () => {
+  const file = path.join(directory, "run.sh");
+  const alias = path.join(directory, "alias.sh");
+  await fs.writeFile(file, "old");
+  await fs.chmod(file, 0o750);
+  await fs.symlink(file, alias);
+  const before = await fs.open(file, "r");
+  try {
+    await overwriteFile(alias, "new");
+    // Whoever has the old file open still reads all of it: it was never truncated.
+    expect(await before.readFile("utf8")).toBe("old");
+  } finally {
+    await before.close();
+  }
+  expect(await fs.readFile(file, "utf8")).toBe("new");
+  expect((await fs.stat(file)).mode & 0o777).toBe(0o750);
+  expect((await fs.lstat(alias)).isSymbolicLink()).toBe(true);
+  expect((await fs.readdir(directory)).sort()).toEqual(["alias.sh", "run.sh"]);
+});
+
+it("overwrites a hard-linked file in place and creates a missing one", async () => {
+  const file = path.join(directory, "a.txt");
+  await overwriteFile(file, "created");
+  expect(await fs.readFile(file, "utf8")).toBe("created");
+  await fs.link(file, path.join(directory, "b.txt"));
+  await overwriteFile(file, "shared");
+  expect(await fs.readFile(path.join(directory, "b.txt"), "utf8")).toBe("shared");
+});
+
+it.skipIf(process.getuid?.() === 0)("does not replace a read-only file", async () => {
+  const file = path.join(directory, "locked.txt");
+  await fs.writeFile(file, "kept", { mode: 0o444 });
+  await expect(overwriteFile(file, "new")).rejects.toMatchObject({ code: "EACCES" });
+  expect(await fs.readFile(file, "utf8")).toBe("kept");
+});
+
+it("renames a file only to a free name", async () => {
+  const source = path.join(directory, "source.txt");
+  const taken = path.join(directory, "taken.txt");
+  await fs.writeFile(source, "source");
+  await fs.writeFile(taken, "taken");
+  await expect(renameToFreeName(source, taken)).rejects.toMatchObject({ code: "EEXIST" });
+  expect(await fs.readFile(taken, "utf8")).toBe("taken");
+  expect(await fs.readFile(source, "utf8")).toBe("source");
+
+  await renameToFreeName(source, path.join(directory, "free.txt"));
+  expect((await fs.readdir(directory)).sort()).toEqual(["free.txt", "taken.txt"]);
 });

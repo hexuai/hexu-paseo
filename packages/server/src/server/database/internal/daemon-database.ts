@@ -46,6 +46,11 @@ export interface DaemonDatabase {
   write<T>(fn: (sql: WriteSql) => T): T;
   /** One consistent read. Nested in a read or write, it joins the outer transaction. */
   read<T>(fn: (sql: ReadSql) => T): T;
+  /**
+   * Puts every committed write on disk, or throws. A commit alone survives a crash of the daemon
+   * but not a power cut, so call this before retiring the files that imported records came from.
+   */
+  flush(): void;
   /** Checkpoints the WAL and closes the file. Later calls throw `DatabaseClosedError`. */
   close(): void;
 }
@@ -361,6 +366,17 @@ export class SqliteDaemonDatabase implements DaemonDatabase {
     this.assertOpen();
     if (this.state !== "none") return this.scoped(fn);
     return this.transaction("read", "BEGIN", fn);
+  }
+
+  flush(): void {
+    this.assertOpen();
+    if (this.state !== "none") throw new Error("Cannot flush the database inside a transaction");
+    // A checkpoint syncs the WAL and then the database file. It is refused, not queued, while the
+    // checkpointer thread runs one.
+    const result = this.connection.prepare("PRAGMA wal_checkpoint(FULL)").get() as
+      | { busy: number }
+      | undefined;
+    if (result?.busy) throw new Error("Database WAL checkpoint was blocked; nothing was flushed");
   }
 
   /**

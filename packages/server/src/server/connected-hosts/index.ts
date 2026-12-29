@@ -1,7 +1,7 @@
 export { DaemonLinkEndpoint, VirtualHostSocket } from "./link.js";
 export { ConnectedHostSession } from "./session.js";
 import { randomUUID, createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Logger } from "pino";
@@ -23,6 +23,7 @@ import {
   type HelloClientPlatform,
   type WSHelloMessage,
 } from "@getpaseo/protocol/messages";
+import { writePrivateFileAtomic } from "../private-files.js";
 import { webSocketProxyAgent } from "../network/proxy-environment.js";
 
 type ClientNodeModule = typeof import("@getpaseo/client/node");
@@ -131,14 +132,7 @@ export class ConnectedHosts {
     for (const listener of this.listeners) listener();
   }
   private async persist(rows: Saved[]): Promise<void> {
-    await mkdir(this.home, { recursive: true });
-    const temp = join(this.home, `.hosts-${randomUUID()}.tmp`);
-    try {
-      await writeFile(temp, JSON.stringify(rows), { mode: 0o600 });
-      await rename(temp, join(this.home, "hosts.json"));
-    } finally {
-      await rm(temp, { force: true });
-    }
+    await writePrivateFileAtomic(join(this.home, "hosts.json"), JSON.stringify(rows));
   }
   private mutate<T>(run: () => Promise<T>): Promise<T> {
     const result = this.queue.then(async () => {
