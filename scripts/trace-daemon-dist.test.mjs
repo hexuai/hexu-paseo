@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -66,6 +66,8 @@ test("traced daemon closure ships runtime dependencies and OpenCode bridge plugi
       );
       assert.ok(artifact.byteLength > 0, `OpenCode v${version} bridge plugin is empty`);
     }
+    const state = await readFile(new URL("./v2/state.mjs", installedBridgeUrl));
+    assert.ok(state.byteLength > 0, "OpenCode v2 bridge state is empty");
   } finally {
     await rm(outRoot, { recursive: true, force: true });
   }
