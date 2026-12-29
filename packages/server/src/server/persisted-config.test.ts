@@ -1127,6 +1127,8 @@ test.each([
   ["hermes", ["/opt/bin/hermes", "acp"], false],
   ["mistral-vibe", ["vibe-acp"], true],
   ["mistral-vibe", ["/opt/bin/vibe-acp"], false],
+  ["microagent", ["microagent", "acp"], true],
+  ["microagent", ["/opt/bin/microagent", "acp"], false],
 ] as const)(
   "migrates the legacy %s entry and preserves command overrides (%j)",
   (provider, command, isDefaultCommand) => {
