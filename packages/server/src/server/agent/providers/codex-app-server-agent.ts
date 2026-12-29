@@ -213,6 +213,9 @@ function isCodexAlreadyUnarchivedError(error: unknown, threadId: string): boolea
 }
 
 const TURN_START_TIMEOUT_MS = 90 * 1000;
+const THREAD_SETUP_TIMEOUT_MS = 60 * 1000;
+const CONTROL_RPC_TIMEOUT_MS = 30 * 1000;
+const INTERRUPT_TIMEOUT_MS = 10 * 1000;
 const TURN_IDENTIFICATION_WAIT_MS = 2_000;
 // `turn/interrupt` ends a turn but leaves the shell commands it started running.
 // Each terminate is bounded by the first constant. A turn start waits for the
@@ -5361,9 +5364,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     try {
       await client.dispose();
     } catch (disposeError) {
-      if (!this.closed && this.client === client) this.connectionState = "connected";
       this.logger.warn({ err: disposeError }, "Could not confirm Codex app-server exit");
-      return;
     }
     if (this.closed || this.client !== client) return;
     if (settlingInterrupt) {
@@ -5829,16 +5830,22 @@ export class CodexAppServerAgentSession implements AgentSession {
       params.config = codexConfig;
     }
     try {
-      const loaded = toObjectRecord(await this.client.request("thread/loaded/list", {}));
+      const loaded = toObjectRecord(
+        await this.client.request("thread/loaded/list", {}, CONTROL_RPC_TIMEOUT_MS),
+      );
       const ids = Array.isArray(loaded?.data) ? loaded.data : [];
       if (!ids.includes(this.currentThreadId)) {
         const customConfig = this.deps.customCodexConfig;
         if (customConfig && codexConfig) {
           const metadata = toObjectRecord(
-            await this.client.request("thread/read", {
-              threadId: this.currentThreadId,
-              includeTurns: false,
-            }),
+            await this.client.request(
+              "thread/read",
+              {
+                threadId: this.currentThreadId,
+                includeTurns: false,
+              },
+              THREAD_SETUP_TIMEOUT_MS,
+            ),
           );
           const savedProvider = toObjectRecord(metadata?.thread)?.modelProvider;
           // Use the thread's provider when it belongs to this custom provider.
@@ -5851,7 +5858,11 @@ export class CodexAppServerAgentSession implements AgentSession {
           params.modelProvider = provider;
           codexConfig.model_provider = provider;
         }
-        const response = await this.client.request("thread/resume", params);
+        const response = await this.client.request(
+          "thread/resume",
+          params,
+          THREAD_SETUP_TIMEOUT_MS,
+        );
         this.rememberResolvedSandboxPolicy(response);
         this.rememberRestoredCollaborationMode(response);
         this.applyImportedThreadSettings(response);
@@ -5861,13 +5872,17 @@ export class CodexAppServerAgentSession implements AgentSession {
       const message = error instanceof Error ? error.message : String(error);
       if (isArchivedCodexThreadResumeError(error, threadId)) {
         try {
-          await this.client.request("thread/unarchive", { threadId });
+          await this.client.request("thread/unarchive", { threadId }, CONTROL_RPC_TIMEOUT_MS);
         } catch (unarchiveError) {
           if (!isCodexAlreadyUnarchivedError(unarchiveError, threadId)) {
             throw unarchiveError;
           }
         }
-        const response = await this.client.request("thread/resume", params);
+        const response = await this.client.request(
+          "thread/resume",
+          params,
+          THREAD_SETUP_TIMEOUT_MS,
+        );
         this.rememberResolvedSandboxPolicy(response);
         this.rememberRestoredCollaborationMode(response);
         this.applyImportedThreadSettings(response);
@@ -7135,7 +7150,23 @@ export class CodexAppServerAgentSession implements AgentSession {
       const sawTurnStartedAtSend = overrideTurnId !== null || this.currentTurnId !== null;
       try {
         await this.sendTurnInterruptRequest({ client, threadId, turnId });
-        await settled;
+        let settledInTime = false;
+        await Promise.race([
+          settled.then(() => {
+            settledInTime = true;
+          }),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, INTERRUPT_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+        if (!settledInTime && stillOwnsTurn()) {
+          this.logger.warn(
+            { threadId, turnId },
+            "Codex turn/interrupt did not settle within timeout; retiring app-server",
+          );
+          await this.retireClientAndSettleInterruptedTurn(client);
+        }
         return;
       } catch (error) {
         if (!stillOwnsTurn()) return;
@@ -7184,7 +7215,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     threadId: string;
     turnId: string;
   }): Promise<unknown> {
-    const interruptRequest = client.request("turn/interrupt", { threadId, turnId });
+    const interruptRequest = client.request(
+      "turn/interrupt",
+      { threadId, turnId },
+      INTERRUPT_TIMEOUT_MS,
+    );
     // Register the cleanup before awaiting acknowledgement so the next start waits
     // for the interrupted turn's commands even if turn/completed arrives first.
     this.trackInterruptedTurnCleanup(
@@ -7711,7 +7746,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const model = await this.applyDefaultModelAndThinking();
 
     const { params, approvalPolicy, sandbox } = this.buildThreadStartRequest(model);
-    const rawResponse = await this.client.request("thread/start", params);
+    const rawResponse = await this.client.request("thread/start", params, THREAD_SETUP_TIMEOUT_MS);
     this.rememberResolvedSandboxPolicy(rawResponse);
     const response = toObjectRecord(rawResponse);
     const threadRecord = toObjectRecord(response?.thread);

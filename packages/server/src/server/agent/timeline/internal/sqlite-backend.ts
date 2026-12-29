@@ -949,6 +949,33 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     });
   }
 
+  listRunningToolCalls(
+    scope: TimelineScope,
+    options?: { turnId?: string },
+  ): ProjectedTimelineRow[] {
+    return this.database.read((sql) => {
+      const record = findScope(sql, scope);
+      if (!record) return [];
+      const records =
+        options?.turnId === undefined
+          ? sql.all<RowRecord>(
+              `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
+                "AND item_type = 'tool_call' AND json_extract(row, '$.item.status') = 'running' " +
+                "ORDER BY seq_start",
+              record.id,
+            )
+          : sql.all<RowRecord>(
+              `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
+                "AND turn_id = ? AND item_type = 'tool_call' " +
+                "AND json_extract(row, '$.item.status') = 'running' " +
+                "ORDER BY seq_start",
+              record.id,
+              options.turnId,
+            );
+      return withTexts(sql, record.id, records.map(parseRow));
+    });
+  }
+
   lastAssistantMessage(scope: TimelineScope, turnId?: string): string | null {
     return this.database.read((sql) => {
       const { id } = requireScope(sql, scope);

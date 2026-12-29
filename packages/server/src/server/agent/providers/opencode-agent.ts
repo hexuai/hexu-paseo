@@ -5749,13 +5749,21 @@ class OpenCodeAgentSession implements AgentSession {
       this.unsubscribeEvents = null;
       await this.ingress.catch(() => undefined);
       this.subscribers.clear();
-      await abortOpenCodeSession({
-        client: this.client,
-        sessionId: this.sessionId,
-        directory: this.config.cwd,
-        logger: this.logger,
-      });
-      await this.deleteProviderSessionIfEphemeral();
+      await withTimeout(
+        abortOpenCodeSession({
+          client: this.client,
+          sessionId: this.sessionId,
+          directory: this.config.cwd,
+          logger: this.logger,
+        }),
+        2_000,
+        "OpenCode session abort timed out during close",
+      ).catch(() => undefined);
+      await withTimeout(
+        this.deleteProviderSessionIfEphemeral(),
+        2_000,
+        "OpenCode session delete timed out during close",
+      ).catch(() => undefined);
       this.turnState = { status: "idle" };
     } finally {
       this.releaseBridge?.();

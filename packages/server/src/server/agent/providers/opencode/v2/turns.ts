@@ -136,23 +136,6 @@ async function waitForTurnOrPoll(
   }
 }
 
-async function waitForCompletionOrAbort(
-  completion: Promise<void>,
-  signal: AbortSignal,
-): Promise<void> {
-  if (signal.aborted) return;
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<void>((resolve) => {
-    onAbort = () => resolve();
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  try {
-    await Promise.race([completion, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  }
-}
-
 interface TurnSnapshot {
   info: SessionInfo;
   history: SessionMessageInfo[];
@@ -594,7 +577,16 @@ export class SessionTurns {
       await this.reconcile();
     }
     if (this.turn === turn && !this.options.signal.aborted) {
-      await waitForCompletionOrAbort(turn.completion, this.options.signal);
+      const done = await waitForTurnOrPoll(turn.completion, 10_000, this.options.signal);
+      if (!done && this.turn === turn && !this.options.signal.aborted) {
+        this.release(turn);
+        this.options.emit({
+          type: "turn_canceled",
+          provider: "opencode",
+          turnId: turn.id,
+          reason: "OpenCode interrupt timed out",
+        });
+      }
     }
   }
   async interrupt() {
@@ -603,8 +595,17 @@ export class SessionTurns {
       const turn = this.turn;
       const stop = (async () => {
         // A stop sent before the queued prompt is accepted would interrupt an idle session.
-        await turn?.submitted;
-        await this.options.client().session.interrupt({ sessionID: this.options.id });
+        if (turn && !turn.accepted) {
+          await waitForTurnOrPoll(turn.submitted, 5_000, this.options.signal);
+        } else {
+          await turn?.submitted;
+        }
+        await this.options
+          .client()
+          .session.interrupt(
+            { sessionID: this.options.id },
+            { signal: AbortSignal.timeout(5_000) },
+          );
         if (turn && this.turn === turn) {
           turn.interruptRequested = true;
           this.revision += 1;

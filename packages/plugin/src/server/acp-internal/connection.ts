@@ -655,6 +655,12 @@ interface ActivePrompt {
 const DEFAULT_DEFERRED_SETTLE_DELAY_MS = 500;
 const DEFAULT_INTERRUPT_GRACE_MS = 10_000;
 const DEFAULT_INTERRUPT_KILL_GRACE_MS = 2_000;
+const DEFAULT_SESSION_SETUP_TIMEOUT_MS = 30_000;
+const DEFAULT_SESSION_LOAD_TIMEOUT_MS = 60_000;
+const DEFAULT_CONTROL_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_CONNECTOR_CLOSE_TIMEOUT_MS = 2_000;
+const DEFAULT_CHILD_EXIT_CLOSE_GRACE_MS = 250;
+const DEFAULT_LOAD_REPLAY_MAX_MS = 30_000;
 const SESSION_SCAN_LIMIT = 500;
 const EXTRA_SESSION_SCAN_BUDGET_MS = 2_000;
 // COMPAT(acpAutoAccept): added in v0.17.4, remove after 2027-05-23. The generic ACP adapter saves
@@ -764,6 +770,10 @@ class AcpRuntime {
   private retirementFinalized = false;
   private processFailed = false;
   private processFailureMessage: string | null = null;
+  private rejectProcessExit: ((error: Error) => void) | null = null;
+  private readonly processExited: Promise<never>;
+  private exitCloseGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private onLoadActivity: (() => void) | null = null;
   private streamFailure: ProviderStreamLimitError | null = null;
   private canReopen = false;
   private hadWorkAtTransportClose = false;
@@ -962,6 +972,10 @@ class AcpRuntime {
           : undefined,
       ),
     );
+    this.processExited = new Promise<never>((_resolve, reject) => {
+      this.rejectProcessExit = reject;
+    });
+    this.processExited.catch(() => undefined);
     void this.connection.closed.then(() => {
       if (child || hosted) {
         // The pipe can close and reject pending RPCs before the exit is known.
@@ -975,6 +989,7 @@ class AcpRuntime {
       const message = describeError(error);
       this.processFailed = true;
       this.processFailureMessage = message;
+      this.rejectProcessExit?.(new Error(message));
       this.settlePendingWork(message);
       if (this.closing || !this.nativeSessionId) return;
       this.emit({
@@ -983,9 +998,25 @@ class AcpRuntime {
         error: { message },
       });
     });
-    child?.once("close", (code, signal) => {
+    const onProcessExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.exitCloseGraceTimer) {
+        clearTimeout(this.exitCloseGraceTimer);
+        this.exitCloseGraceTimer = null;
+      }
       this.handleUnexpectedExit(`ACP process exited (${signal ?? code ?? "unknown"})`);
+    };
+    child?.once("exit", (code, signal) => {
+      if (this.closing || this.processFailed) return;
+      // Allow a brief window for buffered stdio to drain before "close", but never wait
+      // indefinitely if a grandchild inherited stdio handles and keeps the pipes open.
+      this.exitCloseGraceTimer = setTimeout(() => {
+        this.exitCloseGraceTimer = null;
+        destroyChildStreams(child);
+        onProcessExit(code, signal);
+      }, DEFAULT_CHILD_EXIT_CLOSE_GRACE_MS);
+      this.exitCloseGraceTimer.unref?.();
     });
+    child?.once("close", onProcessExit);
     void hosted?.exited.then((reason) => this.handleUnexpectedExit(reason));
   }
 
@@ -1108,13 +1139,15 @@ class AcpRuntime {
     this.replayWindow = input.history === "replay" ? "replay" : "skip";
     const load = this.loadReplayEndsAtResponse ? beginOrderedLoad(this.notificationLane) : null;
     this.orderedLoad = load;
-    const response = await this.call(
+    const response = await this.callWithActivityTimeout(
       this.connection.loadSession({
         sessionId: nativeSessionId,
         cwd: input.config.cwd,
         mcpServers,
         ...(meta ? { _meta: meta } : {}),
       }),
+      this.options.options.acpOptions?.sessionLoadTimeoutMs ?? DEFAULT_SESSION_LOAD_TIMEOUT_MS,
+      "session/load",
     );
     if (load) {
       // The SDK dispatches pre-response notifications before resolving loadSession.
@@ -1134,12 +1167,16 @@ class AcpRuntime {
     mcpServers: ReturnType<typeof toAcpMcpServers>,
     meta: Record<string, unknown> | undefined,
   ): Promise<Pick<NewSessionResponse, "modes" | "configOptions">> {
-    const newSession = await this.call(
+    const setupTimeoutMs =
+      this.options.options.acpOptions?.sessionSetupTimeoutMs ?? DEFAULT_SESSION_SETUP_TIMEOUT_MS;
+    const newSession = await this.callBounded(
       this.connection.newSession({
         cwd,
         mcpServers,
         ...(meta ? { _meta: meta } : {}),
       }),
+      setupTimeoutMs,
+      "session/new",
     );
     this.nativeSessionId = newSession.sessionId;
     return newSession;
@@ -1303,7 +1340,11 @@ class AcpRuntime {
     }
     const active = this.activePrompt;
     if (!active) {
-      await this.call(this.connection.cancel({ sessionId: this.nativeSessionId }));
+      await withTimeout(
+        this.call(this.connection.cancel({ sessionId: this.nativeSessionId })),
+        2_000,
+        "ACP session/cancel timed out",
+      );
       return { retired: false };
     }
     active.cancelling = true;
@@ -1474,10 +1515,17 @@ class AcpRuntime {
       const remainingMs =
         cursor && sessions.length >= wanted ? extraScanDeadline - performance.now() : undefined;
       if (remainingMs !== undefined && remainingMs <= 0) break;
+      const controlTimeoutMs =
+        this.options.options.acpOptions?.controlRequestTimeoutMs ??
+        DEFAULT_CONTROL_REQUEST_TIMEOUT_MS;
       const request = this.call(this.connection.listSessions({ cwd, cursor }));
       const page =
         remainingMs === undefined
-          ? await request
+          ? await withTimeout(
+              request,
+              controlTimeoutMs,
+              `ACP session/list timed out after ${controlTimeoutMs}ms`,
+            )
           : await withTimeout(request, remainingMs, "ACP listing scan budget expired").catch(
               () => undefined,
             );
@@ -1669,6 +1717,10 @@ class AcpRuntime {
   }): Promise<void> {
     this.orderedLoad?.releaseLive(false);
     this.orderedLoad = null;
+    if (this.exitCloseGraceTimer) {
+      clearTimeout(this.exitCloseGraceTimer);
+      this.exitCloseGraceTimer = null;
+    }
     const closingObservers = this.closeObservers();
     if (closingObservers) await closingObservers;
     this.settlePendingWork();
@@ -1795,15 +1847,21 @@ class AcpRuntime {
   }
 
   private async applyNativeConfigChange(change: AcpConfigChange): Promise<void> {
+    const timeoutMs =
+      this.options.options.acpOptions?.controlRequestTimeoutMs ??
+      DEFAULT_CONTROL_REQUEST_TIMEOUT_MS;
     if (change.target === "mode" && this.modes && !modeOption(this.configOptions)) {
       if (!change.value) {
         throw new Error("ACP session does not expose mode configuration");
       }
-      await this.call(
+      await this.callBounded(
         this.connection.setSessionMode({
           sessionId: this.nativeSessionId,
           modeId: change.value,
         }),
+        timeoutMs,
+        "session/set_mode",
+        { retireIdleOnTimeout: true },
       );
       this.modes = { ...this.modes, currentModeId: change.value };
       return;
@@ -1815,7 +1873,7 @@ class AcpRuntime {
     if (change.value === null) {
       throw new Error(`ACP configuration ${configId} cannot be cleared`);
     }
-    const response = await this.call(
+    const response = await this.callBounded(
       this.connection.setSessionConfigOption({
         sessionId: this.nativeSessionId,
         configId,
@@ -1823,6 +1881,9 @@ class AcpRuntime {
           ? { type: "boolean" as const, value: change.value }
           : { value: String(change.value) }),
       }),
+      timeoutMs,
+      `session/set_config_option(${configId})`,
+      { retireIdleOnTimeout: true },
     );
     this.configOptions = response.configOptions;
   }
@@ -1835,10 +1896,19 @@ class AcpRuntime {
     };
   }
 
-  private readonly request: AcpRequest = async (method, params) =>
-    jsonValue(
-      await this.call(this.connection.extMethod(method, params as Record<string, unknown>)),
+  private readonly request: AcpRequest = async (method, params) => {
+    const timeoutMs =
+      this.options.options.acpOptions?.controlRequestTimeoutMs ??
+      DEFAULT_CONTROL_REQUEST_TIMEOUT_MS;
+    return jsonValue(
+      await this.callBounded(
+        this.connection.extMethod(method, params as Record<string, unknown>),
+        timeoutMs,
+        method,
+        { retireIdleOnTimeout: true },
+      ),
     );
+  };
 
   private configAccess(): AcpConfigAccess {
     return {
@@ -1847,12 +1917,18 @@ class AcpRuntime {
         if (typeof value !== "string" && typeof value !== "boolean") {
           throw new Error(`ACP configuration ${id} accepts only string or boolean values`);
         }
-        const response = await this.call(
+        const timeoutMs =
+          this.options.options.acpOptions?.controlRequestTimeoutMs ??
+          DEFAULT_CONTROL_REQUEST_TIMEOUT_MS;
+        const response = await this.callBounded(
           this.connection.setSessionConfigOption({
             sessionId: this.nativeSessionId,
             configId: id,
             ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { value }),
           }),
+          timeoutMs,
+          `session/set_config_option(${id})`,
+          { retireIdleOnTimeout: true },
         );
         this.configOptions = response.configOptions;
       },
@@ -1894,28 +1970,35 @@ class AcpRuntime {
     modes: NewSessionResponse["modes"],
     options: readonly SessionConfigOption[],
   ): Promise<void> {
+    const timeoutMs =
+      this.options.options.acpOptions?.controlRequestTimeoutMs ??
+      DEFAULT_CONTROL_REQUEST_TIMEOUT_MS;
     if (
       !modeOption(options) &&
       modes?.currentModeId &&
       this.modes?.currentModeId !== modes.currentModeId
     ) {
-      await this.call(
+      await this.callBounded(
         this.connection.setSessionMode({
           sessionId: this.nativeSessionId,
           modeId: modes.currentModeId,
         }),
+        timeoutMs,
+        "session/set_mode(restore)",
       );
     }
     const currentValues = configValues(this.configOptions);
     for (const option of options) {
       const value = option.currentValue;
       if (currentValues[option.id] === value) continue;
-      await this.call(
+      await this.callBounded(
         this.connection.setSessionConfigOption({
           sessionId: this.nativeSessionId,
           configId: option.id,
           ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { value }),
         }),
+        timeoutMs,
+        `session/set_config_option(restore:${option.id})`,
       );
     }
   }
@@ -2059,6 +2142,7 @@ class AcpRuntime {
 
   private sessionUpdate(notification: SessionNotification, wireSeq: number): void {
     if (notification.sessionId !== this.nativeSessionId) return;
+    if (this.onLoadActivity) this.onLoadActivity();
     if (this.replayWindow && !this.orderedLoad && isReplayHistoryUpdate(notification.update)) {
       this.lastLoadHistoryAt = performance.now();
     }
@@ -2637,15 +2721,79 @@ class AcpRuntime {
   }
 
   private call<Value>(operation: Promise<Value>): Promise<Value> {
+    if (this.processFailed) {
+      return Promise.reject(
+        new Error(this.processFailureMessage ?? "ACP process exited unexpectedly"),
+      );
+    }
     if (this.connection.signal.aborted) {
       return Promise.reject(this.transportClosedError("ACP transport is closed"));
     }
     return Promise.race([
       operation,
+      this.processExited,
       this.connection.closed.then(() => {
         throw this.transportClosedError("ACP transport closed unexpectedly");
       }),
     ]);
+  }
+
+  private async callBounded<Value>(
+    operation: Promise<Value>,
+    timeoutMs: number,
+    label: string,
+    options?: { retireIdleOnTimeout?: boolean },
+  ): Promise<Value> {
+    const timeoutMessage = `ACP ${label} timed out after ${timeoutMs}ms`;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error(timeoutMessage));
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([this.call(operation), timeoutPromise]);
+    } catch (error) {
+      if (timedOut && options?.retireIdleOnTimeout && !this.activePrompt && !this.closing) {
+        this.handleUnexpectedExit(timeoutMessage, { allowIdleReopen: true });
+        void this.close({ force: true, timeoutMs: 1_000, killGraceMs: 1_000 }).catch(() => undefined);
+      }
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async callWithActivityTimeout<Value>(
+    operation: Promise<Value>,
+    idleTimeoutMs: number,
+    label: string,
+  ): Promise<Value> {
+    const maxTimeoutMs = Math.max(idleTimeoutMs * 5, 300_000);
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let maxTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      const armIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          reject(new Error(`ACP ${label} timed out after ${idleTimeoutMs}ms with no response`));
+        }, idleTimeoutMs);
+      };
+      this.onLoadActivity = armIdle;
+      armIdle();
+      maxTimer = setTimeout(() => {
+        reject(new Error(`ACP ${label} exceeded maximum duration of ${maxTimeoutMs}ms`));
+      }, maxTimeoutMs);
+    });
+    try {
+      return await Promise.race([this.call(operation), timeoutPromise]);
+    } finally {
+      this.onLoadActivity = null;
+      if (idleTimer) clearTimeout(idleTimer);
+      if (maxTimer) clearTimeout(maxTimer);
+    }
   }
 
   private transportClosedError(fallback: string): Error {
@@ -2678,6 +2826,7 @@ class AcpRuntime {
     if (this.closing || this.processFailed) return;
     this.processFailed = true;
     this.processFailureMessage = message;
+    this.rejectProcessExit?.(new Error(message));
     if (this.observers.length > 0) void this.closeObservers();
     const wasIdle = !this.hadWorkAtTransportClose && !this.hasPendingWork();
     // A clean close lets the host reopen the session on the next prompt.
@@ -3184,9 +3333,12 @@ class AcpRuntime {
     isConnectionClosed: () => boolean,
   ): Promise<void> {
     const start = performance.now();
+    const hardDeadline = start + Math.max(quietPeriod * 20, DEFAULT_LOAD_REPLAY_MAX_MS);
     while (!this.closing && !this.processFailed && !isConnectionClosed()) {
+      const now = performance.now();
+      if (now >= hardDeadline) return;
       const lastActivityAt = Math.max(start, this.lastLoadHistoryAt, this.lastPartialWireAt);
-      const remaining = lastActivityAt + quietPeriod - performance.now();
+      const remaining = Math.min(lastActivityAt + quietPeriod - now, hardDeadline - now);
       // A stalled event loop reaches the quiet period with history still unread in the pipe.
       // setImmediate lets the loop read pending input once before the silence is trusted.
       await new Promise<void>((resolve) => {
@@ -3395,7 +3547,11 @@ function ownConnectorStream(source: Stream): {
       if (options?.timeoutMs !== undefined) {
         await withTimeout(closing, options.timeoutMs, "ACP connector did not close");
       } else {
-        await closing.catch(() => undefined);
+        await withTimeout(
+          closing.catch(() => undefined),
+          DEFAULT_CONNECTOR_CLOSE_TIMEOUT_MS,
+          "ACP connector did not close",
+        ).catch(() => undefined);
       }
     },
   };
