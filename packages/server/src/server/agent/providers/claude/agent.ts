@@ -2190,7 +2190,7 @@ export class ClaudeAgentClient implements AgentClient {
     context?: ProviderRefreshContext,
   ): Promise<ClaudeDiscoveryResult> {
     try {
-      const refused = await runProviderRefreshActivity(context, "model-access", async () =>
+      const refusals = await runProviderRefreshActivity(context, "model-access", async () =>
         this.modelAccess.refusedModels(
           discovery.models.map((row) => row.resolvedModel ?? row.value),
           {
@@ -2202,10 +2202,13 @@ export class ClaudeAgentClient implements AgentClient {
           { fingerprint: await this.getCatalogBinaryFingerprint(), force },
         ),
       );
-      if (refused.size > 0) {
-        this.logger.info({ refused: [...refused] }, "Vertex AI refuses some Claude models");
+      if (refusals.refused.size > 0) {
+        this.logger.info(
+          { refused: [...refusals.refused], stepIns: Object.fromEntries(refusals.stepIns) },
+          "Vertex AI refuses some Claude models",
+        );
       }
-      return { ...discovery, models: withoutRefusedModels(discovery.models, refused) };
+      return { ...discovery, models: withoutRefusedModels(discovery.models, refusals) };
     } catch (error) {
       context?.signal.throwIfAborted();
       this.logger.warn({ err: error }, "Could not check which Claude models Vertex AI offers");

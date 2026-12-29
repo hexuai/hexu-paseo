@@ -5,7 +5,11 @@ import {
   type OpenDiscoveryQuery,
   runClaudeProbe,
 } from "./model-discovery.js";
-import { type ClaudeModelFamily, parseClaudeFamilyVersion } from "./model-manifest.js";
+import {
+  type ClaudeModelFamily,
+  findClaudeManifestEntry,
+  parseClaudeFamilyVersion,
+} from "./model-manifest.js";
 import { claudeQuery } from "./query.js";
 
 const CHECK_WAIT_MS = 45_000;
@@ -14,14 +18,23 @@ const MODELS_PER_PROCESS = 6;
 // Each check is a billed request of one output token, so answers are kept for a while.
 const ANSWERS_TTL_MS = 6 * 60 * 60_000;
 const ONE_MILLION_SUFFIX = "[1m]";
+const UNLISTED_DEFAULT = "paseo-model-check";
 
 /** Where the default goes when its own family has no model left. */
 const DEFAULT_FAMILY_ORDER: readonly ClaudeModelFamily[] = ["opus", "sonnet", "haiku", "fable"];
 
+export interface ClaudeModelRefusals {
+  refused: ReadonlySet<string>;
+  /** By refused model, one Claude Code doesn't list but suggests instead, and the account accepts. */
+  stepIns: ReadonlyMap<string, string>;
+}
+
+const NO_REFUSALS: ClaudeModelRefusals = { refused: new Set(), stepIns: new Map() };
+
 interface Answers {
   key: string;
   checkedAt: number;
-  refused: Promise<ReadonlySet<string>>;
+  refusals: Promise<ClaudeModelRefusals>;
 }
 
 /** Remembers which models the cloud account refuses. */
@@ -38,20 +51,20 @@ export class ClaudeModelAccess {
     modelIds: readonly string[],
     options: ClaudeModelDiscoveryOptions,
     { fingerprint, force }: { fingerprint: string; force: boolean },
-  ): Promise<ReadonlySet<string>> {
+  ): Promise<ClaudeModelRefusals> {
     const key = JSON.stringify([fingerprint, modelIds]);
     const kept = this.answers;
     if (!force && kept?.key === key && this.now() - kept.checkedAt < ANSWERS_TTL_MS) {
-      return kept.refused;
+      return kept.refusals;
     }
     const answers: Answers = {
       key,
       checkedAt: this.now(),
-      refused: findRefusedClaudeModels(modelIds, options, this.openQuery),
+      refusals: findRefusedClaudeModels(modelIds, options, this.openQuery),
     };
     this.answers = answers;
     try {
-      return await answers.refused;
+      return await answers.refusals;
     } catch (error) {
       if (this.answers === answers) this.answers = undefined;
       throw error;
@@ -67,58 +80,84 @@ export async function findRefusedClaudeModels(
   modelIds: readonly string[],
   options: ClaudeModelDiscoveryOptions,
   openQuery: OpenDiscoveryQuery = claudeQuery,
-): Promise<ReadonlySet<string>> {
+): Promise<ClaudeModelRefusals> {
   const ids = [...new Set(modelIds.map(withoutOneMillionSuffix))];
+  const known = new Set([...ids, UNLISTED_DEFAULT]);
   const chunks: string[][] = [];
   for (let start = 0; start < ids.length; start += MODELS_PER_PROCESS) {
     chunks.push(ids.slice(start, start + MODELS_PER_PROCESS));
   }
   // Claude Code accepts its default Opus unchecked, so the check runs with a default that isn't listed.
-  const env = { ...options.env, ANTHROPIC_DEFAULT_OPUS_MODEL: "paseo-model-check" };
+  const env = { ...options.env, ANTHROPIC_DEFAULT_OPUS_MODEL: UNLISTED_DEFAULT };
   const answers = await Promise.all(
     chunks.map((chunk) =>
       runClaudeProbe({ ...options, env }, CHECK_WAIT_MS, openQuery, async (query, signal) => {
         const refused: string[] = [];
+        const stepIns: [string, string][] = [];
         let offered = 0;
-        for (const id of chunk) {
+        const checks = chunk.map((id) => ({ id, insteadOf: id }));
+        for (const { id, insteadOf } of checks) {
           signal.throwIfAborted();
           try {
             await raceProviderRefreshAbort(signal, Promise.resolve(query.setModel?.(id)));
             offered += 1;
+            if (id !== insteadOf) stepIns.push([insteadOf, id]);
           } catch (error) {
             signal.throwIfAborted();
-            if (isModelRefusal(error)) refused.push(id);
+            if (!isModelRefusal(error)) continue;
+            refused.push(id);
+            const suggested = suggestedModel(error);
+            if (!suggested || known.has(suggested)) continue;
+            known.add(suggested);
+            checks.push({ id: suggested, insteadOf });
           }
         }
-        return { refused, offered };
+        return { refused, stepIns, offered };
       }),
     ),
   );
   // An account that is offered nothing has a problem of its own, which says nothing about a model.
-  if (answers.every(({ offered }) => offered === 0)) return new Set();
+  if (answers.every(({ offered }) => offered === 0)) return NO_REFUSALS;
   const refused = new Set(answers.flatMap((answer) => answer.refused));
-  return new Set(modelIds.filter((id) => refused.has(withoutOneMillionSuffix(id))));
+  return {
+    refused: new Set(modelIds.filter((id) => refused.has(withoutOneMillionSuffix(id)))),
+    stepIns: new Map(answers.flatMap((answer) => answer.stepIns)),
+  };
 }
 
 /**
- * The rows left without `refused`. A refused default moves to the newest model of its family. The
+ * The rows left without the refused ones, with those that step in. A refused default moves to the newest model of its family. The
  * `overflow` marks go, since they rank a family by models that may be gone.
  */
 export function withoutRefusedModels(
   rows: readonly DiscoveredClaudeModel[],
-  refused: ReadonlySet<string>,
+  { refused, stepIns }: ClaudeModelRefusals,
 ): DiscoveredClaudeModel[] {
   if (refused.size === 0) return [...rows];
   const idOf = (row: DiscoveredClaudeModel) => row.resolvedModel ?? row.value;
-  const left = rows
-    .filter((row) => !refused.has(idOf(row)))
-    .map(({ overflow: _overflow, ...row }) => row);
+  const left = rows.flatMap(({ overflow: _overflow, ...row }) => {
+    if (!refused.has(idOf(row))) return [row];
+    const stepIn = stepIns.get(idOf(row));
+    return stepIn ? [unlistedRow(stepIn)] : [];
+  });
   const refusedDefault = rows.find((row) => row.value === "default" && refused.has(idOf(row)));
   if (!refusedDefault) return left;
   const resolvedModel = newestModel(left.map(idOf), idOf(refusedDefault));
   if (!resolvedModel) return left;
   // Its other fields describe the refused model; the row of the new one supplies them.
   return [{ value: "default", resolvedModel, displayName: "", description: "" }, ...left];
+}
+
+/** Claude Code reports nothing about a model it doesn't list, so its effort levels come from the manifest. */
+function unlistedRow(id: string): DiscoveredClaudeModel {
+  const effortLevels = findClaudeManifestEntry(id, { allowProviderPrefix: true })?.effortLevels;
+  return {
+    value: id,
+    resolvedModel: id,
+    displayName: "",
+    description: "",
+    ...(effortLevels ? { supportsEffort: true, supportedEffortLevels: effortLevels } : {}),
+  };
 }
 
 function newestModel(ids: readonly string[], replaced: string): string | undefined {
@@ -135,14 +174,22 @@ function newestModel(ids: readonly string[], replaced: string): string | undefin
   return undefined;
 }
 
+function suggestedModel(error: unknown): string | undefined {
+  return messageOf(error).match(/^Model '.+' not found\. Try '([^']+)' instead/)?.[1];
+}
+
 /** Whether the answer is about the model: not found (404), no access (403), or an organization policy. */
 function isModelRefusal(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = messageOf(error);
   return (
     /^Model '.+' not found\b/.test(message) ||
     /^API error: 403\b/.test(message) ||
     /organization policy|vertexai\.allowedModels/i.test(message)
   );
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function withoutOneMillionSuffix(id: string): string {

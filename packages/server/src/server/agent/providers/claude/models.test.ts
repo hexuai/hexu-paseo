@@ -8,6 +8,7 @@ import { invalidateExecutableCache } from "../../../../executable-resolution/exe
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import type { ProviderProfileModel } from "@getpaseo/protocol/provider-config";
 import { buildProviderRegistry } from "../../provider-registry.js";
+import type { ClaudeModelRefusals } from "./model-access.js";
 import { ClaudeAgentClient } from "./agent.js";
 import {
   CLAUDE_DISABLED_THINKING_OPTION_ID,
@@ -416,7 +417,10 @@ describe("ClaudeAgentClient.fetchCatalog", () => {
     const configDir = await createClaudeConfigDir({});
     const forced: boolean[] = [];
     let apiProvider = "vertex";
-    let check = async (): Promise<ReadonlySet<string>> => new Set(["claude-opus-5-6"]);
+    let check = async (): Promise<ClaudeModelRefusals> => ({
+      refused: new Set(["claude-opus-5-6"]),
+      stepIns: new Map(),
+    });
     const client = new ClaudeAgentClient({
       logger: createTestLogger(),
       resolveVersion: async () => "2.1.358",
