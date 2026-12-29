@@ -106,7 +106,11 @@ import {
   type ClaudeProviderOptions,
 } from "./options.js";
 import { renderPromptAttachmentAsText } from "../../prompt-attachments.js";
-import { ClaudeModelAccess, withoutRefusedModels } from "./model-access.js";
+import {
+  CHECK_VERTEX_MODELS_ENV,
+  ClaudeModelAccess,
+  withoutRefusedModels,
+} from "./model-access.js";
 import {
   type ClaudeDiscoveryResult,
   discoverClaudeModels,
@@ -2189,6 +2193,7 @@ export class ClaudeAgentClient implements AgentClient {
     force: boolean,
     context?: ProviderRefreshContext,
   ): Promise<ClaudeDiscoveryResult> {
+    if (env[CHECK_VERTEX_MODELS_ENV] === "0") return discovery;
     try {
       const refusals = await runProviderRefreshActivity(context, "model-access", async () =>
         this.modelAccess.refusedModels(
