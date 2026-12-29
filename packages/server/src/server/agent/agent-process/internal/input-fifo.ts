@@ -20,8 +20,17 @@ export interface InputFifoOptions {
  * before the process can read what was written.
  */
 export class InputFifo extends Writable {
+  private detached = false;
+
   constructor(private readonly options: InputFifoOptions) {
     super({ decodeStrings: true });
+  }
+
+  /** Closes the daemon's FIFO write handle silently for handover without signaling the child. */
+  detach(): void {
+    if (this.detached) return;
+    this.detached = true;
+    void closeAll([this.options.handle]);
   }
 
   override _write(
@@ -29,11 +38,15 @@ export class InputFifo extends Writable {
     _encoding: BufferEncoding,
     callback: (error?: Error | null) => void,
   ): void {
+    if (this.detached) {
+      callback(new Error("The agent process input is detached for handover"));
+      return;
+    }
     this.deliver(chunk, callback);
   }
 
   override _final(callback: (error?: Error | null) => void): void {
-    this.options.onEnd();
+    if (!this.detached) this.options.onEnd();
     callback();
   }
 

@@ -530,6 +530,7 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
       return inner.openOptionsPatch;
     },
     usageSession: inner.usageSession?.bind(inner),
+    detachForHandover: inner.detachForHandover?.bind(inner),
     run: (prompt, options) => inner.run(prompt, options),
     startTurn: (prompt, options) => inner.startTurn(prompt, options),
     get steerActiveTurn() {
@@ -1377,12 +1378,13 @@ export async function shutdownProviders(
 export async function shutdownAgentClients(
   clients: Iterable<AgentClient>,
   logger: Logger,
+  options?: { keepServerPids?: ReadonlySet<number> },
 ): Promise<void> {
   await Promise.all(
     Array.from(clients).map(async (client) => {
       if (!client.shutdown) return;
       try {
-        await client.shutdown();
+        await client.shutdown(options);
       } catch (error) {
         logger.warn({ err: error, provider: client.provider }, "Provider client shutdown failed");
       }

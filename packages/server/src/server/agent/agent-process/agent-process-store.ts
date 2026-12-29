@@ -21,6 +21,7 @@ export class AgentProcessStore {
   private readonly logger: Logger;
   private readonly interrupted = new Map<string, InterruptedProcess>();
   private readonly takenOver = new Set<string>();
+  private readonly activeHosts = new Map<string, Set<AgentProcessHost>>();
 
   constructor(options: AgentProcessStoreOptions) {
     this.directory = processDirectory(options.paseoHome);
@@ -81,6 +82,49 @@ export class AgentProcessStore {
     return this.interrupted.get(agentId)?.record.mcpToken ?? null;
   }
 
+  /** Agent IDs with an active, unsettled surviving process or shared server ready for handover. */
+  handoverEligibleAgentIds(): Set<string> {
+    const eligible = new Set<string>();
+    for (const [agentId, hosts] of this.activeHosts) {
+      for (const host of hosts) {
+        if (host.isHandoverEligible()) {
+          eligible.add(agentId);
+          break;
+        }
+      }
+    }
+    return eligible;
+  }
+
+  /** Shared server PIDs (e.g. OpenCode) still hosting handover-eligible agents. */
+  preservedServerPids(agentIds?: ReadonlySet<string>): Set<number> {
+    const pids = new Set<number>();
+    for (const [agentId, hosts] of this.activeHosts) {
+      if (agentIds && !agentIds.has(agentId)) continue;
+      for (const host of hosts) {
+        if (host.isHandoverEligible() && host.sharedServer !== null) {
+          pids.add(host.sharedServer);
+        }
+      }
+    }
+    return pids;
+  }
+
+  /** Flushes and detaches all handover-eligible hosts for the given agents. */
+  async detachForHandover(agentIds: ReadonlySet<string>): Promise<void> {
+    const detaches: Promise<void>[] = [];
+    for (const agentId of agentIds) {
+      const hosts = this.activeHosts.get(agentId);
+      if (!hosts) continue;
+      for (const host of hosts) {
+        if (host.isHandoverEligible()) {
+          detaches.push(host.detachForHandover());
+        }
+      }
+    }
+    await Promise.all(detaches);
+  }
+
   /**
    * A host for one session of the agent. It takes over the process waiting for that agent.
    * Undefined on Windows: it has no FIFOs, so agents keep pipes and end with the daemon.
@@ -97,13 +141,26 @@ export class AgentProcessStore {
       void this.abandon(interrupted);
       interrupted = null;
     }
-    return new AgentProcessHost({
+    const created = new AgentProcessHost({
       ...input,
       directory: this.directory,
       logger: this.logger,
       interrupted,
       abandon: (process) => this.abandon(process),
+      onDisposed: (host) => {
+        const hosts = this.activeHosts.get(input.agentId);
+        if (!hosts) return;
+        hosts.delete(host);
+        if (hosts.size === 0) this.activeHosts.delete(input.agentId);
+      },
     });
+    let hosts = this.activeHosts.get(input.agentId);
+    if (!hosts) {
+      hosts = new Set();
+      this.activeHosts.set(input.agentId, hosts);
+    }
+    hosts.add(created);
+    return created;
   }
 
   private async abandon(found: InterruptedProcess): Promise<void> {

@@ -64,6 +64,7 @@ async function requestInstanceStop(
   options: {
     force?: boolean;
     keepTerminals?: boolean;
+    keepAgents?: boolean;
     requestShutdown?: (instance: PidLockInfo & { listen: string }) => Promise<void>;
   },
 ) {
@@ -78,12 +79,18 @@ async function requestInstanceStop(
     const ready = await withWorkerOwnerEndpoint(home, instance);
     await shutdown({ ...ready, listen });
   };
-  if (options.keepTerminals) {
-    // SIGTERM means "stop and close terminals"; keeping them always goes over the RPC.
+  if (options.keepTerminals || options.keepAgents) {
+    // SIGTERM means "stop and close terminals/agents"; keeping them always goes over the RPC.
+    const kept =
+      options.keepTerminals && options.keepAgents
+        ? "terminals and agents"
+        : options.keepAgents
+          ? "agents"
+          : "terminals";
     if (!instance.listen || !options.requestShutdown) {
       throw new DaemonInstanceError(
         "STOP_NO_GRACEFUL_CHANNEL",
-        `PID ${instance.pid} for ${home} has no listen address, so it cannot be asked to keep its terminals.`,
+        `PID ${instance.pid} for ${home} has no listen address, so it cannot be asked to keep its ${kept}.`,
       );
     }
     await requestShutdown(options.requestShutdown, instance.listen);
@@ -131,6 +138,8 @@ export async function stopDaemonInstance(
     force?: boolean;
     // Leave the terminal worker running so the next daemon adopts it. Not valid with force.
     keepTerminals?: boolean;
+    // Leave active hosted agent processes running so the next daemon takes them over. Not valid with force.
+    keepAgents?: boolean;
     timeoutMs?: number;
     killTimeoutMs?: number;
     requestShutdown?: (instance: PidLockInfo & { listen: string }) => Promise<void>;
@@ -196,16 +205,28 @@ export async function stopDaemonInstance(
   // The supervisor already closed the terminals unless it was killed; this confirms it, and
   // after --force (no graceful shutdown happened) does it at once.
   await closeLeftoverTerminals(home, { keepTerminals: options.keepTerminals, forced });
-  const { terminateAgentProcesses } = await import("./agent/agent-process/leftover-processes.js");
-  await terminateAgentProcesses(home);
+  if (!options.keepAgents) {
+    const { terminateAgentProcesses } = await import("./agent/agent-process/leftover-processes.js");
+    await terminateAgentProcesses(home);
+  }
   return { action: "stopped", pid: instance.pid, forced, usedLifecycleRpc };
 }
 
-function assertStopOptions(options: { force?: boolean; keepTerminals?: boolean }): void {
+function assertStopOptions(options: {
+  force?: boolean;
+  keepTerminals?: boolean;
+  keepAgents?: boolean;
+}): void {
   if (options.force && options.keepTerminals) {
     throw new DaemonInstanceError(
       "INVALID_STOP_OPTIONS",
       "--force kills terminals; it cannot be combined with --keep-terminals.",
+    );
+  }
+  if (options.force && options.keepAgents) {
+    throw new DaemonInstanceError(
+      "INVALID_STOP_OPTIONS",
+      "--force kills agents; it cannot be combined with --keep-agents.",
     );
   }
 }

@@ -191,6 +191,33 @@ describe.runIf(process.platform !== "win32")("after a daemon crash", () => {
   });
 });
 
+describe.runIf(process.platform !== "win32")("across a graceful daemon handover", () => {
+  let host: CrashableHost;
+  const agents = new Map<string, HostedAgent>();
+
+  beforeAll(async () => {
+    host = await CrashableHost.start();
+    await Promise.all(
+      CASES.map(async ({ provider, modeId, scenario, name }) => {
+        const agent = await host.createAgent({ provider, modeId });
+        agents.set(name, agent);
+        await scenario.begin(agent);
+      }),
+    );
+    await host.handoverStop();
+    await Promise.all(CASES.map(({ scenario, name }) => scenario.meanwhile?.(agents.get(name)!)));
+    await host.startDaemon();
+  }, 240_000);
+
+  afterAll(async () => {
+    await host?.stop();
+  }, 60_000);
+
+  test.for(CASES)("$name", { timeout: 120_000 }, async ({ scenario, name }) => {
+    await scenario.verify(agents.get(name)!);
+  });
+});
+
 test.runIf(process.platform !== "win32")(
   "keeps the acknowledged agent update when killed before the next update commits",
   { timeout: 120_000 },

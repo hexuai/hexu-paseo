@@ -8,8 +8,10 @@ import { createStopCommandRunner, type StopCommandDeps } from "./stop.js";
 
 // The daemon the gate is checked against: a connection whose server_info may or may not
 // advertise terminalsSurviveRestart, and that records any shutdown it is asked for.
-function createFakeDaemon(features: { terminalsSurviveRestart?: boolean } = {}) {
-  const shutdownRequests: Array<{ keepTerminals?: boolean }> = [];
+function createFakeDaemon(
+  features: { terminalsSurviveRestart?: boolean; agentsSurviveRestart?: boolean } = {},
+) {
+  const shutdownRequests: Array<{ keepTerminals?: boolean; keepAgents?: boolean }> = [];
   const deps: StopCommandDeps = {
     connectToDaemon: async () => ({
       hostFeatures: () => features,
@@ -20,7 +22,10 @@ function createFakeDaemon(features: { terminalsSurviveRestart?: boolean } = {}) 
         features,
       }),
       shutdownServer: async (options) => {
-        shutdownRequests.push({ keepTerminals: options?.keepTerminals });
+        shutdownRequests.push({
+          keepTerminals: options?.keepTerminals,
+          ...(options?.keepAgents !== undefined ? { keepAgents: options.keepAgents } : {}),
+        });
         return { status: "shutdown_requested", clientId: "fake-client", requestId: "fake-request" };
       },
       close: async () => undefined,
@@ -94,7 +99,7 @@ describe("daemon stop --keep-terminals", () => {
       { daemonTarget: { kind: "endpoint", host: "127.0.0.1:7777" }, keepTerminals: true },
       daemon.deps,
     );
-    expect(daemon.shutdownRequests).toEqual([{ keepTerminals: true }]);
+    expect(daemon.shutdownRequests).toEqual([{ keepTerminals: true, keepAgents: false }]);
   });
 
   test("rejects --force with --keep-terminals before contacting the daemon", async () => {
@@ -103,6 +108,51 @@ describe("daemon stop --keep-terminals", () => {
     await expect(
       stop(
         { daemonTarget: { kind: "instance", home }, keepTerminals: true, force: true },
+        daemon.deps,
+      ),
+    ).rejects.toMatchObject({ code: "INVALID_OPTIONS" });
+    expect(daemon.shutdownRequests).toEqual([]);
+  });
+});
+
+describe("daemon stop --keep-agents", () => {
+  test("refuses a daemon that does not advertise agentsSurviveRestart", async () => {
+    const daemon = createFakeDaemon({ terminalsSurviveRestart: true });
+    await expect(
+      stop(
+        {
+          daemonTarget: { kind: "endpoint", host: "127.0.0.1:7777" },
+          keepTerminals: true,
+          keepAgents: true,
+        },
+        daemon.deps,
+      ),
+    ).rejects.toMatchObject({ code: "AGENTS_KEEP_UNSUPPORTED" });
+    expect(daemon.shutdownRequests).toEqual([]);
+  });
+
+  test("asks a capable daemon to keep both terminals and agents", async () => {
+    const daemon = createFakeDaemon({
+      terminalsSurviveRestart: true,
+      agentsSurviveRestart: true,
+    });
+    await stop(
+      {
+        daemonTarget: { kind: "endpoint", host: "127.0.0.1:7777" },
+        keepTerminals: true,
+        keepAgents: true,
+      },
+      daemon.deps,
+    );
+    expect(daemon.shutdownRequests).toEqual([{ keepTerminals: true, keepAgents: true }]);
+  });
+
+  test("rejects --force with --keep-agents before contacting the daemon", async () => {
+    const daemon = createFakeDaemon({ agentsSurviveRestart: true });
+    const { home } = homeWithRunningSupervisor();
+    await expect(
+      stop(
+        { daemonTarget: { kind: "instance", home }, keepAgents: true, force: true },
         daemon.deps,
       ),
     ).rejects.toMatchObject({ code: "INVALID_OPTIONS" });
