@@ -4045,8 +4045,8 @@ export const es: TranslationResources = {
           hint: "Shell usado al iniciar agentes. Las terminales mantienen tu shell predeterminado.",
           hintExplicit:
             "Los agentes se inician con {{shell}}. Las terminales mantienen tu shell predeterminado.",
-          systemDefault: "Predeterminado del sistema",
-          systemDefaultWithPath: "Predeterminado del sistema ({{shell}})",
+          systemDefault: "Predeterminado",
+          systemDefaultWithPath: "Predeterminado ({{shell}})",
           searchPlaceholder: "Buscar shells o escribir una ruta...",
           customPrefix: "Usar ruta",
         },

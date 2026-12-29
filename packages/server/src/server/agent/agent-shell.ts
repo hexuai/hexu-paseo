@@ -80,6 +80,18 @@ export function resolveInheritedAgentShell(
   return normalizeAgentShell(env.SHELL) ?? "/bin/sh";
 }
 
+/**
+ * The shell for agents when none is configured: the first installed bash, whatever the login shell
+ * is. Null without bash and on Windows, where agents keep the shell of the daemon.
+ */
+export function findDefaultAgentShell(
+  availableShells: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (platform === "win32") return null;
+  return availableShells.find((shell) => path.posix.basename(shell) === "bash") ?? null;
+}
+
 export interface DiscoverAvailableAgentShellsOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;

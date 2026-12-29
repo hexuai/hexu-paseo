@@ -844,8 +844,10 @@ export interface AgentManagerOptions {
   appendSystemPrompt?: string;
   /** Whether interactive agents also get Paseo's built-in system prompt. */
   defaultSystemPromptEnabled?: boolean;
-  /** Configured shell path (`SHELL`) for launched agents, or null/undefined to inherit daemon shell. */
+  /** Configured shell path (`SHELL`) for launched agents, or null/undefined for the default. */
   agentShell?: string | null;
+  /** Shell path for launched agents without a configured one, or null/undefined to inherit. */
+  defaultAgentShell?: string | null;
   /** Returns whether a provider explicitly configures `SHELL` in its own overrides. */
   hasExplicitProviderShell?: (provider: AgentProvider) => boolean;
   /** The host's built-in tool switches, read at each launch. */
@@ -1892,6 +1894,7 @@ export class AgentManager {
   private appendSystemPrompt: string;
   private defaultSystemPromptEnabled: boolean;
   private agentShell: string | null;
+  private readonly defaultAgentShell: string | null;
   private readonly hasExplicitProviderShell?: (provider: AgentProvider) => boolean;
   private readonly resolvePaseoToolsConfig: () => ResolvedDaemonToolsConfig;
   private onAgentAttention?: AgentAttentionCallback;
@@ -1927,6 +1930,7 @@ export class AgentManager {
     this.appendSystemPrompt = options.appendSystemPrompt ?? "";
     this.defaultSystemPromptEnabled = options.defaultSystemPromptEnabled === true;
     this.agentShell = normalizeAgentShell(options.agentShell);
+    this.defaultAgentShell = normalizeAgentShell(options.defaultAgentShell);
     this.hasExplicitProviderShell = options.hasExplicitProviderShell;
     this.resolvePaseoToolsConfig =
       options.resolvePaseoToolsConfig ?? (() => resolveDaemonToolsFromConfigOptions({}));
@@ -10731,7 +10735,7 @@ export class AgentManager {
     provider: AgentProvider,
     env: Record<string, string> | undefined,
   ): Record<string, string> | undefined {
-    const shell = this.agentShell;
+    const shell = this.agentShell ?? this.defaultAgentShell;
     if (!shell) return env;
     if (hasEnvKey(env, "SHELL")) return env;
     if (this.hasExplicitProviderShell?.(provider)) return env;

@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 
 import {
   discoverAvailableAgentShells,
+  findDefaultAgentShell,
   hasExplicitProviderShell,
   normalizeAgentShell,
   resolveInheritedAgentShell,
@@ -39,6 +40,20 @@ describe("resolveInheritedAgentShell", () => {
       "C:\\Windows\\System32\\cmd.exe",
     );
     expect(resolveInheritedAgentShell({}, "win32")).toBeNull();
+  });
+});
+
+describe("findDefaultAgentShell", () => {
+  test("picks bash whatever its place in the list, and nothing without it", () => {
+    expect(findDefaultAgentShell(["/bin/zsh", "/bin/bash"], "linux")).toBe("/bin/bash");
+    expect(findDefaultAgentShell(["/opt/homebrew/bin/bash", "/bin/sh"], "darwin")).toBe(
+      "/opt/homebrew/bin/bash",
+    );
+    expect(findDefaultAgentShell(["/bin/zsh", "/bin/sh"], "linux")).toBeNull();
+  });
+
+  test("leaves the shell of agents alone on Windows", () => {
+    expect(findDefaultAgentShell(["C:\\Program Files\\Git\\bin\\bash.exe"], "win32")).toBeNull();
   });
 });
 

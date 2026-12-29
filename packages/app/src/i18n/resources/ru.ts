@@ -4111,8 +4111,8 @@ export const ru: TranslationResources = {
           hint: "Оболочка для запуска агентов. Терминалы сохраняют оболочку по умолчанию.",
           hintExplicit:
             "Агенты запускаются с {{shell}}. Терминалы сохраняют оболочку по умолчанию.",
-          systemDefault: "Системная по умолчанию",
-          systemDefaultWithPath: "Системная по умолчанию ({{shell}})",
+          systemDefault: "По умолчанию",
+          systemDefaultWithPath: "По умолчанию ({{shell}})",
           searchPlaceholder: "Поиск оболочек или ввод пути...",
           customPrefix: "Использовать путь",
         },
