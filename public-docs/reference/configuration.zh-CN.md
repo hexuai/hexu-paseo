@@ -243,6 +243,7 @@ nav: 配置
 | `PASEO_DICTATION_ENABLED`                   | 覆盖 `features.dictation.enabled`。                                                                                                                                         |
 | `PASEO_DICTATION_STT_PROVIDER`              | 覆盖 `features.dictation.stt.provider`（`local` 或 `openai`）。                                                                                                             |
 | `PASEO_DICTATION_LOCAL_STT_MODEL`           | 覆盖本地听写 STT 模型 ID。                                                                                                                                                  |
+| `PASEO_DICTATION_LOCAL_STT_DEVICE`          | 覆盖本地听写 STT 使用的计算设备。                                                                                                                                           |
 | `PASEO_DICTATION_LANGUAGE`                  | 覆盖听写 STT 语言（同时作为语音模式 STT 语言的后备项）。                                                                                                                    |
 | `PASEO_VOICE_MODE_ENABLED`                  | 覆盖 `features.voiceMode.enabled`。                                                                                                                                         |
 | `PASEO_VOICE_LLM_PROVIDER`                  | 覆盖 `features.voiceMode.llm.provider`。                                                                                                                                    |
@@ -250,6 +251,7 @@ nav: 配置
 | `PASEO_VOICE_TTS_PROVIDER`                  | 覆盖 `features.voiceMode.tts.provider`（`local` 或 `openai`）。                                                                                                             |
 | `PASEO_VOICE_TURN_DETECTION_PROVIDER`       | 覆盖 `features.voiceMode.turnDetection.provider`（`local` 或 `openai`）。                                                                                                   |
 | `PASEO_VOICE_LOCAL_STT_MODEL`               | 覆盖本地语音模式 STT 模型 ID。                                                                                                                                              |
+| `PASEO_VOICE_LOCAL_STT_DEVICE`              | 覆盖本地语音模式 STT 使用的计算设备。                                                                                                                                       |
 | `PASEO_VOICE_LOCAL_TTS_MODEL`               | 覆盖本地语音模式 TTS 模型 ID。                                                                                                                                              |
 | `PASEO_VOICE_LOCAL_TTS_SPEAKER_ID`          | 覆盖本地 TTS 的 `features.voiceMode.tts.speakerId`。                                                                                                                        |
 | `PASEO_VOICE_LOCAL_TTS_SPEED`               | 覆盖本地 TTS 的 `features.voiceMode.tts.speed`。                                                                                                                            |

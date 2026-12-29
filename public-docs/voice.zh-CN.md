@@ -1,6 +1,6 @@
 ---
 title: 语音
-description: 配置本地优先的 ONNX 或 OpenAI 语音模型，用于 Paseo 中的听写和免手动语音模式。
+description: 配置本地优先的 ONNX、GGUF 或 OpenAI 语音模型，用于 Paseo 中的听写和免手动语音模式。
 nav: 语音
 ---
 
@@ -8,12 +8,12 @@ nav: 语音
 
 Paseo 内置语音支持，既可以在 Composer 中口述输入提示词，也可以通过免手动语音模式与编程环境对话。
 
-语音功能采用本地优先设计。你可以完全在本地使用 ONNX 模型完成语音识别与合成，也可以按使用位置单独配置 OpenAI（或任意 OpenAI 兼容端点）。语音模式的推理与编排会直接复用主机上已安装并完成认证的任意 Agent Provider。
+语音功能采用本地优先设计。你可以在本地用 `sherpa-onnx`（ONNX）识别和合成语音，或用 `transcribe.cpp`（GGUF）识别语音，也可以按使用位置单独配置 OpenAI（或任意 OpenAI 兼容端点）。语音模式的推理与编排会直接复用主机上已安装并完成认证的任意 Agent Provider。
 
 ## 工作原理 {#how-voice-works}
 
 - **语音输入与输出**：听写语音转文字（`features.dictation.stt`）、语音模式聆听（`features.voiceMode.stt`）以及语音模式朗读（`features.voiceMode.tts`）各自独立选择 `local` 或 `openai`。
-- **本地语音运行时**：默认在 CPU 上运行的 ONNX 模型。
+- **本地语音运行时**。`sherpa-onnx` v2.0.4 通过 ONNX Runtime 在 CPU 上执行语音识别与合成。`transcribe.cpp` v0.6.0 使用 GGML，在 GPU（Vulkan、Metal 或 CUDA）或 CPU 上运行单文件 `.gguf` 语音识别模型。
 - **语音 LLM 编排**：一个由你配置的 Provider（`features.voiceMode.llm.provider` 或 `PASEO_VOICE_LLM_PROVIDER`）驱动的隐藏 Agent 会话，支持主机上任意有效的已配置 Provider ID。
 - **语音输出工具**：Agent 也可以通过 [`speak`](/docs/reference/mcp#speak) MCP 工具朗读回复内容。
 
@@ -23,15 +23,46 @@ Paseo 内置语音支持，既可以在 Composer 中口述输入提示词，也�
 
 本地语音默认使用 `parakeet-tdt-0.6b-v2-int8` 作为语音转文字模型，使用 `kokoro-en-v0_19`（`speakerId: 0`）作为文字转语音模型。
 
-已启用功能所缺失的模型会在 daemon 启动时自动下载到 `$PASEO_HOME/models/local-speech`，并且只会下载缺失的文件。打开 **设置 → 主机 → 语音** 可查看每个本地模型的大小和语言范围，也可以手动下载或删除模型。
+已启用功能所缺失的模型会在 daemon 启动时自动下载到 `$PASEO_HOME/models/local-speech`，并且只会下载缺失的文件。打开 **设置 → 主机 → 语音** 可查看本地模型的运行时、大小和支持的语言，也可选择推荐预设，或手动下载和删除模型。
 
 ### 本地 STT 模型与语言支持 {#local-stt-models-and-language-support}
 
-| 模型 ID                     | 支持语言                    |
-| --------------------------- | --------------------------- |
-| `parakeet-tdt-0.6b-v2-int8` | 仅英语（默认）              |
-| `parakeet-tdt-0.6b-v3-int8` | 25 种欧洲语言，自动检测语种 |
-| `whisper-base`              | 99 种语言                   |
+| 模型 ID                                      | 运行时           | 下载大小 | 支持语言                                            |
+| -------------------------------------------- | ---------------- | -------- | --------------------------------------------------- |
+| `parakeet-tdt-0.6b-v2-int8`                  | `sherpa-onnx`    | 482 MB   | 仅英语（默认）                                      |
+| `parakeet-tdt-110m-en-int8`                  | `sherpa-onnx`    | 108 MB   | 仅英语                                              |
+| `parakeet-tdt-0.6b-v3-int8`                  | `sherpa-onnx`    | 488 MB   | 25 种欧洲语言，自动检测                             |
+| `whisper-tiny-en`                            | `sherpa-onnx`    | 118 MB   | 仅英语                                              |
+| `whisper-base`                               | `sherpa-onnx`    | 208 MB   | 99 种语言，自动检测                                 |
+| `whisper-turbo`                              | `sherpa-onnx`    | 564 MB   | 99 种语言及粤语，自动检测                           |
+| `sense-voice-int8`                           | `sherpa-onnx`    | 166 MB   | 中文、粤语、英语、日语、韩语                        |
+| `dolphin-base-int8`                          | `sherpa-onnx`    | 81 MB    | 40 种亚洲及中东语言                                 |
+| `giga-am-v3-ru`                              | `sherpa-onnx`    | 170 MB   | 俄语                                                |
+| `parakeet-tdt-ctc-0.6b-ja-int8`              | `sherpa-onnx`    | 489 MB   | 仅日语                                              |
+| `nemotron-3.5-asr-streaming-0.6b-560ms-int8` | `sherpa-onnx`    | 475 MB   | 40 种语言或地区变体（流式），自动检测               |
+| `moonshine-base-en-v2-int8`                  | `sherpa-onnx`    | 111 MB   | 仅英语                                              |
+| `gguf-parakeet-tdt-0.6b-v2-q8`               | `transcribe-cpp` | 730 MB   | 仅英语（GPU 或 CPU）                                |
+| `gguf-parakeet-tdt-0.6b-v3-q8`               | `transcribe-cpp` | 740 MB   | 25 种欧洲语言，自动检测（GPU 或 CPU）               |
+| `gguf-cohere-transcribe-2.0-nano-q8`         | `transcribe-cpp` | 528 MB   | 14 种语言（含中日韩语言），自动检测（GPU 或 CPU）   |
+| `gguf-moonshine-streaming-medium-q8`         | `transcribe-cpp` | 296 MB   | 仅英语，低延迟流式识别（GPU 或 CPU）                |
+| `gguf-nemotron-3.5-asr-streaming-0.6b-q8`    | `transcribe-cpp` | 751 MB   | 40 种语言或地区变体（流式），自动检测（GPU 或 CPU） |
+
+### 推荐配置 {#recommended-setups}
+
+在 **设置 → 主机 → 语音** 中可一键选择以下预设。
+
+| 场景                                      | 模型 ID                                   | 设备   | 说明                                                                              |
+| ----------------------------------------- | ----------------------------------------- | ------ | --------------------------------------------------------------------------------- |
+| **综合首选（GPU）**                       | `gguf-cohere-transcribe-2.0-nano-q8`      | `gpu`  | 14 种语言（含中日韩语言），强噪声下词错误率为 0%，GPU 上约为实时速度的 225 倍     |
+| **最快英语识别（GPU）**                   | `gguf-parakeet-tdt-0.6b-v2-q8`            | `gpu`  | 仅英语，信噪比低至 −5 dB 时词错误率为 0%，约为实时速度的 245 倍，主机内存占用最低 |
+| **英语首选（仅 CPU）**                    | `parakeet-tdt-0.6b-v2-int8`               | `cpu`  | 噪声下词错误率为 0%，仅用 CPU 时约为实时速度的 11–14 倍                           |
+| **最快轻量模型（CPU）**                   | `gguf-moonshine-streaming-medium-q8`      | `cpu`  | 下载大小 296 MB，冷启动约 31 ms，CPU 上约为实时速度的 18 倍                       |
+| **欧洲多语言（CPU）**                     | `parakeet-tdt-0.6b-v3-int8`               | `cpu`  | 自动检测 25 种欧洲语言，CPU 上约为实时速度的 18 倍                                |
+| **多语言流式识别（40 种语言或地区变体）** | `gguf-nemotron-3.5-asr-streaming-0.6b-q8` | `auto` | CPU 上速度为 ONNX 版的 5.5 倍，有可用的 GPU 时可加速                              |
+
+### 计算设备与语言 {#compute-device-and-language}
+
+本地 STT 的 `device` 支持 `"auto"`、`"gpu"` 和 `"cpu"`。默认值为 `"auto"`，`transcribe-cpp` 优先使用可用的 GPU，否则使用 CPU。`sherpa-onnx` 模型始终使用 CPU。可通过 `PASEO_DICTATION_LOCAL_STT_DEVICE` 或 `PASEO_VOICE_LOCAL_STT_DEVICE` 覆盖此设置。
 
 `language` 字段会同时传递给两种 Provider 的语音转文字会话。本地识别模型目前会自动检测说话语言，设置 `language` 不会扩展模型本身支持的语言范围。听写时留空 `features.dictation.stt.language` 即可自动检测；若省略 `features.voiceMode.stt.language`，Paseo 会优先沿用听写语言，再退回到 `en`。
 
@@ -58,14 +89,18 @@ Paseo 内置语音支持，既可以在 Composer 中口述输入提示词，也�
 }
 ```
 
-如需多语言本地听写，请选择多语言模型，例如 `parakeet-tdt-0.6b-v3-int8` 或 `whisper-base`：
+以下示例使用 `transcribe.cpp` 为多语言本地听写启用 GPU 加速。仅使用 CPU 的主机可选用 `parakeet-tdt-0.6b-v3-int8`。
 
 ```json
 {
   "version": 1,
   "features": {
     "dictation": {
-      "stt": { "provider": "local", "model": "parakeet-tdt-0.6b-v3-int8" }
+      "stt": {
+        "provider": "local",
+        "model": "gguf-cohere-transcribe-2.0-nano-q8",
+        "device": "gpu"
+      }
     }
   }
 }
@@ -108,7 +143,7 @@ Paseo 内置语音支持，既可以在 Composer 中口述输入提示词，也�
 
 | Provider | 语音转文字字段                                                  | 文字转语音字段                        |
 | -------- | --------------------------------------------------------------- | ------------------------------------- |
-| `local`  | `model`、`language`                                             | `model`、`speakerId`、`speed`         |
+| `local`  | `model`、`device`、`language`                                   | `model`、`speakerId`、`speed`         |
 | `openai` | `apiKey`、`baseUrl`、`model`、`language`、`confidenceThreshold` | `apiKey`、`baseUrl`、`model`、`voice` |
 
 除 `provider` 外的字段均可选；省略 `model` 时使用 Provider 的默认模型。OpenAI 的 `model` 和 `voice` 字段接受 OpenAI 兼容服务器的自定义 ID。保存在主机上的 API 密钥在应用中为只写状态。
