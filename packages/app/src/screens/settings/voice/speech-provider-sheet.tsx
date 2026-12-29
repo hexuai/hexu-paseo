@@ -50,6 +50,7 @@ import {
   type SpeechProviderFormState,
 } from "./speech-provider-form";
 import {
+  LOCAL_SPEECH_DEVICES,
   SPEECH_PROVIDERS,
   buildOpenAiModelOptions,
   buildOpenAiVoiceOptions,
@@ -58,6 +59,7 @@ import {
   getLocalModelState,
   resolveLocalModel,
   type LocalModelState,
+  type LocalSpeechDevice,
   type SpeechProvider,
 } from "./voice-settings";
 
@@ -181,9 +183,18 @@ function ProviderFields({
     return (
       <>
         {state.kind === "stt" ? (
-          <SettingsCard>
-            <LanguageField state={state} model={model} />
-          </SettingsCard>
+          <>
+            <SettingsCard>
+              <LocalDeviceRow state={state} model={model} />
+              <LanguageField state={state} model={model} />
+            </SettingsCard>
+            <RecommendedSttPresets
+              state={state}
+              model={model}
+              localModels={localModels}
+              isOffline={isOffline}
+            />
+          </>
         ) : null}
         <LocalModelList
           state={state}
@@ -235,6 +246,158 @@ function ProviderRow({ state, model }: FormProps) {
         value={state.provider === "unknown" ? null : state.provider}
         onValueChange={model.setProvider}
         testID="voice-provider-picker"
+      />
+    </SettingsRow>
+  );
+}
+
+const RECOMMENDED_STT_PRESETS: ReadonlyArray<{
+  id: string;
+  scenario: string;
+  summary: string;
+  modelId: string;
+  device: LocalSpeechDevice;
+}> = [
+  {
+    id: "gpu-overall",
+    scenario: "Best overall (GPU)",
+    summary: "Cohere 2.0 Nano · 14 languages, 0% WER in noise, ~225x RT on GPU.",
+    modelId: "gguf-cohere-transcribe-2.0-nano-q8",
+    device: "gpu",
+  },
+  {
+    id: "gpu-en",
+    scenario: "Fastest English (GPU)",
+    summary: "Parakeet v2 (GGUF) · English, 0% WER down to -5 dB, ~245x RT, lowest RAM.",
+    modelId: "gguf-parakeet-tdt-0.6b-v2-q8",
+    device: "gpu",
+  },
+  {
+    id: "cpu-en",
+    scenario: "Best English (CPU only)",
+    summary: "Parakeet v2 (sherpa-onnx) · 0% WER in noise, ~11–14x RT on CPU.",
+    modelId: "parakeet-tdt-0.6b-v2-int8",
+    device: "cpu",
+  },
+  {
+    id: "cpu-light",
+    scenario: "Fastest lightweight (CPU)",
+    summary: "Moonshine Streaming Medium · 296 MB, ~31 ms cold start, ~18x RT on CPU.",
+    modelId: "gguf-moonshine-streaming-medium-q8",
+    device: "cpu",
+  },
+  {
+    id: "cpu-eu",
+    scenario: "European multilingual (CPU)",
+    summary: "Parakeet v3 (sherpa-onnx) · 25 European languages, ~18x RT on CPU.",
+    modelId: "parakeet-tdt-0.6b-v3-int8",
+    device: "cpu",
+  },
+  {
+    id: "streaming-40",
+    scenario: "Multilingual streaming (40 locales)",
+    summary: "Nemotron 3.5 Streaming (GGUF) · 40 locales, 5.5x faster than ONNX on CPU.",
+    modelId: "gguf-nemotron-3.5-asr-streaming-0.6b-q8",
+    device: "auto",
+  },
+];
+
+function RecommendedSttPresets({
+  state,
+  model,
+  localModels,
+  isOffline,
+}: FormProps & { localModels: LocalSpeechModels; isOffline: boolean }) {
+  const available = useMemo(
+    () =>
+      RECOMMENDED_STT_PRESETS.filter((preset) =>
+        localModels.models.some((entry) => entry.kind === "stt" && entry.id === preset.modelId),
+      ),
+    [localModels.models],
+  );
+  if (available.length === 0) return null;
+
+  const selectedModelId =
+    state.localModel ??
+    resolveLocalModel({
+      kind: "stt",
+      model: state.savedLocalModel,
+      localModels: localModels.models,
+    })?.id;
+  const locked = state.fields.model.readOnly || state.fields.device.readOnly || isOffline;
+
+  return (
+    <SettingsCard testID="voice-recommended-presets">
+      {available.map((preset) => {
+        const isSherpa = !preset.modelId.startsWith("gguf-");
+        const active =
+          selectedModelId === preset.modelId && (isSherpa || state.localDevice === preset.device);
+        return (
+          <SettingsRow key={preset.id} label={preset.scenario} hint={preset.summary}>
+            {active ? (
+              <StatusBadge size="xs" variant="success" label="Selected" />
+            ) : (
+              <PresetButton model={model} preset={preset} disabled={locked} />
+            )}
+          </SettingsRow>
+        );
+      })}
+    </SettingsCard>
+  );
+}
+
+function PresetButton({
+  model,
+  preset,
+  disabled,
+}: {
+  model: FormProps["model"];
+  preset: {
+    id: string;
+    modelId: string;
+    device: Parameters<FormProps["model"]["setLocalDevice"]>[0];
+  };
+  disabled: boolean;
+}) {
+  const apply = useCallback(() => {
+    model.setLocalModel(preset.modelId);
+    model.setLocalDevice(preset.device);
+  }, [model, preset]);
+  return (
+    <Button
+      variant="outline"
+      size="sm"
+      disabled={disabled}
+      onPress={apply}
+      testID={`voice-preset-${preset.id}`}
+    >
+      Use
+    </Button>
+  );
+}
+
+function LocalDeviceRow({ state, model }: FormProps) {
+  const { t } = useTranslation();
+  const source = state.fields.device;
+  const options = useMemo(
+    () =>
+      LOCAL_SPEECH_DEVICES.map((device) => ({
+        value: device,
+        label: device === "auto" ? "Auto" : device.toUpperCase(),
+        disabled: source.readOnly,
+      })),
+    [source.readOnly],
+  );
+  return (
+    <SettingsRow
+      label="Compute device"
+      hint={setByHint(t, source) ?? "Hardware backend for transcribe.cpp GGUF models."}
+    >
+      <SegmentedControl<LocalSpeechDevice>
+        options={options}
+        value={state.localDevice}
+        onValueChange={model.setLocalDevice}
+        testID="voice-local-device-picker"
       />
     </SettingsRow>
   );
@@ -559,6 +722,7 @@ function LocalModelRow({
           accessibilityLabel={t("settings.voice.models.languages", { label: model.label })}
           testID={`voice-model-${model.id}-languages`}
         />
+        {model.runtime ? <StatusBadge size="xs" variant="muted" label={model.runtime} /> : null}
         <Text style={styles.metaText}>{formatModelSize(model.downloadSizeBytes)}</Text>
         {state.kind === "installed" ? (
           <StatusBadge
@@ -580,6 +744,7 @@ function LocalModelRow({
       model.id,
       model.inUse,
       model.label,
+      model.runtime,
       state.kind,
       t,
     ],

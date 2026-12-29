@@ -17,11 +17,17 @@ import {
 } from "../../../audio.js";
 import { LOCAL_STT_AUTO_COMMIT_SECONDS } from "../config.js";
 import { SherpaOfflineRecognizerEngine } from "./sherpa-offline-recognizer.js";
+import { SherpaOnlineRecognizerEngine } from "./sherpa-online-recognizer.js";
 
-export type SherpaParakeetEngine = Pick<
-  SherpaOfflineRecognizerEngine,
-  "sampleRate" | "createStream" | "acceptWaveform" | "recognizer"
->;
+export type SherpaParakeetEngine =
+  | Pick<
+      SherpaOfflineRecognizerEngine,
+      "sampleRate" | "createStream" | "acceptWaveform" | "recognizer"
+    >
+  | Pick<
+      SherpaOnlineRecognizerEngine,
+      "sampleRate" | "createStream" | "acceptWaveform" | "decodeFull" | "isOnline"
+    >;
 
 export interface SherpaParakeetSttConfig {
   engine: SherpaParakeetEngine;
@@ -97,6 +103,7 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
             const rt = await this.transcribeAudio(
               committedPcm16,
               `audio/pcm;rate=${requiredSampleRate}`,
+              params.language,
             );
             if (!connected) {
               return;
@@ -137,7 +144,11 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
     };
   }
 
-  public async transcribeAudio(audioBuffer: Buffer, format: string): Promise<TranscriptionResult> {
+  public async transcribeAudio(
+    audioBuffer: Buffer,
+    format: string,
+    language?: string,
+  ): Promise<TranscriptionResult> {
     const start = Date.now();
     let { sampleRate: inputRate, pcm16 } = decodePcm16AudioInput(
       audioBuffer,
@@ -167,10 +178,23 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
 
     const stream = this.engine.createStream();
     try {
+      const trimmedLang = language?.trim();
+      if (trimmedLang && trimmedLang.toLowerCase() !== "auto") {
+        const primary = trimmedLang.split(/[-_]/)[0]?.toLowerCase();
+        if (primary) {
+          stream.setOption?.("language", primary);
+        }
+      }
       const floatSamples = pcm16leToFloat32(pcmForModel, gain);
       this.engine.acceptWaveform(stream, inputRate, floatSamples);
-      this.engine.recognizer.decode(stream);
-      const result = this.engine.recognizer.getResult(stream);
+      let result: { text?: string } | string | undefined;
+      const engine = this.engine;
+      if ("isOnline" in engine) {
+        result = engine.decodeFull(stream, inputRate);
+      } else {
+        engine.recognizer.decode(stream);
+        result = engine.recognizer.getResult(stream);
+      }
       const text = String(
         (typeof result === "object" && result && "text" in result ? result.text : undefined) ??
           result ??
