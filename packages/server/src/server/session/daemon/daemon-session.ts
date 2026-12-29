@@ -23,6 +23,7 @@ import type { ManagedAgent } from "../../agent/agent-manager.js";
 import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "../../workspace-registry.js";
 import type { HubRelationshipManagement } from "../../hub/relationship-controller.js";
 import type { DaemonConfigReloadResult } from "../../daemon-config-store.js";
+import type { CompactDatabaseOptions, CompactDatabaseResult } from "../../database/index.js";
 import {
   DaemonPasswordError,
   type DaemonPasswordStatus,
@@ -92,6 +93,9 @@ export interface DaemonSessionOptions {
   getPermissions: () => readonly DaemonPermission[];
   hubRelationships?: HubRelationshipManagement;
   reloadConfig: () => Promise<DaemonConfigReloadResult>;
+  compactDatabase?: (
+    options?: CompactDatabaseOptions,
+  ) => CompactDatabaseResult | Promise<CompactDatabaseResult>;
 }
 
 /**
@@ -127,6 +131,7 @@ export class DaemonSession {
   private readonly selfUpdate: DaemonSelfUpdateSessionController;
   private readonly hubRelationships: HubRelationshipManagement | null;
   private readonly reloadConfig: () => Promise<DaemonConfigReloadResult>;
+  private readonly compactDatabase: DaemonSessionOptions["compactDatabase"];
 
   constructor(options: DaemonSessionOptions) {
     this.host = options.host;
@@ -151,6 +156,7 @@ export class DaemonSession {
     this.getPermissions = options.getPermissions;
     this.hubRelationships = options.hubRelationships ?? null;
     this.reloadConfig = options.reloadConfig;
+    this.compactDatabase = options.compactDatabase;
     this.selfUpdate = new DaemonSelfUpdateSessionController({
       clientId: this.clientId,
       daemonVersion: this.daemonVersion ?? null,
@@ -469,6 +475,58 @@ export class DaemonSession {
       });
     } catch (error) {
       this.logger.error({ err: error }, "Failed to reload daemon config");
+      this.host.emit({
+        type: "rpc_error",
+        payload: {
+          requestId: msg.requestId,
+          requestType: msg.type,
+          error: error instanceof Error ? error.message : String(error),
+          code: "handler_error",
+        },
+      });
+    }
+  }
+
+  async handleDatabaseCompactRequest(
+    msg: Extract<SessionInboundMessage, { type: "daemon.database.compact.request" }>,
+  ): Promise<void> {
+    if (!this.compactDatabase) {
+      this.host.emit({
+        type: "rpc_error",
+        payload: {
+          requestId: msg.requestId,
+          requestType: msg.type,
+          error: "Database compaction is unavailable on this daemon",
+          code: "unavailable",
+        },
+      });
+      return;
+    }
+    try {
+      const result = await this.compactDatabase({ mode: msg.mode });
+      this.logger.info(
+        {
+          clientId: this.clientId,
+          mode: result.mode,
+          walTruncated: result.walTruncated,
+          walBusy: result.walBusy,
+          beforeBytes: result.beforeBytes,
+          afterBytes: result.afterBytes,
+          walBeforeBytes: result.walBeforeBytes,
+          walAfterBytes: result.walAfterBytes,
+          durationMs: result.durationMs,
+        },
+        "Completed daemon database compaction",
+      );
+      this.host.emit({
+        type: "daemon.database.compact.response",
+        payload: {
+          requestId: msg.requestId,
+          ...result,
+        },
+      });
+    } catch (error) {
+      this.logger.error({ err: error }, "Failed to compact daemon database");
       this.host.emit({
         type: "rpc_error",
         payload: {
