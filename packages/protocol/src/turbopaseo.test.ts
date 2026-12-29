@@ -915,4 +915,47 @@ describe("turbopaseo TP3 protocol", () => {
     cli.terminate();
     srv.terminate();
   });
+
+  it("encodes user_message uploaded images in TP3 timeline responses", () => {
+    const session = new TurbopaseoServerSession(deflate, 3);
+    const frame = session.encodeOutbound({
+      type: "session",
+      message: {
+        type: "fetch_agent_timeline_response",
+        payload: {
+          requestId: "tl-1",
+          agentId: "agent-1",
+          entries: [
+            {
+              provider: "claude",
+              seqStart: 1,
+              seqEnd: 1,
+              timestamp: "2026-12-29T04:00:00.000Z",
+              item: {
+                type: "user_message",
+                text: "See attached",
+                messageId: "m-1",
+                images: [
+                  {
+                    id: "upload_xyz",
+                    fileName: "image.png",
+                    mimeType: "image/png",
+                    size: 1234,
+                    path: "/home/user/.paseo/uploads/upload_xyz/image.png",
+                  },
+                ],
+              },
+            },
+          ],
+          hasOlder: false,
+          hasNewer: false,
+        },
+      },
+    });
+    expect(frame).not.toBeNull();
+    // Uncompressed small frame carries the uploaded image metadata strings.
+    const text = Buffer.from(frame!).toString("utf8");
+    expect(text).toContain("upload_xyz");
+    expect(text).toContain("/home/user/.paseo/uploads/upload_xyz/image.png");
+  });
 });

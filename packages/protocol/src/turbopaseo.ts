@@ -2156,10 +2156,30 @@ function writeTimelineItem(
       let flags = 0;
       if (typeof item.messageId === "string") flags |= 1;
       if (typeof item.clientMessageId === "string") flags |= 2;
+      const images =
+        Array.isArray(item.images) && item.images.length > 0
+          ? (item.images as Record<string, unknown>[])
+          : undefined;
+      if (images) flags |= 4;
       w.u8(flags);
       w.rawStr(typeof item.text === "string" ? item.text : "");
       if (flags & 1) intern.write(w, item.messageId as string);
       if (flags & 2) intern.write(w, item.clientMessageId as string);
+      if (images) {
+        w.varuint(images.length);
+        for (let i = 0; i < images.length; i++) {
+          const img = images[i]!;
+          intern.write(w, typeof img.id === "string" ? img.id : "");
+          intern.write(w, typeof img.fileName === "string" ? img.fileName : "");
+          intern.write(w, typeof img.mimeType === "string" ? img.mimeType : "");
+          w.varuint(
+            typeof img.size === "number" && Number.isFinite(img.size) && img.size >= 0
+              ? Math.trunc(img.size)
+              : 0,
+          );
+          intern.write(w, typeof img.path === "string" ? img.path : "");
+        }
+      }
       return;
     }
     case "assistant_message": {
