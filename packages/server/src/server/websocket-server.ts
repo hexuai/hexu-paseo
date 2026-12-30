@@ -4698,6 +4698,8 @@ export class VoiceAssistantWebSocketServer {
         networkTunnel: true,
         // COMPAT(routedNetworkTunnel): added in v0.18.3, remove gate after 2027-06-01.
         routedNetworkTunnel: true,
+        // COMPAT(reverseNetworkTunnel): added in v0.23.0, remove gate after 2027-06-30.
+        reverseNetworkTunnel: true,
         // COMPAT(providerShownModels): added in v0.18.1, remove gate after 2027-05-28.
         providerShownModels: true,
         // COMPAT(uploadedImageAttachments): added in v0.18.2, remove gate after 2027-06-01.
