@@ -4518,6 +4518,8 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(pluginSubscriptions): added in v0.15.0, remove gate after 2027-05-02.
         pluginSubscriptions: true,
         workspaceBoard: this.pluginRuntime?.catalog().some(({ id }) => id === "workspace-board"),
+        workspaceBoardPins: this.pluginRuntime?.catalog().some(({ id }) => id === "workspace-board"),
+        workspaceBoardThreads: this.pluginRuntime?.catalog().some(({ id }) => id === "workspace-board"),
         // COMPAT(pluginNotifications): added in v0.18.0, remove gate after 2027-06-01.
         pluginNotifications: true,
         // COMPAT(tunnelProviders): added in v0.18.0, remove gate after 2027-06-01.
