@@ -18,6 +18,7 @@ import { EventEmitter } from "node:events";
 import {
   closeSync,
   existsSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,

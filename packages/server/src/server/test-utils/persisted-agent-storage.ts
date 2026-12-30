@@ -1,8 +1,6 @@
 import { join } from "node:path";
 import { createTestLogger } from "../../test-utils/test-logger.js";
-import { AgentStorage } from "../agent/agent-storage.js";
-import { agentCatalogSchema, SqliteAgentCatalog } from "../agent/agent-catalog-storage.js";
-import { timelineSchema } from "../agent/timeline/internal/sqlite-backend.js";
+import { AgentStorage, agentStorageSchema } from "../agent/agent-storage.js";
 import { openDaemonDatabase } from "../database/index.js";
 
 export async function withPersistedAgentStorage<T>(
@@ -13,12 +11,10 @@ export async function withPersistedAgentStorage<T>(
   const database = openDaemonDatabase({
     path: join(home, "paseo.db"),
     logger,
-    modules: [timelineSchema, agentCatalogSchema],
+    modules: [agentStorageSchema],
   });
   try {
-    return await read(
-      new AgentStorage(join(home, "agents"), logger, new SqliteAgentCatalog(database)),
-    );
+    return await read(new AgentStorage(join(home, "agents"), logger, { database }));
   } finally {
     database.close();
   }
