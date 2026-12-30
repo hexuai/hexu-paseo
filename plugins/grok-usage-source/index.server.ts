@@ -5,7 +5,7 @@ import { fetchUsage, discover, discoverSession } from "./server/usage.js";
 export default function contribute(server: PluginServerContext) {
   server.registerUsageSource({
     id: "grok",
-    label: "Grok",
+    label: "Grok Build",
     icon: "icon.svg",
     input: inputSchema,
     discover: (scope) => (scope.kind === "global" ? discover() : discoverSession(scope)),
