@@ -604,6 +604,8 @@ export const INBOUND_SCOPE_CHECKERS: {
   fetch_workspace_request: loc,
   fetch_workspaces_request: "unrestricted",
   "file.upload.request": "admit_on_arrival",
+  // Clipboard sync is global host state; scoped single-workspace sessions cannot read or write it.
+  "clipboard.sync.publish": "deny_scoped",
   file_download_token_request: fileRead,
   file_explorer_request: (msg, ctx) =>
     msg.mode === "file" ? fileRead(msg, ctx) : fsSingle(msg, ctx),
@@ -1093,6 +1095,8 @@ const OUTBOUND_FILTERS: {
     },
   }),
   "file.upload.response": "unrestricted",
+  // Clipboard sync is global host state; drop updates on scoped sessions.
+  "clipboard.sync.update": () => null,
   file_download_token_response: "unrestricted",
   file_explorer_response: "unrestricted",
   "forge.search.response": "unrestricted",
