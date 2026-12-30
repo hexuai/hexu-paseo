@@ -25,6 +25,7 @@ import { Buffer } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
+import { crc32 } from "node:zlib";
 
 import { generateLocalPairingOffer } from "../pairing-offer.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
@@ -44,11 +45,32 @@ import {
   importPublicKey,
 } from "@getpaseo/relay";
 import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { ConnectionOfferSchema } from "@getpaseo/protocol/connection-offer";
 import { WSOutboundMessageSchema } from "@getpaseo/protocol/messages";
 
 const nodeMajor = Number((process.versions.node ?? "0").split(".")[0] ?? "0");
 const shouldRunRelayE2e = process.env.FORCE_RELAY_E2E === "1" || nodeMajor < 25;
+
+function relayImages(totalMiB: number): Array<{ data: string; mimeType: string }> {
+  const bytesPerMiB = 1024 * 1024;
+  const pixel = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const images = [];
+  // Pad valid PNGs with a text chunk to preserve the wire size and stay below the per-image cap.
+  for (let remaining = totalMiB * bytesPerMiB; remaining > 0; remaining -= 3 * bytesPerMiB) {
+    const imageBytes = Math.min(remaining, 3 * bytesPerMiB);
+    const chunk = Buffer.alloc(imageBytes - pixel.length, 0x41);
+    chunk.writeUInt32BE(chunk.length - 12);
+    chunk.write("tEXtRelay\0", 4, "ascii");
+    chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+    const data = Buffer.concat([pixel.subarray(0, -12), chunk, pixel.subarray(-12)]);
+    images.push({ data: data.toString("base64"), mimeType: "image/png" });
+  }
+  return images;
+}
 
 function createCapturingLogger() {
   const lines: string[] = [];
@@ -634,6 +656,11 @@ async function waitForCapturedLog(
         const { serverId, daemonPublicKeyB64 } = decodeOfferFromFragmentUrl(offerUrl);
         client = new HostClient({
           clientId: "paced-relay-regression",
+          capabilities: {
+            [CLIENT_CAPS.projectlessWorkspaces]: true,
+            // Request an unbounded legacy timeline to exercise large replies over the relay.
+            [CLIENT_CAPS.boundedTimelinePages]: false,
+          },
           webSocketFactory: Object.assign((url: string) => new WebSocket(url), { supportsDrain }),
           url: buildRelayWebSocketUrl({
             endpoint: `127.0.0.1:${relayPort}`,
@@ -648,24 +675,24 @@ async function waitForCapturedLog(
         const statuses: string[] = [];
         client.subscribeConnectionStatus((state) => statuses.push(state.status));
         for (const imageMiB of [30, 61]) {
-          const images = [
-            {
-              data: "A".repeat(4 * Math.ceil((imageMiB * 1024 * 1024) / 3)),
-              mimeType: "image/png",
-            },
-          ];
           const creation = client.createWorkspace({
             source: { kind: "directory", path: daemon.workDir },
             agent: {
               provider: "claude",
               cwd: daemon.workDir,
               initialPrompt: "Describe these screens.",
-              images,
+              images: relayImages(imageMiB),
             },
           });
-          if (supportsDrain)
-            await withTimeout(creation, 30000, "Chunked workspace creation did not settle");
-          else await expect(creation).rejects.toThrow(/too large.*32\.0 MiB/);
+          if (supportsDrain) {
+            const result = await withTimeout(
+              creation,
+              30000,
+              "Chunked workspace creation did not settle",
+            );
+            expect(result.error).toBeNull();
+            expect(result.agent).toBeDefined();
+          } else await expect(creation).rejects.toThrow(/too large.*32\.0 MiB/);
         }
         expect((await client.fetchAgents()).entries).toHaveLength(supportsDrain ? 2 : 0);
         await expect(
@@ -682,7 +709,7 @@ async function waitForCapturedLog(
         expect((await client.fetchAgents()).entries).toHaveLength(supportsDrain ? 2 : 0);
         const agent = await client.createAgent({ provider: "claude", cwd: daemon.workDir });
         const attachment = client.sendMessage(agent.id, "Describe these screens.", {
-          images: [{ data: "A".repeat(40 * 1024 * 1024), mimeType: "image/png" }],
+          images: relayImages(30),
         });
         if (supportsDrain) await attachment;
         else await expect(attachment).rejects.toThrow(/too large.*32\.0 MiB/);
