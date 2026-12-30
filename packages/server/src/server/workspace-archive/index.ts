@@ -772,7 +772,9 @@ async function archiveTargetRecords(
     }),
   );
 
-  for (const result of results) {
+  const failures: Array<{ workspaceId: string; error: unknown }> = [];
+  for (const [index, result] of results.entries()) {
+    const workspaceId = targetWorkspaceIds[index]!;
     if (result.status === "fulfilled") {
       archivedWorkspaceIds.push(result.value.workspaceId);
       for (const agentId of result.value.agents) {
@@ -782,10 +784,21 @@ async function archiveTargetRecords(
       throw result.reason;
     } else {
       dependencies.sessionLogger?.warn(
-        { err: result.reason, requestId: options.requestId },
-        "archiveByScope workspace teardown failed; continuing",
+        { err: result.reason, workspaceId, requestId: options.requestId },
+        "archiveByScope workspace teardown failed",
       );
+      failures.push({ workspaceId, error: result.reason });
     }
+  }
+
+  if (failures.length > 0) {
+    const first = failures[0]!;
+    const detail =
+      first.error instanceof Error ? first.error.message : String(first.error ?? "unknown error");
+    const message = detail.includes(first.workspaceId)
+      ? detail
+      : `Failed to archive workspace ${first.workspaceId}: ${detail}`;
+    throw new Error(message, { cause: first.error });
   }
 
   return { archivedAgents, archivedWorkspaceIds };

@@ -21,6 +21,7 @@ import {
   type PreparedWorktreeBranchOff,
   resolveDefaultWorktreePath,
   resolveGitRefUntrustedSource,
+  rollbackCreatedPaseoWorktree,
   runPluginWorktreeManagerCheckout,
   setBranchUntrustedSource,
   slugify,
@@ -58,6 +59,7 @@ export interface CreateWorktreeCoreInput {
   paseoHome?: string;
   worktreesRoot?: string;
   caller?: DaemonCaller;
+  onPendingCreationJournal?: (clear: () => Promise<void>) => void;
 }
 
 export interface CreateWorktreeCoreDeps {
@@ -182,16 +184,19 @@ async function createWorktreeAtRepositoryRoot(
       preparedBranchOff,
       paseoHome: input.paseoHome,
       worktreesRoot: input.worktreesRoot,
+      ...(untrustedSource ? { untrustedSource } : {}),
+      ...(input.onPendingCreationJournal
+        ? { onPendingCreationJournal: input.onPendingCreationJournal }
+        : {}),
     }));
-  if (untrustedSource) {
-    await setPaseoWorktreeUntrustedSource(createdWorktree.worktreePath, untrustedSource);
-    if (createdWorktree.branchName) {
-      await setBranchUntrustedSource({
-        cwd: repoRoot,
-        branchName: createdWorktree.branchName,
-        untrustedSource,
-      });
-    }
+  if (managedWorktree && untrustedSource) {
+    await markManagedWorktreeUntrustedOrRollback({
+      repoRoot,
+      managedWorktree,
+      untrustedSource,
+      input,
+      deps,
+    });
   }
   return {
     worktree: createdWorktree,
@@ -200,6 +205,42 @@ async function createWorktreeAtRepositoryRoot(
     repoRoot,
     created: true,
   };
+}
+
+async function markManagedWorktreeUntrustedOrRollback(options: {
+  repoRoot: string;
+  managedWorktree: CreatedWorktree;
+  untrustedSource: UntrustedWorkspaceSource;
+  input: Pick<CreateWorktreeCoreInput, "paseoHome" | "worktreesRoot" | "caller">;
+  deps: Pick<CreateWorktreeCoreDeps, "worktreeManagers">;
+}): Promise<void> {
+  const { repoRoot, managedWorktree, untrustedSource, input, deps } = options;
+  try {
+    await setPaseoWorktreeUntrustedSource(managedWorktree.worktreePath, untrustedSource);
+    if (managedWorktree.branchName) {
+      await setBranchUntrustedSource({
+        cwd: repoRoot,
+        branchName: managedWorktree.branchName,
+        untrustedSource,
+      });
+    }
+  } catch (error) {
+    return rollbackCreatedPaseoWorktree(
+      {
+        cwd: repoRoot,
+        worktreePath: managedWorktree.worktreePath,
+        teardownCwds: [],
+        paseoHome: input.paseoHome,
+        worktreesBaseRoot: input.worktreesRoot,
+        worktreeManagers: deps.worktreeManagers,
+        worktreeManagerPluginId: managedWorktree.worktreeManagerPluginId ?? null,
+        removeReason: "rollback",
+        untrusted: true,
+        caller: input.caller,
+      },
+      error,
+    );
+  }
 }
 
 function toIntentInput(

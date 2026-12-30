@@ -2,10 +2,11 @@ import {
   autoUpdateInstalledSkills,
   getSkillsStatus,
   installSkills,
+  listManagedSkillNames,
+  type SkillOp,
   type SkillSelection,
   type SkillsStatus,
   type SkillTargets,
-  uninstallSkills,
   updateSkills,
 } from "./operations.js";
 import {
@@ -150,6 +151,31 @@ export function createSkillsController({
     throw new Error("Skills changed repeatedly while the selection was being saved");
   }
 
+  async function uninstallAllSkills(): Promise<SkillsSnapshot> {
+    const targets = resolveTargets();
+    const selection = await selectionStore.get();
+    await recoverInterruptedSkillTransactions(targets, selection);
+
+    const managedNames = await listManagedSkillNames(targets.sourceDir);
+    const deleteOps: SkillOp[] = managedNames.map((name) => ({ kind: "delete", name }));
+    const transaction = await beginSkillsTransaction(targets, selection, selection, deleteOps, {
+      operation: "uninstall",
+    });
+    try {
+      const status = await getSkillsStatus(targets, selection);
+      if (status.installed.length > 0) {
+        throw new Error(
+          `Failed to uninstall skills cleanly; remaining on disk: ${status.installed.join(", ")}`,
+        );
+      }
+      await transaction.commit();
+      return { ...status, selection };
+    } catch (error) {
+      await transaction.rollback();
+      throw error;
+    }
+  }
+
   async function importLegacySelectionIfUnset(selection: unknown) {
     if (await selectionStore.isSet()) {
       return { imported: false, selection: await selectionStore.get() };
@@ -162,7 +188,7 @@ export function createSkillsController({
     status: () => serialize(() => converge(getSkillsStatus)),
     install: () => serialize(() => converge(updateSkills)),
     update: () => serialize(() => converge(updateSkills)),
-    uninstall: () => serialize(() => converge(uninstallSkills)),
+    uninstall: () => serialize(() => uninstallAllSkills()),
     autoUpdate: () => serialize(() => converge(autoUpdateInstalledSkills)),
     save: (selection) => serialize(() => saveSelection(selection)),
     importLegacySelectionIfUnset: (selection) =>

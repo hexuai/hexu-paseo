@@ -61,6 +61,8 @@ class FakeSession implements AgentSession {
   private heldTurnId: string | null = null;
   private readonly persistAfterFirstTurn: boolean;
   private readonly echoBeforeStartResolves: boolean;
+  private readonly turnOutcomes?: Array<"ok" | "fail" | "cancel">;
+  private outcomeIndex = 0;
 
   constructor(params: {
     id: string;
@@ -69,6 +71,7 @@ class FakeSession implements AgentSession {
     capabilities?: typeof BASE_CAPABILITIES & { supportsImages?: boolean };
     persistAfterFirstTurn?: boolean;
     echoBeforeStartResolves?: boolean;
+    turnOutcomes?: Array<"ok" | "fail" | "cancel">;
     onStartTurn?: (
       session: FakeSession,
       prompt: AgentPromptInput,
@@ -84,6 +87,7 @@ class FakeSession implements AgentSession {
     this.persistence = params.initialPersistence;
     this.persistAfterFirstTurn = params.persistAfterFirstTurn ?? false;
     this.echoBeforeStartResolves = params.echoBeforeStartResolves ?? false;
+    this.turnOutcomes = params.turnOutcomes;
     this.onStartTurn = params.onStartTurn;
     this.onClose = params.onClose;
     this.holdsTurns = params.holdsTurns ?? (() => false);
@@ -109,11 +113,30 @@ class FakeSession implements AgentSession {
     this.turnCount += 1;
     const turnId = `${this.provider}-turn-${this.turnCount}`;
     const providerMessageId = `${this.provider}-msg-${this.turnCount}`;
-    if (this.persistAfterFirstTurn && !this.persistence) {
+    const outcome = this.turnOutcomes ? (this.turnOutcomes[this.outcomeIndex++] ?? "ok") : "ok";
+    if (outcome === "ok" && this.persistAfterFirstTurn && !this.persistence) {
       this.persistence = { provider: this.provider, sessionId: `${this.provider}-late-${this.id}` };
     }
     const rendered = renderProviderPromptText(prompt);
     const emitTurn = () => {
+      if (outcome === "fail") {
+        this.emit({
+          type: "turn_failed",
+          provider: this.provider,
+          turnId,
+          error: "cloud start rejected before session creation",
+        });
+        return;
+      }
+      if (outcome === "cancel") {
+        this.emit({
+          type: "turn_canceled",
+          provider: this.provider,
+          turnId,
+          reason: "declined",
+        });
+        return;
+      }
       if (options?.clientMessageId) {
         this.emit({
           type: "timeline",
@@ -213,6 +236,7 @@ class FakeClient implements AgentClient {
   persistAfterFirstTurn = false;
   echoBeforeStartResolves = false;
   holdTurns = false;
+  nextTurnOutcomes: Array<"ok" | "fail" | "cancel"> | undefined;
   readonly archivedHandles: AgentPersistenceHandle[] = [];
   readonly unarchivedHandles: AgentPersistenceHandle[] = [];
   failUnarchiveSessionIds = new Set<string>();
@@ -250,6 +274,7 @@ class FakeClient implements AgentClient {
         : { provider: this.provider, sessionId: id },
       persistAfterFirstTurn: this.persistAfterFirstTurn,
       echoBeforeStartResolves: this.echoBeforeStartResolves,
+      turnOutcomes: this.nextTurnOutcomes,
       onStartTurn: (activeSession, prompt, options) =>
         this.onStartTurn?.(activeSession, prompt, options),
       onClose: () => this.onClose?.(),
@@ -1137,9 +1162,9 @@ describe("AgentManager provider switching", () => {
 
     // If local target creation fails, the cloud session stays live and untouched.
     claude.failNextCreate = new Error("local claude unavailable");
-    await expect(
-      manager.switchAgentProvider(created.id, { toProvider: "claude" }),
-    ).rejects.toThrow("local claude unavailable");
+    await expect(manager.switchAgentProvider(created.id, { toProvider: "claude" })).rejects.toThrow(
+      "local claude unavailable",
+    );
     expect(manager.getAgent(created.id)?.provider).toBe("claude-cloud");
     expect(claudeCloud.createdSessions.at(-1)!.closed).toBe(false);
 
@@ -1153,5 +1178,110 @@ describe("AgentManager provider switching", () => {
     expect(localDelivered).toContain("Cloud session: https://claude.ai/code/session_42");
     expect(localDelivered).toContain("Cloud branch: claude/fix-42");
     expect(localDelivered).toContain("Fetch and inspect remote branch claude/fix-42");
+  });
+
+  it("H4: leaves active turn running when interruptRunning switch fails at createSession or prompt validation", async () => {
+    const { cwd, manager, claude, codex, claudeCloud } = createHarness();
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+    const session = await startHeldTurn(manager, claude, created.id);
+
+    // 1. Target createSession rejects while a turn is running with interruptRunning: true.
+    codex.failNextCreate = new Error("target session boot failed");
+    await expect(
+      manager.switchAgentProvider(created.id, { toProvider: "codex", interruptRunning: true }),
+    ).rejects.toThrow("target session boot failed");
+    expect(session.interruptCalls).toBe(0);
+    expect(manager.hasInFlightRun(created.id)).toBe(true);
+    expect(manager.getAgent(created.id)?.provider).toBe("claude");
+
+    // 2. Target prompt compatibility check rejects after createSession succeeds.
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "claude-cloud",
+        interruptRunning: true,
+        prompt: "a".repeat(120_001),
+      }),
+    ).rejects.toThrow(/120 KB at most/i);
+    expect(session.interruptCalls).toBe(0);
+    expect(manager.hasInFlightRun(created.id)).toBe(true);
+    expect(manager.getAgent(created.id)?.provider).toBe("claude");
+    expect(claudeCloud.createdSessions.every((candidate) => candidate.closed)).toBe(true);
+
+    // Active turn is still intact and finishes cleanly once unblocked.
+    claude.holdTurns = false;
+    session.emit({
+      type: "timeline",
+      provider: "claude",
+      turnId: "claude-turn-1",
+      item: { type: "assistant_message", text: "survived failed switches" },
+    });
+    session.emit({
+      type: "turn_completed",
+      provider: "claude",
+      turnId: "claude-turn-1",
+    });
+    const done = await manager.waitForAgentEvent(created.id);
+    expect(done.status).toBe("idle");
+    expect(done.lastMessage).toBe("survived failed switches");
+  });
+
+  it("H1: preserves local-to-cloud handoff transcript across failed/canceled starts before a cloud session exists", async () => {
+    const { cwd, manager, claudeCloud, storage, logger } = createHarness();
+    claudeCloud.initialPersistenceNull = true;
+    claudeCloud.persistAfterFirstTurn = true;
+    claudeCloud.nextTurnOutcomes = ["fail", "cancel", "ok", "ok"];
+
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+    await runAndWaitIdle(manager, created.id, "Local context to preserve", "msg-local-h1");
+    await manager.switchAgentProvider(created.id, { toProvider: "claude-cloud" });
+
+    const runAndWaitSettled = async (prompt: string, clientMessageId: string) => {
+      const settled = new Promise<void>((resolve) => {
+        const unsub = manager.subscribe(
+          (event) => {
+            if (
+              event.type === "agent_state" &&
+              (event.agent.lifecycle === "idle" || event.agent.lifecycle === "error")
+            ) {
+              unsub();
+              resolve();
+            }
+          },
+          { agentId: created.id, replayState: false },
+        );
+      });
+      await startAgentRun(manager, created.id, prompt, logger, {
+        runOptions: { clientMessageId },
+      });
+      await settled;
+    };
+
+    // Attempt 1: startTurn resolves, then fails with turn_failed before cloud session exists.
+    await runAndWaitSettled("First cloud attempt", "msg-cloud-fail-1");
+    await manager.flush();
+    expect(manager.getAgent(created.id)?.persistence).toBeNull();
+
+    // Attempt 2: declined/canceled before cloud session exists; must still carry transcript.
+    await runAndWaitSettled("Second cloud attempt", "msg-cloud-cancel-2");
+    await manager.flush();
+    expect(manager.getAgent(created.id)?.persistence).toBeNull();
+
+    // Simulate eviction/reload between failed attempts: persistence is still null and transcript stays owed.
+    await manager.closeAgent(created.id);
+    await manager.flush();
+    claudeCloud.nextTurnOutcomes = ["ok", "ok"];
+    await ensureAgentLoaded(created.id, { agentManager: manager, agentStorage: storage, logger });
+
+    // Attempt 3: succeeds and establishes a cloud session; must carry the full pre-switch handoff.
+    await runAndWaitIdle(manager, created.id, "Third cloud attempt", "msg-cloud-ok-3");
+    // Attempt 4: session now exists and turn 3 succeeded; must NOT re-attach the handoff.
+    await runAndWaitIdle(manager, created.id, "Follow-up after success", "msg-cloud-ok-4");
+
+    const prompts = deliveredPrompts(claudeCloud);
+    expect(prompts).toHaveLength(4);
+    expect(prompts[0]).toContain("Local context to preserve");
+    expect(prompts[1]).toContain("Local context to preserve");
+    expect(prompts[2]).toContain("Local context to preserve");
+    expect(prompts[3]).not.toContain("Local context to preserve");
   });
 });
