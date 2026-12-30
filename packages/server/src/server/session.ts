@@ -1176,10 +1176,7 @@ export class Session {
   private projectUpdateQueue: Promise<void> = Promise.resolve();
   private isCleanedUp = false;
   private readonly timelineSubscriptions = new Map<string, TimelineSubscription>();
-  private readonly timelineSubscriptionsByAgentId = new Map<
-    string,
-    Set<TimelineSubscription>
-  >();
+  private readonly timelineSubscriptionsByAgentId = new Map<string, Set<TimelineSubscription>>();
   private readonly clientSources = new Map<
     object,
     {
@@ -10302,6 +10299,7 @@ export class Session {
       const result = await this.agentManager.searchTimeline(msg.agentId, {
         query: msg.query,
         cursor: msg.cursor,
+        signal,
       });
       const epoch = this.wireEpoch(result.epoch, result.retirementCount, source);
       this.emitForSource(

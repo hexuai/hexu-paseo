@@ -6,9 +6,11 @@ const ROLE_BYTES = 2048;
 
 export type SearchPageFilter = (bits: Uint8Array) => boolean;
 const HASH_MASK = ROLE_BYTES * 8 - 1;
-const TRIGRAM_PREFIX_SPACE = ALPHABET ** 2;
-const TRIGRAM_SPACE = ALPHABET ** 3;
-const FIVEGRAM_PREFIX_SPACE = ALPHABET ** 4;
+// Written out because JavaScriptCore keeps `**` results as doubles, which takes the gram loops off
+// its integer path and makes building a page's mask about ten times dearer.
+const TRIGRAM_PREFIX_SPACE = 36 * 36;
+const TRIGRAM_SPACE = 36 * 36 * 36;
+const FIVEGRAM_PREFIX_SPACE = 36 * 36 * 36 * 36;
 
 // ASCII lookup table (0..127):
 // 0..35 -> alphanumeric digit value (A-Z folded to a-z, 0-9 -> 26..35)

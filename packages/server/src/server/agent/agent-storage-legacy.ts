@@ -45,9 +45,7 @@ export async function importLegacyAgentRecords(input: {
         );
       }
       found.set(record.id, filePath);
-      // An archived agent owes no resume, and startup does not read it to say so.
-      const stale = record.archivedAt && record.resumeOnStartup;
-      return [stale ? { ...record, resumeOnStartup: false } : record];
+      return [withoutStaleResume(record)];
     } catch (error) {
       skippedCount += 1;
       logger.error({ err: error, filePath }, "Skipping invalid agent record");
@@ -80,8 +78,14 @@ export async function importLegacyAgentRecords(input: {
   return marker;
 }
 
+/** An archived agent owes no resume, and startup does not read it to say so. */
+export function withoutStaleResume(record: StoredAgentRecord): StoredAgentRecord {
+  const stale = record.archivedAt && record.resumeOnStartup;
+  return stale ? { ...record, resumeOnStartup: false } : record;
+}
+
 /** Sorted, so that of two equally new records for one agent the same one wins every time. */
-async function listRecordFiles(directory: string): Promise<string[]> {
+export async function listRecordFiles(directory: string): Promise<string[]> {
   const files: string[] = [];
   for (const entry of await readEntries(directory)) {
     const entryPath = path.join(directory, entry.name);

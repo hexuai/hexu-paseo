@@ -290,6 +290,8 @@ export interface AgentTimelineBackend {
     afterSeq: number,
     throughSeq: number,
     filter?: SearchPageFilter,
+    /** Whether a page read without a mask may store one. Defaults to true. */
+    mayMask?: boolean,
   ): MaybePromise<TimelineSearchPage>;
   readRows(scope: TimelineScope): MaybePromise<ProjectedTimelineRow[]>;
   /**

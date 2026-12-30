@@ -415,6 +415,44 @@ describe("AgentStorage", () => {
     ).toEqual(new Map());
   });
 
+  test("prompt times of a few workspaces read those workspaces, matching a full scan", async () => {
+    const database = openDatabase();
+    const queries: RecordedQuery[] = [];
+    const observed = openStorage(
+      interceptDatabase(database, { onQuery: (query) => queries.push(query) }),
+    );
+    // Seeded mix: archived, internal, background, tied and missing prompt times.
+    const at = (i: number) => new Date(Date.UTC(2026, 0, 1, 0, i % 11)).toISOString();
+    for (let i = 0; i < 400; i++) {
+      await observed.upsert({
+        ...storedRecord(`agent-${i}`),
+        workspaceId: i % 97 === 0 ? undefined : `ws-${(i * 7) % 90}`,
+        lastUserMessageAt: i % 4 === 0 ? null : at(i),
+        archivedAt: i % 3 === 0 ? at(i) : null,
+        internal: i % 13 === 0,
+        background: i % 17 === 0,
+      });
+    }
+    const ids = Array.from({ length: 90 }, (_, i) => `ws-${(i * 37) % 90}`);
+    const excluded = ["agent-1", "agent-2", "agent-2", "unknown"];
+    for (const excludeAgentIds of [[], excluded]) {
+      const all = await observed.lastUserMessageAtByWorkspace(undefined, { excludeAgentIds });
+      for (const size of [0, 1, 2, 9, 63, 64, 65, 90]) {
+        const requested = new Set([...ids.slice(0, size), ...(size === 2 ? ["absent"] : [])]);
+        queries.length = 0;
+        const times = await observed.lastUserMessageAtByWorkspace(requested, {
+          excludeAgentIds,
+          workspaceOrder: "storage",
+        });
+        expect(Array.from(times)).toEqual(Array.from(all).filter(([id]) => requested.has(id)));
+        expect(queries).toHaveLength(1);
+        expect(queries[0]!.sql.includes("workspace_id IN"), `${requested.size} ids`).toBe(
+          requested.size <= 64,
+        );
+      }
+    }
+  });
+
   test("single-agent lookups keep allocations bounded with a large stored history", async () => {
     await fs.mkdir(storagePath, { recursive: true });
     const record = {
