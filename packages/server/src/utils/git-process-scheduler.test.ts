@@ -375,7 +375,7 @@ describe("resolveGitProcessPolicy", () => {
         },
         persisted: { maxProcessesPerSecond: 5, maxProcessConcurrency: 4 },
       }),
-    ).toEqual({ maxProcessesPerSecond: 12, maxProcessConcurrency: 7, useUgit: true });
+    ).toEqual({ maxProcessesPerSecond: 12, maxProcessConcurrency: 7, useUgit: false });
   });
 
   test("resolves useUgit from env over persisted values", () => {
