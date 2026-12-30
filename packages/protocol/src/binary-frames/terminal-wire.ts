@@ -21,6 +21,9 @@ export interface TerminalReplayMetadata {
   rows: number;
   cols: number;
   retainedHistoryLines: number;
+  streamEpoch?: string;
+  streamOffset?: number;
+  preambleBytes?: number;
 }
 
 export function parseTerminalReplayMetadata(input: unknown): TerminalReplayMetadata | null {
@@ -41,11 +44,29 @@ export function parseTerminalReplayMetadata(input: unknown): TerminalReplayMetad
   ) {
     return null;
   }
-  return {
+  const out: TerminalReplayMetadata = {
     rows: record.rows,
     cols: record.cols,
     retainedHistoryLines: record.retainedHistoryLines,
   };
+  if (typeof record.streamEpoch === "string" && record.streamEpoch.length > 0) {
+    out.streamEpoch = record.streamEpoch;
+  }
+  if (
+    typeof record.streamOffset === "number" &&
+    Number.isSafeInteger(record.streamOffset) &&
+    record.streamOffset >= 0
+  ) {
+    out.streamOffset = record.streamOffset;
+  }
+  if (
+    typeof record.preambleBytes === "number" &&
+    Number.isSafeInteger(record.preambleBytes) &&
+    record.preambleBytes >= 0
+  ) {
+    out.preambleBytes = record.preambleBytes;
+  }
+  return out;
 }
 
 const textEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
