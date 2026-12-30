@@ -10,7 +10,7 @@ export interface GitProcessPolicy {
 export const DEFAULT_GIT_PROCESS_POLICY: GitProcessPolicy = {
   maxProcessesPerSecond: 64,
   maxProcessConcurrency: 8,
-  useUgit: true,
+  useUgit: false,
 };
 
 export function resolveGitExecutable(policy: Pick<GitProcessPolicy, "useUgit">): "git" | "ugit" {
