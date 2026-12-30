@@ -1285,10 +1285,11 @@ process.on("message", (message) => {
   }
 
   // Records every real worker the compiler forks.
-  function observeCompiler(options: { poolSize?: number } = {}) {
+  function observeCompiler(options: { poolSize?: number; native?: boolean } = {}) {
     const workers: ChildProcess[] = [];
     const compiler = new PluginCompiler({
       poolSize: options.poolSize,
+      native: options.native,
       forkWorker: (modulePath, args, forkOptions) => {
         const worker = fork(modulePath, args, forkOptions);
         workers.push(worker);
@@ -1377,6 +1378,60 @@ process.on("message", (message) => {
     expect(observed.workers).toHaveLength(2);
     expect(observed.workers.map(hasExited)).toEqual([true, true]);
     expect(await results).toEqual([compiled, compiled, compiled]);
+  }, 30_000);
+
+  it("serializes native builds, recycles the worker per task, and retries once after a crash", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "paseo-native-compiler-retry-"));
+    temporaryDirectories.push(directory);
+    const modulePath = path.join(directory, "worker.mjs");
+    const markerPath = path.join(directory, "crashed-once");
+    await writeFile(
+      modulePath,
+      `
+import { existsSync, writeFileSync } from "node:fs";
+const marker = ${JSON.stringify(markerPath)};
+process.on("message", (task) => {
+  if (!existsSync(marker)) {
+    writeFileSync(marker, "1");
+    process.kill(process.pid, "SIGKILL");
+    return;
+  }
+  setTimeout(() => {
+    process.send({ kind: "result", value: { clientBundle: "ok:" + task.entries.client, serverBundle: null } });
+  }, 30);
+});
+`,
+    );
+    let activeWorkers = 0;
+    let peakWorkers = 0;
+    const workers: ChildProcess[] = [];
+    const compiler = new PluginCompiler({
+      native: true,
+      forkWorker: (_modulePath, args, options) => {
+        activeWorkers += 1;
+        peakWorkers = Math.max(peakWorkers, activeWorkers);
+        const worker = fork(modulePath, args, { ...options, execArgv: [] });
+        worker.once("exit", () => {
+          activeWorkers -= 1;
+        });
+        workers.push(worker);
+        return worker;
+      },
+    });
+    try {
+      const [first, second] = await Promise.all([
+        compiler.run({ kind: "entries", entries: { client: "a", server: null } }),
+        compiler.run({ kind: "entries", entries: { client: "b", server: null } }),
+      ]);
+      expect(first).toEqual({ clientBundle: "ok:a", serverBundle: null });
+      expect(second).toEqual({ clientBundle: "ok:b", serverBundle: null });
+      expect(peakWorkers).toBe(1);
+      // 1 crashed worker + 1 retry for task A + 1 fresh worker for task B.
+      expect(workers).toHaveLength(3);
+      expect(workers.map(hasExited)).toEqual([true, true, true]);
+    } finally {
+      await compiler.close();
+    }
   }, 30_000);
 });
 

@@ -29,6 +29,7 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
   vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 describe("OpenCodeServerManager generations", () => {
@@ -577,6 +578,10 @@ describe.runIf(process.platform === "win32")(
   "OpenCodeServerManager Windows OpenCode npm install",
   () => {
     test("resolves the Windows npm shim to its native helper executable", async () => {
+      // Look past the failing `opencode` of vitest-setup.ts. The fake runtime starts no process.
+      const unitTestBin = path.join(os.homedir(), "unit-test-bin");
+      const searchPath = (process.env.PATH ?? "").split(path.delimiter);
+      vi.stubEnv("PATH", searchPath.filter((entry) => entry !== unitTestBin).join(path.delimiter));
       const detectedOpenCode = await findExecutable("opencode");
       expect(detectedOpenCode, "Windows CI must install opencode-ai before server tests").not.toBe(
         null,
