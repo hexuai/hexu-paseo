@@ -123,6 +123,7 @@ import {
 } from "./daemon-config-store.js";
 import {
   type ServerInfoStatusPayload,
+  type ClipboardSyncUpdateMessage,
   type ScriptStatusUpdateMessage,
   type SessionOutboundMessage,
   type WSHelloChallengeMessage,
@@ -1726,6 +1727,15 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  public publishClipboardSync(
+    message: ClipboardSyncUpdateMessage,
+    excludeSource?: object,
+  ): void {
+    for (const session of this.listSessions()) {
+      session.publishExcludingSource(message, excludeSource);
+    }
+  }
+
   public publishSpeechReadiness(readiness: SpeechReadinessSnapshot | null): void {
     this.updateServerCapabilities(buildServerCapabilities({ readiness }));
   }
@@ -3272,6 +3282,8 @@ export class VoiceAssistantWebSocketServer {
         );
       },
       publishScriptStatusUpdate: (message) => this.publishScriptStatusUpdate(message),
+      publishClipboardSync: (message, excludeSource) =>
+        this.publishClipboardSync(message, excludeSource),
       downloadTokenStore: this.downloadTokenStore,
       createNetworkTunnelTicket: (permissions) =>
         this.networkTunnel.createTicket({
@@ -4702,6 +4714,7 @@ export class VoiceAssistantWebSocketServer {
         providerShownModels: true,
         // COMPAT(uploadedImageAttachments): added in v0.18.2, remove gate after 2027-06-01.
         uploadedImageAttachments: true,
+        clipboardSync: true,
         // COMPAT(daemonPasswordManagement): added in v0.19.x, remove gate after 2027-06-15.
         daemonPasswordManagement: true,
         // COMPAT(projectlessWorkspaces): added in v0.22.0, remove gate after 2027-06-10.

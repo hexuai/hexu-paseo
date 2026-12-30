@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { appendFile, lstat, mkdir, open, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, open, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 
 import { FileTransferOpcode, type FileTransferFrame } from "@getpaseo/protocol/binary-frames/index";
@@ -88,8 +88,10 @@ export async function writeUploadedImage(input: {
   const fileName = `image.${subtype}`;
   const directory = uploadDirectory(input.paseoHome, id);
   const path = join(directory, fileName);
-  await mkdir(directory, { recursive: true });
-  await writeFile(path, bytes);
+  await mkdir(uploadsRoot(input.paseoHome), { recursive: true, mode: 0o700 });
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await writeFile(path, bytes, { mode: 0o600 });
+  await enforcePrivatePermissions(directory, path);
   await flushFile(path);
   return {
     type: "uploaded_file",
@@ -220,8 +222,12 @@ export class FileUploadStore {
 
   private async startWriting(upload: PendingUpload): Promise<void> {
     if (upload.started) throw new Error("Upload begin frame repeated.");
-    await mkdir(uploadDirectory(this.paseoHome, upload.id), { recursive: true });
-    await writeFile(upload.path, new Uint8Array());
+    const rootDir = uploadsRoot(this.paseoHome);
+    const dir = uploadDirectory(this.paseoHome, upload.id);
+    await mkdir(rootDir, { recursive: true, mode: 0o700 });
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(upload.path, new Uint8Array(), { mode: 0o600 });
+    await enforcePrivatePermissions(dir, upload.path);
     upload.started = true;
   }
 
@@ -335,6 +341,12 @@ async function assertUploadedFileMatches(upload: PendingUpload): Promise<void> {
 
 // Most file systems cap a single file name at 255 bytes.
 const MAX_FILE_NAME_BYTES = 255;
+
+async function enforcePrivatePermissions(directory: string, filePath: string): Promise<void> {
+  if (process.platform === "win32") return;
+  await chmod(directory, 0o700);
+  await chmod(filePath, 0o600);
+}
 
 // Keeps the client's file name, replacing only what cannot appear in a single
 // file name on Linux, macOS, or Windows.
