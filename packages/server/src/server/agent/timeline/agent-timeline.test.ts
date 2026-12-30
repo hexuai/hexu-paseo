@@ -398,6 +398,78 @@ describe.each(
     ]);
   });
 
+  it("keeps one assistant message intact when an agent_message arrives mid-token", async () => {
+    const timeline = createTimeline();
+    const scope = root("a");
+    await timeline.create(scope);
+    const agentMessage = {
+      type: "tool_call" as const,
+      callId: "paseo-agent-message:steer-1",
+      name: "agent_message",
+      status: "completed" as const,
+      error: null,
+      detail: { type: "plain_text" as const, text: "Check status", icon: "bot" as const },
+    };
+    const firstChunk =
+      "| `/home/maci/Projects/ad5m-decomp` | `e19eca64` | resume `AppClient::getUserInfo` (`0x001";
+    const secondChunk =
+      "bbebc`) |\n| `/home/maci/Desktop/holiday-archive` | `fb0d55cb` | done |";
+
+    const appended = await timeline.append(scope, [
+      { turnId: "turn-1", item: { type: "assistant_message", text: firstChunk, messageId: "m1" } },
+      { turnId: "turn-1", item: agentMessage },
+      { turnId: "turn-1", item: { type: "assistant_message", text: secondChunk, messageId: "m1" } },
+    ]);
+
+    expect(appended.commits.map((commit) => commit.seqStart)).toEqual([1, 2, 1]);
+    expect((await readAllTimelineRows(timeline, scope)).map(({ item }) => item)).toEqual([
+      {
+        type: "assistant_message",
+        text: `${firstChunk}${secondChunk}`,
+        messageId: "m1",
+      },
+      agentMessage,
+    ]);
+    expect(await timeline.lastAssistantMessage(scope, "turn-1")).toBe(`${firstChunk}${secondChunk}`);
+  });
+
+  it("does not merge a different assistant reply or cross a model tool_call", async () => {
+    const timeline = createTimeline();
+    const scope = root("a");
+    await timeline.create(scope);
+    const agentMessage = {
+      type: "tool_call" as const,
+      callId: "paseo-agent-message:steer-2",
+      name: "agent_message",
+      status: "completed" as const,
+      error: null,
+      detail: { type: "plain_text" as const, text: "Follow up", icon: "bot" as const },
+    };
+    const modelTool = {
+      type: "tool_call" as const,
+      callId: "call-1",
+      name: "bash",
+      status: "completed" as const,
+      error: null,
+    };
+
+    await timeline.append(scope, [
+      { turnId: "turn-1", item: { type: "assistant_message", text: "Reply 1", messageId: "m1" } },
+      { turnId: "turn-1", item: agentMessage },
+      { turnId: "turn-1", item: { type: "assistant_message", text: "Reply 2", messageId: "m2" } },
+      { turnId: "turn-1", item: modelTool },
+      { turnId: "turn-1", item: { type: "assistant_message", text: "After tool", messageId: "m2" } },
+    ]);
+
+    expect((await readAllTimelineRows(timeline, scope)).map(({ item }) => item)).toEqual([
+      { type: "assistant_message", text: "Reply 1", messageId: "m1" },
+      agentMessage,
+      { type: "assistant_message", text: "Reply 2", messageId: "m2" },
+      modelTool,
+      { type: "assistant_message", text: "After tool", messageId: "m2" },
+    ]);
+  });
+
   it("keeps provider child history apart from its parent's", async () => {
     const timeline = createTimeline();
     const child = { agentId: "a", subagentId: "child" };

@@ -6,7 +6,12 @@ import {
   type AcpModeMetadata,
   type AcpTransformer,
 } from "@getpaseo/plugin/server/acp";
-import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
+import type {
+  ProviderConfigField,
+  ProviderInstanceHooks,
+  ProviderLaunch,
+  ProviderRegistration,
+} from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 import { mapToolCall, mapToolCallTimeline } from "./tool-calls.js";
 import { createAntigravitySubagentObserver } from "./subagents.js";
@@ -143,13 +148,121 @@ export function antigravityLoadReplayEndsAtResponse(
   return major > 1 || (major === 1 && (minor > 5 || (minor === 5 && patch >= 15)));
 }
 
+const ANTIGRAVITY_COMMAND = ["agy", "acp"] as const;
+const QUEUED_MESSAGES_ENV = "PASEO_ANTIGRAVITY_QUEUED_MESSAGES";
+
+const AntigravitySettingsSchema = z.object({
+  queuedMessages: z.enum(["queue", "send-immediately"]).default("queue"),
+});
+
+const ANTIGRAVITY_FIELDS: readonly ProviderConfigField[] = [
+  {
+    type: "select",
+    key: "queuedMessages",
+    label: "Queued messages",
+    description:
+      "How Antigravity handles messages sent while a turn is running. Send immediately delivers after the active step, like Claude and Codex.",
+    default: "queue",
+    options: [
+      {
+        value: "queue",
+        label: "Queue",
+        description: "Wait until the current turn finishes.",
+      },
+      {
+        value: "send-immediately",
+        label: "Send immediately",
+        description: "Deliver after the active step.",
+      },
+    ],
+  },
+];
+
+function parseInlineSettingsJson(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function applyAntigravityQueuedMessagesArgs(
+  args: readonly string[],
+  mode: "queue" | "send-immediately",
+): string[] {
+  if (mode !== "send-immediately") return [...args];
+  const acpIndex = args.indexOf("acp");
+  const prefixEnd = acpIndex === -1 ? args.length : acpIndex;
+  for (let index = 0; index < prefixEnd; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--settings" && index + 1 < prefixEnd) {
+      const merged = parseInlineSettingsJson(args[index + 1]!);
+      if (!merged) return [...args];
+      const next = [...args];
+      next[index + 1] = JSON.stringify({ ...merged, queuedMessages: mode });
+      return next;
+    }
+    if (arg.startsWith("--settings=")) {
+      const merged = parseInlineSettingsJson(arg.slice("--settings=".length));
+      if (!merged) return [...args];
+      const next = [...args];
+      next[index] = `--settings=${JSON.stringify({ ...merged, queuedMessages: mode })}`;
+      return next;
+    }
+  }
+  const flag = ["--settings", JSON.stringify({ queuedMessages: mode })];
+  return acpIndex === -1
+    ? [...flag, ...args]
+    : [...args.slice(0, acpIndex), ...flag, ...args.slice(acpIndex)];
+}
+
+function stripInternalEnv(
+  env: Readonly<Record<string, string>>,
+): Record<string, string> {
+  if (!Object.hasOwn(env, QUEUED_MESSAGES_ENV)) return { ...env };
+  const { [QUEUED_MESSAGES_ENV]: _removed, ...rest } = env;
+  return rest;
+}
+
+function applyAntigravityLaunch(launch: ProviderLaunch | undefined): ProviderLaunch | undefined {
+  if (!launch) return launch;
+  const rawMode = launch.env[QUEUED_MESSAGES_ENV];
+  const hadInternalEnv = Object.hasOwn(launch.env, QUEUED_MESSAGES_ENV);
+  const mode = rawMode === "send-immediately" ? "send-immediately" : "queue";
+  if (!hadInternalEnv && mode !== "send-immediately") return launch;
+  return {
+    ...launch,
+    env: stripInternalEnv(launch.env),
+    args: applyAntigravityQueuedMessagesArgs(launch.args, mode),
+  };
+}
+
+const antigravityInstance: ProviderInstanceHooks = {
+  instanceSettings: {
+    fields: ANTIGRAVITY_FIELDS,
+    schema: AntigravitySettingsSchema,
+  },
+  resolveInstance(ctx) {
+    const parsed = AntigravitySettingsSchema.parse(ctx.settings);
+    if (parsed.queuedMessages === "send-immediately") {
+      return { env: { [QUEUED_MESSAGES_ENV]: "send-immediately" } };
+    }
+    return { unsetEnv: [QUEUED_MESSAGES_ENV] };
+  },
+};
+
 export function createAntigravityProvider(): ProviderRegistration {
   const provider = runAcpProvider({
     id: "antigravity",
     label: "Antigravity",
     description: "Antigravity CLI on your host",
     icon: "icon.svg",
-    command: ["agy", "acp"],
+    command: ANTIGRAVITY_COMMAND,
     acpOptions: {
       // agy 1.5.14 lists thinking options for the selected model only, and none for Orchestrator.
       perModelThinkingOptions: true,
@@ -187,8 +300,14 @@ export function createAntigravityProvider(): ProviderRegistration {
   });
   return {
     ...provider,
+    command: ANTIGRAVITY_COMMAND,
+    instance: antigravityInstance,
     docsUrl: "https://paseo.sh/docs/supported-providers/antigravity#troubleshooting",
     installation: createAntigravityInstallation(),
+    connect(request) {
+      const launch = applyAntigravityLaunch(request.launch);
+      return provider.connect(launch === request.launch ? request : { ...request, launch });
+    },
     async status({ launch }) {
       if (!launch) {
         return {
@@ -196,11 +315,12 @@ export function createAntigravityProvider(): ProviderRegistration {
           diagnostic: `Install Antigravity ${MIN_AGY_VERSION_LABEL} or later.`,
         };
       }
+      const cleanLaunch = { ...launch, env: stripInternalEnv(launch.env) };
       // A sign-in problem can stop ACP from starting, so the report says which sign-in either way.
-      const signIn = describeSignIn(launch.env);
+      const signIn = describeSignIn(cleanLaunch.env);
       let version: string | undefined;
       try {
-        version = await readAgyVersion(launch);
+        version = await readAgyVersion(cleanLaunch);
       } catch {
         return {
           available: false,

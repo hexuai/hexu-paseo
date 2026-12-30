@@ -2540,6 +2540,63 @@ describe("notification timeline items", () => {
     ]);
   });
 
+  it("keeps one live assistant row when an agent_message lands mid-token", () => {
+    let state: StreamItem[] = [];
+    const firstChunk = "| `/repo` | (`0x001";
+    const secondChunk = "bbebc`) |";
+    state = reduceStreamUpdate(
+      state,
+      {
+        type: "timeline",
+        provider: "claude",
+        turnId: "turn-1",
+        item: { type: "assistant_message", text: firstChunk, messageId: "m1" },
+      },
+      new Date(1),
+      { source: "live" },
+    );
+    state = reduceStreamUpdate(
+      state,
+      {
+        type: "timeline",
+        provider: "claude",
+        turnId: "turn-1",
+        item: {
+          type: "tool_call",
+          callId: "paseo-agent-message:steer-1",
+          name: "agent_message",
+          status: "completed",
+          error: null,
+          detail: { type: "plain_text", text: "ping", icon: "bot" },
+        },
+      },
+      new Date(2),
+      { source: "live" },
+    );
+    state = reduceStreamUpdate(
+      state,
+      {
+        type: "timeline",
+        provider: "claude",
+        turnId: "turn-1",
+        item: { type: "assistant_message", text: secondChunk, messageId: "m1" },
+      },
+      new Date(3),
+      { source: "live" },
+    );
+
+    expect(
+      state.map((item) =>
+        item.kind === "assistant_message"
+          ? { kind: item.kind, text: item.text, messageId: item.messageId }
+          : { kind: item.kind },
+      ),
+    ).toEqual([
+      { kind: "assistant_message", text: `${firstChunk}${secondChunk}`, messageId: "m1" },
+      { kind: "tool_call" },
+    ]);
+  });
+
   it("does not resume a live assistant message across a user_message boundary", () => {
     let tail: StreamItem[] = [];
     let head: StreamItem[] = [];

@@ -1723,14 +1723,30 @@ function findAnchoredRowIndex(
   );
 }
 
+const DELIVERED_PROMPT_CALL_PREFIXES = [
+  "paseo-agent-message:",
+  "paseo-change-request:",
+  "paseo-system:",
+] as const;
+
+function isAssistantStreamInterruptionItem(item: StreamItem | undefined): boolean {
+  if (!item) return false;
+  if (item.kind === "notification" || item.kind === "plugin") return true;
+  return (
+    item.kind === "tool_call" &&
+    item.payload.source === "agent" &&
+    DELIVERED_PROMPT_CALL_PREFIXES.some((prefix) => item.payload.data.callId.startsWith(prefix))
+  );
+}
+
 function findContinuedAssistantIndex(
   items: StreamItem[],
   messageId: string,
   turnId: string | undefined,
 ): number {
   let index = items.length - 1;
-  // Skip notices recorded mid-stream, but never cross a user_message boundary.
-  while (items[index]?.kind === "notification" || items[index]?.kind === "plugin") {
+  // Skip out-of-band rows recorded mid-stream, but never cross a user_message or model tool_call.
+  while (isAssistantStreamInterruptionItem(items[index])) {
     index -= 1;
   }
   const candidate = items[index];

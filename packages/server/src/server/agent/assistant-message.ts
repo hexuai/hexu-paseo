@@ -5,6 +5,25 @@ import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
 type MessageRow = Pick<AgentTimelineRow, "item" | "turnId">;
 type AssistantMessage = Extract<AgentTimelineItem, { type: "assistant_message" }>;
 
+const DELIVERED_PROMPT_CALL_PREFIXES = [
+  "paseo-agent-message:",
+  "paseo-change-request:",
+  "paseo-system:",
+] as const;
+
+/** Tool calls projected from daemon-delivered messages or schedules rather than model tool use. */
+export function isDeliveredPromptToolCall(item: AgentTimelineItem): boolean {
+  return (
+    item.type === "tool_call" &&
+    DELIVERED_PROMPT_CALL_PREFIXES.some((prefix) => item.callId.startsWith(prefix))
+  );
+}
+
+/** Out-of-band rows that can land mid-stream without starting a new assistant message. */
+export function isAssistantStreamInterruption(item: AgentTimelineItem): boolean {
+  return item.type === "notification" || item.type === "plugin" || isDeliveredPromptToolCall(item);
+}
+
 /** Applies to replayed history as well. */
 export function continuesAssistantMessage(previous: MessageRow, next: MessageRow): boolean {
   return (
@@ -44,9 +63,9 @@ export function readLastAssistantMessage<Row extends MessageRow>(
   for (const row of newestFirst) {
     const { item, turnId } = row;
     if (next && !continuesAssistantMessage(row, next)) {
-      // A notice can interrupt a stream. Only a matching message ID can join chunks across it.
+      // Out-of-band rows can interrupt a stream. Only a matching message ID can join chunks across them.
       if (
-        item.type === "notification" &&
+        isAssistantStreamInterruption(item) &&
         next.item.messageId !== undefined &&
         (turnId === undefined || turnId === next.turnId)
       ) {
