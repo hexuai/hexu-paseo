@@ -173,28 +173,19 @@ export async function archiveWorkspaceContents(
   const liveAgents = dependencies.agentManager
     .listAgents({ includeInternal: true })
     .filter((agent) => agent.workspaceId === workspaceId);
-  for (const agent of liveAgents) {
-    archivedAgents.add(agent.id);
-  }
 
-  let storedRecords: StoredAgentRecord[] = [];
-  try {
-    storedRecords = await dependencies.agentStorage.listByWorkspace(workspaceId);
-  } catch (error) {
-    dependencies.sessionLogger?.warn(
-      { err: error, workspaceId },
-      "Failed to list stored agents during workspace archive; continuing",
-    );
-  }
-  const matchingStoredRecords = storedRecords;
-  for (const record of matchingStoredRecords) {
-    archivedAgents.add(record.id);
+  const storedRecords: StoredAgentRecord[] =
+    await dependencies.agentStorage.listByWorkspace(workspaceId);
+  for (const record of storedRecords) {
+    if (record.archivedAt) {
+      archivedAgents.add(record.id);
+    }
   }
 
   const agentIdsToArchive = [
     ...new Set([
       ...liveAgents.map((agent) => agent.id),
-      ...matchingStoredRecords.filter((record) => !record.archivedAt).map((record) => record.id),
+      ...storedRecords.filter((record) => !record.archivedAt).map((record) => record.id),
     ]),
   ];
   const [agentResults, [terminalResult]] = await Promise.all([
@@ -209,20 +200,44 @@ export async function archiveWorkspaceContents(
     Promise.allSettled([dependencies.killTerminalsForWorkspace(workspaceId)]),
   ]);
 
+  const failures: unknown[] = [];
   for (const [index, result] of agentResults.entries()) {
     const agentId = agentIdsToArchive[index]!;
-    if (result.status === "rejected") {
+    if (result.status === "fulfilled") {
+      archivedAgents.add(agentId);
+    } else {
       dependencies.sessionLogger?.warn(
         { err: result.reason, workspaceId, agentId },
-        "Workspace archive teardown step failed; continuing",
+        "Workspace archive agent teardown failed",
       );
+      failures.push(result.reason);
     }
   }
   if (terminalResult?.status === "rejected") {
     dependencies.sessionLogger?.warn(
       { err: terminalResult.reason, workspaceId },
-      "Workspace archive teardown step failed; continuing",
+      "Workspace archive terminal teardown failed",
     );
+    failures.push(terminalResult.reason);
+  }
+
+  const archivedAttemptIds = new Set(agentIdsToArchive);
+  const newSurvivingLiveAgents = dependencies.agentManager
+    .listAgents({ includeInternal: true })
+    .filter((agent) => agent.workspaceId === workspaceId && !archivedAttemptIds.has(agent.id));
+  if (newSurvivingLiveAgents.length > 0 && failures.length === 0) {
+    failures.push(
+      new Error(
+        `Cannot archive workspace ${workspaceId}: ${newSurvivingLiveAgents.length} live agent(s) started during archive`,
+      ),
+    );
+  }
+
+  if (failures.length > 0) {
+    const first = failures[0];
+    throw first instanceof Error
+      ? first
+      : new Error(`Workspace archive teardown failed for ${workspaceId}: ${String(first)}`);
   }
 
   if (dependencies.workspaceSandbox) {
@@ -252,17 +267,9 @@ export async function killTerminalsForWorkspace(
   const terminalLists = terminalManager.listTerminalSessions
     ? [terminalManager.listTerminalSessions(workspaceId)]
     : await Promise.all(
-        terminalManager.listDirectories().map(async (terminalCwd) => {
-          try {
-            return await terminalManager.getTerminals(terminalCwd, { workspaceId });
-          } catch (error) {
-            dependencies.sessionLogger.warn(
-              { err: error, cwd: terminalCwd },
-              "Failed to enumerate workspace terminals during archive",
-            );
-            return [];
-          }
-        }),
+        terminalManager
+          .listDirectories()
+          .map((terminalCwd) => terminalManager.getTerminals(terminalCwd, { workspaceId })),
       );
   for (const terminals of terminalLists) {
     for (const terminal of terminals) {
@@ -276,22 +283,39 @@ export async function killTerminalsForWorkspace(
     return;
   }
 
-  await Promise.allSettled(
+  const killResults = await Promise.allSettled(
     [...terminalIds].map(async (terminalId) => {
-      try {
-        dependencies.detachTerminalStream?.(terminalId, { emitExit: true });
-        await terminalManager.killTerminalAndWait(terminalId, {
-          gracefulTimeoutMs: 2000,
-          forceTimeoutMs: 1500,
-        });
-      } catch (error) {
-        dependencies.sessionLogger.warn(
-          { err: error, terminalId },
-          "Terminal kill escalation failed during archive; proceeding anyway",
-        );
-      }
+      dependencies.detachTerminalStream?.(terminalId, { emitExit: true });
+      await terminalManager.killTerminalAndWait(terminalId, {
+        gracefulTimeoutMs: 2000,
+        forceTimeoutMs: 1500,
+      });
     }),
   );
+
+  const failedTerminals: Array<{ terminalId: string; reason: unknown }> = [];
+  const terminalIdList = [...terminalIds];
+  for (const [index, result] of killResults.entries()) {
+    if (result.status === "rejected") {
+      const terminalId = terminalIdList[index]!;
+      dependencies.sessionLogger.warn(
+        { err: result.reason, terminalId },
+        "Terminal kill escalation failed during archive",
+      );
+      failedTerminals.push({ terminalId, reason: result.reason });
+    }
+  }
+  if (failedTerminals.length > 0) {
+    const first = failedTerminals[0]!;
+    const reason =
+      first.reason instanceof Error
+        ? first.reason.message
+        : String(first.reason ?? "unknown error");
+    throw new Error(
+      `Failed to stop ${failedTerminals.length} terminal(s) for workspace ${workspaceId}: ${reason}`,
+      { cause: first.reason },
+    );
+  }
 }
 
 // Archiving the last workspace of a project leaves the project record active.

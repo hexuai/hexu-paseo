@@ -176,7 +176,10 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
   }
 
   promptRows(scope: TimelineScope, window?: TimelinePromptWindow): PromptTimelineRow[] {
-    return this.requireState(scope).projection.getPromptRows(window).filter(isPromptRow).map(cloneRow);
+    return this.requireState(scope)
+      .projection.getPromptRows(window)
+      .filter(isPromptRow)
+      .map(cloneRow);
   }
 
   findPromptSeq(scope: TimelineScope, messageId: string): number | undefined {
@@ -282,6 +285,10 @@ export class MemoryTimelineBackend implements AgentTimelineBackend {
       providerMessageId,
       options,
     );
+  }
+
+  markTurnPromptsRejected(scope: TimelineScope, turnId: string): number {
+    return this.requireState(scope).projection.markTurnPromptsRejected(turnId);
   }
 
   stampTurnMetrics(

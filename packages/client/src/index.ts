@@ -944,9 +944,13 @@ export interface PaseoAgentHandle {
   refresh(requestId?: string): Promise<PaseoAgentRefetchResult | null>;
   /**
    * Reopens the provider session with current configuration, rerunning session-open hooks.
-   * Interrupts a running turn and returns the refreshed snapshot.
+   * Interrupts a running turn unless `onlyIfIdle` is true, in which case it fails with
+   * `code: "agent_busy"` without interrupting the turn.
    */
-  reload(options?: { requestId?: string }): Promise<PaseoAgentRefetchResult | null>;
+  reload(options?: {
+    requestId?: string;
+    onlyIfIdle?: boolean;
+  }): Promise<PaseoAgentRefetchResult | null>;
   send(text: string, options?: PaseoAgentSendOptions): Promise<void>;
   /** Stops the running turn. */
   cancel(options?: PaseoRequestOptions): Promise<void>;
@@ -2020,7 +2024,12 @@ function createAgentHandleFactory(
         return result;
       },
       reload: async (options) => {
-        await daemonClient.refreshAgent(id, options?.requestId);
+        await daemonClient.refreshAgent(
+          id,
+          options?.onlyIfIdle !== undefined
+            ? { requestId: options.requestId, onlyIfIdle: options.onlyIfIdle }
+            : options?.requestId,
+        );
         const result = await daemonClient.fetchAgent({ agentId: id });
         current = result?.agent ?? null;
         return result;

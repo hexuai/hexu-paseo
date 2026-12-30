@@ -1,4 +1,5 @@
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
+import { cleanupPendingWorktreeCreations } from "../utils/worktree.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery, createResumeDispatch } from "./agent/restart-recovery/index.js";
 import { unarchiveAgentState } from "./agent/agent-prompt.js";
@@ -1589,6 +1590,7 @@ async function assemblePaseoDaemon({
       !record.workspaceId || !(await workspaceRegistry?.get(record.workspaceId))?.archivedAt,
   });
   agentManager.setPendingResumes(restartRecovery);
+  await agentManager.reconcileArchivedParentChildren();
   await restartRecovery.prepareStartup();
   logger.info({ elapsed: elapsed() }, "Agent storage initialized");
   await bootstrapWorkspaceRegistries({
@@ -1599,6 +1601,22 @@ async function assemblePaseoDaemon({
     workspaceRegistry,
     workspaceGitService,
     logger,
+  });
+  await cleanupPendingWorktreeCreations({
+    paseoHome: config.paseoHome,
+    isRegisteredWorktree: async (worktreePath) => {
+      if (!workspaceRegistry) return false;
+      const matches = createRealpathAwarePathMatcher(worktreePath);
+      const workspaces = await workspaceRegistry.listAll();
+      return workspaces.some(
+        (workspace) =>
+          matches(workspace.cwd) ||
+          Boolean(workspace.worktreeRoot && matches(workspace.worktreeRoot)),
+      );
+    },
+    logger,
+  }).catch((error) => {
+    logger.warn({ err: error }, "Failed to clean up pending worktree creations at startup");
   });
   await workspaceLabelService.initialize();
   logger.info({ elapsed: elapsed() }, "Workspace registries bootstrapped");
@@ -2012,9 +2030,11 @@ async function assemblePaseoDaemon({
     createDirectoryWorkspace: createScheduleLocalWorkspaceExternal,
     createPaseoWorktreeWorkspace: createSchedulePaseoWorktreeExternal,
     archiveWorkspace: archiveScheduleWorkspaceExternal,
+    isAgentSurviving: async (agentId) => {
+      await restartRecovery.waitForResume(agentId, new AbortController().signal);
+      return agentProcesses.wasTakenOver(agentId) || Boolean(agentManager.getAgent(agentId));
+    },
   });
-  // Only occurrences before recovery count as downtime. Later slots wait for plugin startup.
-  await scheduleService.recover();
 
   const changeRequestWatches = createChangeRequestWatches({
     router: createChangeRequestRouter({ forgeResolver }),
@@ -2774,12 +2794,12 @@ async function assemblePaseoDaemon({
               throw pluginStartResult.reason;
             }
             const pendingPluginStarts = pluginRuntime.pendingStarts;
-            // Scheduled runs open agents, so dispatch waits until plugins have started.
+            // Scheduled runs recover after takeover so kept agents are preserved, then start.
             const startSchedules = async () => {
+              await scheduleService.recover();
               await scheduleService.start();
               providerSnapshotManager.settlePluginProviders();
             };
-            if (!pendingPluginStarts) await startSchedules();
             connectAgentMessageLifecycle(wsServer.agentMessages, wsServer.agentQueue, (agentId) =>
               wsServer?.evictAgentNotificationState(agentId),
             );
@@ -2792,13 +2812,14 @@ async function assemblePaseoDaemon({
               void (async () => {
                 await pendingPluginStarts;
                 if (stopping) return;
+                restartRecovery.resumePending();
                 await startSchedules();
-                if (!stopping) restartRecovery.resumePending();
               })().catch((error) => {
                 logger.error({ err: error }, "Failed to start schedules after plugins");
               });
             } else {
               restartRecovery.resumePending();
+              await startSchedules();
             }
             // Restore PR watches before subscriptions evaluate whether targets have settled.
             await changeRequestWatches.start();
