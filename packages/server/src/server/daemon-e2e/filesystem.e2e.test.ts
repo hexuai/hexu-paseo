@@ -4,7 +4,7 @@ import path from "path";
 import { execFileSync } from "node:child_process";
 import { createDaemonTestContext, type DaemonTestContext } from "../test-utils/index.js";
 import { createGitFixture } from "../../test-utils/git-fixture.js";
-import { createTempDirSync } from "../../test-utils/temp-dir.js";
+import { createTempDirSync, removeTempDirSync } from "../../test-utils/temp-dir.js";
 
 function tmpCwd(): string {
   return createTempDirSync("daemon-e2e-");
@@ -532,7 +532,7 @@ describe("file explorer", () => {
       );
       expect((await ctx.client.listDirectory(cwd, ".")).sort).toBeUndefined();
     } finally {
-      rmSync(cwd, { recursive: true, force: true });
+      removeTempDirSync(cwd);
     }
   });
 
@@ -564,7 +564,7 @@ describe("file explorer", () => {
       expect(third.page).toEqual({ next: null });
       expect([...first.entries, ...second.entries, ...third.entries]).toEqual(full.entries);
     } finally {
-      rmSync(cwd, { recursive: true, force: true });
+      removeTempDirSync(cwd);
     }
   });
 
