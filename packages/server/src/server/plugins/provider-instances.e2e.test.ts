@@ -5,6 +5,7 @@ import { expect, onTestFinished, test, vi } from "vitest";
 import { createTempDir } from "../../test-utils/temp-dir.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
+import { BuiltinPluginLoader } from "./builtin/index.js";
 import { resolveDaemonVersion } from "../daemon-version.js";
 
 const PLUGIN_ID = "instance-fixture-plugin";
@@ -309,4 +310,127 @@ test("a plugin provider's instance fails closed without its secret, then launche
   await expect
     .poll(async () => (await workEntry())?.instanceSettings?.secretStatus, { timeout: 20_000 })
     .toEqual({ apiKey: false, token: false });
+});
+
+test("antigravity exposes queuedMessages instanceSettings and passes --settings before acp when configured for send-immediately", async () => {
+  const root = await createTempDir("paseo-antigravity-queued-e2e-");
+  const cwd = path.join(root, "work");
+  await mkdir(cwd, { recursive: true });
+  const argvLogPath = path.join(root, "argv.jsonl");
+  const fakeAgyPath = path.join(root, "fake-agy.cjs");
+  await writeFile(
+    fakeAgyPath,
+    `const { appendFileSync } = require("node:fs");
+const { createInterface } = require("node:readline");
+if (process.argv.includes("--version")) {
+  process.stdout.write("1.6.4\\n");
+  process.exit(0);
+}
+appendFileSync(${JSON.stringify(argvLogPath)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  hasInternalEnv: Object.prototype.hasOwnProperty.call(process.env, "PASEO_ANTIGRAVITY_QUEUED_MESSAGES"),
+}) + "\\n");
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "initialize") {
+    send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (method === "session/new") {
+    send({
+      id,
+      result: {
+        sessionId: "agy-e2e-session",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-4-neon",
+            options: [{ value: "gemini-4-neon", name: "Gemini Neon" }],
+          },
+          {
+            id: "mode",
+            name: "Mode",
+            category: "mode",
+            type: "select",
+            currentValue: "default",
+            options: [{ value: "default", name: "Default" }],
+          },
+        ],
+      },
+    });
+    send({
+      method: "session/update",
+      params: {
+        sessionId: "agy-e2e-session",
+        update: { sessionUpdate: "available_commands_update", availableCommands: [] },
+      },
+    });
+  } else if (method === "session/close") {
+    send({ id, result: {} });
+  }
+});
+`,
+    "utf8",
+  );
+
+  const daemon = await createTestPaseoDaemon({
+    builtinPlugins: new BuiltinPluginLoader(undefined, ["antigravity-provider"]),
+    providerOverrides: {
+      antigravity: {
+        command: [process.execPath, fakeAgyPath, "acp"],
+        paseoTools: { enabled: false },
+      },
+    },
+  });
+  onTestFinished(async () => {
+    await daemon.close();
+  });
+
+  const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  await client.connect();
+  onTestFinished(async () => {
+    await client.close();
+  });
+
+  const readLaunches = async (): Promise<Array<{ argv: string[]; hasInternalEnv: boolean }>> => {
+    const raw = await readFile(argvLogPath, "utf8").catch(() => "");
+    return raw
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { argv: string[]; hasInternalEnv: boolean });
+  };
+
+  await client.refreshProvidersSnapshot({ cwd, providers: ["antigravity"] });
+  const initialSnapshot = await client.getProvidersSnapshot({ cwd, providers: ["antigravity"] });
+  const initialEntry = initialSnapshot.entries.find((entry) => entry.provider === "antigravity");
+  expect(initialEntry?.status).toBe("ready");
+  expect(initialEntry?.instanceSettings?.fields).toEqual([
+    expect.objectContaining({ type: "select", key: "queuedMessages", default: "queue" }),
+  ]);
+  expect(initialEntry?.instanceSettings?.values).toEqual({});
+
+  const initialLaunches = await readLaunches();
+  expect(initialLaunches.length).toBeGreaterThan(0);
+  expect(initialLaunches.at(-1)).toEqual({ argv: ["acp"], hasInternalEnv: false });
+
+  await client.patchDaemonConfig({
+    providers: {
+      antigravity: {
+        instanceSettings: { queuedMessages: "send-immediately" },
+      },
+    },
+  });
+  await client.refreshProvidersSnapshot({ cwd, providers: ["antigravity"] });
+  const updatedSnapshot = await client.getProvidersSnapshot({ cwd, providers: ["antigravity"] });
+  const updatedEntry = updatedSnapshot.entries.find((entry) => entry.provider === "antigravity");
+  expect(updatedEntry?.instanceSettings?.values).toEqual({ queuedMessages: "send-immediately" });
+
+  await expect
+    .poll(async () => (await readLaunches()).at(-1), { timeout: 20_000 })
+    .toEqual({
+      argv: ["--settings", '{"queuedMessages":"send-immediately"}', "acp"],
+      hasInternalEnv: false,
+    });
 });
