@@ -120,6 +120,10 @@ class CountingDatabase implements DaemonDatabase {
     return this.inner.read((sql) => fn(this.counting(sql)));
   }
 
+  flush(): void {
+    this.inner.flush();
+  }
+
   close(): void {
     this.inner.close();
   }
@@ -1218,6 +1222,7 @@ describe("timeline write byte bounds", () => {
           }),
         ),
       read: (fn) => raw.read(fn),
+      flush: () => raw.flush(),
       close: () => raw.close(),
     };
     const sqlite = new SqliteTimelineBackend(instrumented);

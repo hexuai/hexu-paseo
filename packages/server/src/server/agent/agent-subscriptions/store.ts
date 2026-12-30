@@ -22,6 +22,8 @@ export interface AgentSubscriptionUpsertInput {
 }
 
 export interface AgentSubscriptionStore {
+  /** Puts every stored change on disk, or throws. */
+  flush(): Promise<void>;
   list(): Promise<AgentSubscription[]>;
   listBySubscriber(subscriberAgentId: string): Promise<AgentSubscription[]>;
   listByTarget(targetAgentId: string, targetServerId: string | null): Promise<AgentSubscription[]>;

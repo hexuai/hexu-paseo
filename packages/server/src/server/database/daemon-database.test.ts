@@ -1,4 +1,12 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -53,6 +61,15 @@ const notes: SchemaModule = {
     },
   ],
 };
+
+/** The database as a power cut can leave it: without the commits that only reached the WAL. */
+function afterPowerCut(modules: readonly SchemaModule[]): DaemonDatabase {
+  const copy = path.join(directory, "after-power-cut.db");
+  copyFileSync(databasePath, copy);
+  const database = openDaemonDatabase({ path: copy, modules, logger: createTestLogger() });
+  opened.push(database);
+  return database;
+}
 
 function count(database: DaemonDatabase, table: string): number {
   return database.read((sql) => sql.get<{ n: number }>(`SELECT count(*) AS n FROM ${table}`)!.n);
@@ -866,4 +883,12 @@ describe("a checkpointer that ends while the database cannot take the fallback",
       { timeout: 10_000, interval: 20 },
     );
   });
+});
+
+it("keeps flushed commits through a power cut and refuses to flush inside a transaction", () => {
+  const database = open([notes]);
+  database.write((sql) => sql.run("INSERT INTO notes_items (text) VALUES ('kept')"));
+  database.flush();
+  expect(count(afterPowerCut([notes]), "notes_items")).toBe(1);
+  expect(() => database.write(() => database.flush())).toThrow("inside a transaction");
 });

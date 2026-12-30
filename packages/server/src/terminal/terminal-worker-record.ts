@@ -93,7 +93,7 @@ export function terminalWorkerLogPath(paseoHome: string): string {
 
 export function writeTerminalWorkerRecord(paseoHome: string, record: TerminalWorkerRecord): string {
   const recordPath = terminalWorkerRecordPath(paseoHome, record.pid);
-  writePrivateFileAtomicSync(recordPath, `${JSON.stringify(record, null, 2)}\n`);
+  writePrivateFileAtomicSync(recordPath, `${JSON.stringify(record, null, 2)}\n`, { flush: false });
   return recordPath;
 }
 
@@ -106,7 +106,9 @@ export async function writeTerminalCleanupRecord(
     throw new Error(`Terminal worker record id is not a file name: ${record.recordId}`);
   }
   const recordPath = terminalCleanupRecordPath(paseoHome, record.recordId);
-  await writePrivateFileAtomic(recordPath, `${JSON.stringify(record, null, 2)}\n`);
+  await writePrivateFileAtomic(recordPath, `${JSON.stringify(record, null, 2)}\n`, {
+    flush: false,
+  });
   return recordPath;
 }
 

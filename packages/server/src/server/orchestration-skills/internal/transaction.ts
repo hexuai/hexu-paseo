@@ -10,10 +10,10 @@ import {
   rename,
   rm,
   stat,
-  writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 
+import { writeFileAtomic } from "../../atomic-file.js";
 import {
   listManagedSkillNames,
   type SkillOp,
@@ -115,14 +115,7 @@ async function writeManifest(transactionDir: string, manifest: TransactionManife
   // Atomic replace: recovery treats an unreadable manifest as "not ours", so a
   // torn write must never be able to orphan a half-applied transaction silently.
   const target = path.join(transactionDir, MANIFEST_FILENAME);
-  const tempPath = `${target}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(tempPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-    await rename(tempPath, target);
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await writeFileAtomic(target, `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 function selectionsEqual(left: SkillSelection, right: SkillSelection): boolean {

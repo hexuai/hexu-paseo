@@ -86,6 +86,90 @@ export async function writeFileAtomic(
   }
 }
 
+/** Puts a finished file on disk. Porffor's `node:fs` ignores `writeFile`'s `flush` option. */
+export async function flushFile(filePath: string): Promise<void> {
+  const handle = await fs.open(filePath, "r+");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Overwrites a user's file in one step, so a crash or a full disk leaves the old contents. Keeps
+ * its mode and a symlink to it. Writes in place where a new file would differ in more than its
+ * contents: a device or pipe, a hard link, another owner, or a folder that takes no new files.
+ */
+export async function overwriteFile(filePath: string, data: string): Promise<void> {
+  const stats = await fs.stat(filePath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!stats?.isFile() || stats.nlink > 1) {
+    await fs.writeFile(filePath, data, "utf8");
+    return;
+  }
+  // Replacing needs no write permission on the file itself; overwriting does.
+  await fs.access(filePath, fs.constants.W_OK);
+  const target = await fs.realpath(filePath);
+  const temporary = path.join(path.dirname(target), `.paseo-${randomUUID()}.tmp`);
+  const handle = await fs
+    .open(temporary, "wx", stats.mode)
+    .catch((error: NodeJS.ErrnoException) => {
+      if (["EACCES", "EPERM", "EROFS"].includes(error.code ?? "")) return null;
+      throw error;
+    });
+  let isReplaced = false;
+  try {
+    const created = await handle?.stat();
+    if (handle && created?.uid === stats.uid && created.gid === stats.gid) {
+      if (process.platform !== "win32") await handle.chmod(stats.mode & 0o7777);
+      await handle.writeFile(data, "utf8");
+      await handle.sync();
+      isReplaced = true;
+    }
+  } finally {
+    await handle?.close();
+    if (handle && !isReplaced) await fs.rm(temporary, { force: true });
+  }
+  if (!isReplaced) {
+    await fs.writeFile(filePath, data, "utf8");
+    return;
+  }
+  try {
+    await replaceFile(temporary, target, runtime);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Renames, but fails with `EEXIST` if a file took the name since the caller looked: `rename` would
+ * replace it. A folder needs no such care, since `rename` refuses one that holds anything.
+ */
+export async function renameToFreeName(source: string, target: string): Promise<void> {
+  if (!(await fs.lstat(source)).isFile()) {
+    await fs.rename(source, target);
+    return;
+  }
+  try {
+    await fs.link(source, target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+    // No hard links on this file system, or not to this file.
+    await fs.rename(source, target);
+    return;
+  }
+  try {
+    await fs.unlink(source);
+  } catch (error) {
+    await fs.unlink(target);
+    throw error;
+  }
+}
+
 export type WindowsRenameRuntime = Pick<AtomicFileRuntime, "platform" | "rename" | "now" | "sleep">;
 
 export async function renameWithWindowsRetry(

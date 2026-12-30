@@ -1131,6 +1131,24 @@ describe("AgentStorage", () => {
     );
   });
 
+  test("a power cut right after the JSON directory moved aside loses no agent", async () => {
+    const file = path.join(tmpDir, "paseo.db");
+    const openFile = (name: string) => {
+      const modules = [agentStorageSchema];
+      const database = openDaemonDatabase({ path: name, modules, logger });
+      opened.push(database);
+      return database;
+    };
+    await writeRecordFile("agent.json", { id: "agent" });
+    expect(await openStorage(openFile(file)).countAll()).toBe(1);
+    expect(existsSync(storagePath)).toBe(false);
+
+    // The database file alone, without the commits that only reached the WAL.
+    const copy = path.join(tmpDir, "after-power-cut.db");
+    await fs.copyFile(file, copy);
+    expect(await openStorage(openFile(copy)).countAll()).toBe(1);
+  });
+
   test("resumes an import that stopped between batches", async () => {
     await Promise.all(
       Array.from({ length: 2001 }, (_, index) =>
