@@ -229,6 +229,9 @@ function readActiveCodexTurnId(response: unknown): string | null {
 }
 
 const TURN_START_TIMEOUT_MS = 90 * 1000;
+const THREAD_SETUP_TIMEOUT_MS = 60 * 1000;
+const CONTROL_RPC_TIMEOUT_MS = 30 * 1000;
+const INTERRUPT_TIMEOUT_MS = 10 * 1000;
 const TURN_IDENTIFICATION_WAIT_MS = 2_000;
 // `turn/interrupt` ends a turn but leaves the shell commands it started running.
 // Each terminate is bounded by the first constant. A turn start waits for the
@@ -1303,6 +1306,28 @@ async function readCodexThreadWindow(
   return threads;
 }
 
+export function isCodexSubagentThread(thread: Record<string, unknown>): boolean {
+  const source = thread.source;
+  if (isRecord(source) && "subagent" in source) {
+    return true;
+  }
+  if (typeof source === "string" && source.trimStart().startsWith('{"subagent":')) {
+    return true;
+  }
+  for (const key of [
+    "parentThreadId",
+    "parent_thread_id",
+    "attachedThreadParentId",
+    "attached_thread_parent_id",
+  ]) {
+    const value = thread[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function filterCodexThreadsByCwd(
   threads: Array<Record<string, unknown>>,
   cwd: string | undefined,
@@ -2153,26 +2178,63 @@ interface HistoricalCodexSubAgent {
   legacyCollaboration: boolean;
 }
 
+function readCollabReceiverThreadIds(record: Record<string, unknown>): string[] {
+  const list = Array.isArray(record.receiverThreadIds)
+    ? record.receiverThreadIds
+    : Array.isArray(record.receiver_thread_ids)
+      ? record.receiver_thread_ids
+      : [];
+  const ids = list.filter((id): id is string => typeof id === "string" && id.length > 0);
+  for (const key of ["newThreadId", "new_thread_id", "threadId", "thread_id"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0 && !ids.includes(value)) {
+      ids.push(value);
+    }
+  }
+  return ids;
+}
+
+function normalizeCollabControlTool(tool: unknown): "spawnAgent" | "sendInput" | "wait" | "closeAgent" | "resumeAgent" | undefined {
+  switch (typeof tool === "string" ? tool.trim() : "") {
+    case "spawnAgent":
+    case "spawn_agent":
+      return "spawnAgent";
+    case "sendInput":
+    case "send_input":
+      return "sendInput";
+    case "wait":
+    case "waitAgent":
+    case "wait_agent":
+      return "wait";
+    case "closeAgent":
+    case "close_agent":
+      return "closeAgent";
+    case "resumeAgent":
+    case "resume_agent":
+      return "resumeAgent";
+    default:
+      return undefined;
+  }
+}
+
 function readCodexCollabAgentControl(item: unknown): CodexCollabAgentControl | null {
   const record = toObjectRecord(item);
+  const tool = normalizeCollabControlTool(record?.tool);
   if (
     !record ||
     normalizeCodexThreadItemType(record.type) !== "collabAgentToolCall" ||
-    record.tool === "spawnAgent"
+    tool === "spawnAgent"
   ) {
     return null;
   }
-  const tool = typeof record.tool === "string" ? record.tool : undefined;
-  const receivers = Array.isArray(record.receiverThreadIds)
-    ? record.receiverThreadIds.filter((id): id is string => typeof id === "string")
-    : [];
+  const receivers = readCollabReceiverThreadIds(record);
   if (tool === "sendInput") {
     return record.status === "completed" && record.error == null
       ? { kind: "submission", childThreadIds: receivers }
       : null;
   }
   if (tool !== "wait" && tool !== "closeAgent") return null;
-  const outcomeStates = toObjectRecord(record.agentsStates);
+  const outcomeStates = toObjectRecord(record.agentsStates ?? record.agents_states);
   const updates = Object.entries(outcomeStates ?? {}).flatMap(
     ([threadId, value]): CodexCollabAgentUpdate[] => {
       const state = toObjectRecord(value);
@@ -2183,7 +2245,7 @@ function readCodexCollabAgentControl(item: unknown): CodexCollabAgentControl | n
         {
           threadId,
           status,
-          preservesTerminal: state.status === "shutdown" || record.tool === "closeAgent",
+          preservesTerminal: state.status === "shutdown" || tool === "closeAgent",
         },
       ];
     },
@@ -2272,15 +2334,13 @@ function readCodexSpawnedSubAgentThreadIds(item: unknown): string[] {
   const record = toObjectRecord(item);
   const normalizedType = normalizeCodexThreadItemType(record?.type);
   if (
+    !record ||
     normalizedType !== "collabAgentToolCall" ||
-    record?.tool !== "spawnAgent" ||
-    !Array.isArray(record.receiverThreadIds)
+    normalizeCollabControlTool(record.tool) !== "spawnAgent"
   ) {
     return [];
   }
-  return record.receiverThreadIds.filter(
-    (threadId): threadId is string => typeof threadId === "string" && threadId.length > 0,
-  );
+  return readCollabReceiverThreadIds(record);
 }
 
 function looksLikeRawBase64Image(value: string): boolean {
@@ -5385,9 +5445,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     try {
       await client.dispose();
     } catch (disposeError) {
-      if (!this.closed && this.client === client) this.connectionState = "connected";
       this.logger.warn({ err: disposeError }, "Could not confirm Codex app-server exit");
-      return;
     }
     if (this.closed || this.client !== client) return;
     if (settlingInterrupt) {
@@ -5857,10 +5915,14 @@ export class CodexAppServerAgentSession implements AgentSession {
         const customConfig = this.deps.customCodexConfig;
         if (customConfig && codexConfig) {
           const metadata = toObjectRecord(
-            await this.client.request("thread/read", {
-              threadId: this.currentThreadId,
-              includeTurns: false,
-            }),
+            await this.client.request(
+              "thread/read",
+              {
+                threadId: this.currentThreadId,
+                includeTurns: false,
+              },
+              THREAD_SETUP_TIMEOUT_MS,
+            ),
           );
           const savedProvider = toObjectRecord(metadata?.thread)?.modelProvider;
           // Use the thread's provider when it belongs to this custom provider.
@@ -5885,7 +5947,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       const message = error instanceof Error ? error.message : String(error);
       if (isArchivedCodexThreadResumeError(error, threadId)) {
         try {
-          await this.client.request("thread/unarchive", { threadId });
+          await this.client.request("thread/unarchive", { threadId }, CONTROL_RPC_TIMEOUT_MS);
         } catch (unarchiveError) {
           if (!isCodexAlreadyUnarchivedError(unarchiveError, threadId)) {
             throw unarchiveError;
@@ -5906,7 +5968,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async isThreadAttached(client: CodexAppServerClient, threadId: string): Promise<boolean> {
-    const loaded = toObjectRecord(await client.request("thread/loaded/list", {}));
+    const loaded = toObjectRecord(await client.request("thread/loaded/list", {}, CONTROL_RPC_TIMEOUT_MS));
     const ids = Array.isArray(loaded?.data) ? loaded.data : [];
     return ids.includes(threadId) && this.attachedThreadId === threadId;
   }
@@ -7223,7 +7285,23 @@ export class CodexAppServerAgentSession implements AgentSession {
       const sawTurnStartedAtSend = overrideTurnId !== null || this.currentTurnId !== null;
       try {
         await this.sendTurnInterruptRequest({ client, threadId, turnId });
-        await settled;
+        let settledInTime = false;
+        await Promise.race([
+          settled.then(() => {
+            settledInTime = true;
+          }),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, INTERRUPT_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+        if (!settledInTime && stillOwnsTurn()) {
+          this.logger.warn(
+            { threadId, turnId },
+            "Codex turn/interrupt did not settle within timeout; retiring app-server",
+          );
+          await this.retireClientAndSettleInterruptedTurn(client);
+        }
         return;
       } catch (error) {
         if (!stillOwnsTurn()) return;
@@ -7272,7 +7350,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     threadId: string;
     turnId: string;
   }): Promise<unknown> {
-    const interruptRequest = client.request("turn/interrupt", { threadId, turnId });
+    const interruptRequest = client.request(
+      "turn/interrupt",
+      { threadId, turnId },
+      INTERRUPT_TIMEOUT_MS,
+    );
     // Register the cleanup before awaiting acknowledgement so the next start waits
     // for the interrupted turn's commands even if turn/completed arrives first.
     this.trackInterruptedTurnCleanup(
@@ -7799,7 +7881,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const model = await this.applyDefaultModelAndThinking();
 
     const { params, approvalPolicy, sandbox } = this.buildThreadStartRequest(model);
-    const rawResponse = await this.client.request("thread/start", params);
+    const rawResponse = await this.client.request("thread/start", params, THREAD_SETUP_TIMEOUT_MS);
     this.rememberResolvedSandboxPolicy(rawResponse);
     const response = toObjectRecord(rawResponse);
     const threadRecord = toObjectRecord(response?.thread);
@@ -10493,7 +10575,10 @@ export class CodexAppServerAgentClient implements AgentClient {
         cwd: options?.cwd,
         ...(modelProviders ? { modelProviders } : {}),
       });
-      const threads = filterCodexThreadsByCwd([...allThreads.values()], options?.cwd);
+      const threads = filterCodexThreadsByCwd(
+        [...allThreads.values()].filter((thread) => !isCodexSubagentThread(thread)),
+        options?.cwd,
+      );
       return threads.slice(0, limit).map((thread) => {
         const threadId = typeof thread.id === "string" ? thread.id : "";
         const cwd = typeof thread.cwd === "string" ? thread.cwd : process.cwd();

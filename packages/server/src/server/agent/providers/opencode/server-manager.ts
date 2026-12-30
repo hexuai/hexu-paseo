@@ -586,7 +586,9 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
 
       serverProcess.on("error", (error) => {
         const headline = error instanceof Error ? error.message : String(error);
-        failStartup(new Error(buildStartupErrorMessage(headline)));
+        const err = new Error(buildStartupErrorMessage(headline));
+        resolveProcessExit(err);
+        failStartup(err);
       });
 
       serverProcess.on("exit", (code, signal) => {

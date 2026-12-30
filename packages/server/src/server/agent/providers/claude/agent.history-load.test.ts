@@ -103,6 +103,39 @@ describe("ClaudeAgentSession persisted history load", () => {
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
+  test("drops history nobody replayed after a resume and reads it again on demand", async () => {
+    const write = (text: string) => {
+      mkdirSync(path.dirname(transcriptPath()), { recursive: true });
+      const user = { type: "user", uuid: "prompt", message: { content: "Question" } };
+      const reply = { type: "assistant", uuid: "reply", message: { content: text } };
+      writeFileSync(transcriptPath(), `${JSON.stringify(user)}\n${JSON.stringify(reply)}\n`);
+    };
+    const replay = async (session: AgentSession) => {
+      const texts: string[] = [];
+      for await (const event of session.streamHistory()) {
+        if (event.type === "timeline" && "text" in event.item) texts.push(event.item.text);
+      }
+      return texts;
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      write("As resumed");
+      const kept = await resume();
+      const released = await resume();
+      write("On disk later");
+      vi.advanceTimersByTime(59_000);
+      expect(await replay(kept)).toEqual(["Question", "As resumed"]);
+      vi.advanceTimersByTime(1_000);
+      expect(await replay(released)).toEqual(["Question", "On disk later"]);
+      vi.advanceTimersByTime(60_000);
+      expect(await replay(released)).toEqual([]);
+      await kept.close();
+      await released.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("replays the chosen answer as readable text in a completed Claude question", async () => {
     const question =
       "We are choosing a rollout plan for a sample project with three possible launch environments and a tight review schedule. Which environment should receive the first rollout before we invite the rest of the team?";

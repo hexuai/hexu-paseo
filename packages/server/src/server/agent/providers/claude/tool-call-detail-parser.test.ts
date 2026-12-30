@@ -750,4 +750,122 @@ describe("deriveClaudeToolDetail", () => {
       },
     );
   });
+
+  describe("internal subagent tool details", () => {
+    test("maps Task and Agent calls to sub_agent detail with type, description, and child id", () => {
+      expect(
+        deriveClaudeToolDetail({
+          name: "Agent",
+          input: {
+            subagent_type: "Explore",
+            name: "schema-scout",
+            description: "Inspect database migrations",
+            run_in_background: true,
+          },
+          output: "Launched agentId: agent-99ab",
+          toolUseResult: undefined,
+        }),
+      ).toEqual({
+        type: "sub_agent",
+        subAgentType: "schema-scout",
+        description: "Inspect database migrations",
+        childSessionId: "agent-99ab",
+        log: "",
+        actions: [],
+      });
+
+      expect(
+        deriveClaudeToolDetail({
+          name: "Task",
+          input: {
+            subagent_type: "general-purpose",
+            prompt: "Audit unit tests",
+            resume: "agent-prev-1",
+          },
+          output: null,
+          toolUseResult: undefined,
+        }),
+      ).toEqual({
+        type: "sub_agent",
+        subAgentType: "general-purpose",
+        description: "Audit unit tests",
+        childSessionId: "agent-prev-1",
+        log: "",
+        actions: [],
+      });
+    });
+
+    test("maps SendMessage, TeamCreate, TaskOutput, AgentOutput, and TaskStop to bot plain_text", () => {
+      expect(
+        deriveClaudeToolDetail({
+          name: "SendMessage",
+          input: { to: "agent-99ab", summary: "Follow up", message: "Check indexes too" },
+          output: null,
+          toolUseResult: undefined,
+        }),
+      ).toEqual({
+        type: "plain_text",
+        icon: "bot",
+        label: "To agent-99ab",
+        text: "Follow up\n\nCheck indexes too",
+      });
+
+      expect(
+        deriveClaudeToolDetail({
+          name: "TeamCreate",
+          input: { team_name: "audit-team", description: "Parallel code review" },
+          output: null,
+          toolUseResult: undefined,
+        }),
+      ).toEqual({
+        type: "plain_text",
+        icon: "bot",
+        label: "audit-team",
+        text: "Parallel code review",
+      });
+
+      expect(
+        deriveClaudeToolDetail({
+          name: "AgentOutput",
+          input: { agent_id: "agent-99ab" },
+          output: "All checks passed",
+          toolUseResult: undefined,
+        }),
+      ).toEqual({
+        type: "plain_text",
+        icon: "bot",
+        label: "Output agent-99ab",
+        text: "All checks passed",
+      });
+
+      expect(
+        deriveClaudeToolDetail({
+          name: "TaskStop",
+          input: { task_id: "agent-99ab" },
+          output: "Stopped",
+          toolUseResult: undefined,
+        }),
+      ).toEqual({
+        type: "plain_text",
+        icon: "bot",
+        label: "Stop agent-99ab",
+        text: "Stopped",
+      });
+    });
+
+    test("leaves Paseo MCP create_agent as unknown instead of internal subagent", () => {
+      expect(
+        deriveClaudeToolDetail({
+          name: "mcp__paseo__create_agent",
+          input: { prompt: "Spawn Paseo agent", provider: "claude" },
+          output: null,
+          toolUseResult: undefined,
+        }),
+      ).toEqual({
+        type: "unknown",
+        input: { prompt: "Spawn Paseo agent", provider: "claude" },
+        output: null,
+      });
+    });
+  });
 });

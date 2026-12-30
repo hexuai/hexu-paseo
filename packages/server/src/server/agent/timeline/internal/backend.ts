@@ -276,6 +276,11 @@ export interface AgentTimelineBackend {
     metrics: AgentMetric[],
     options?: { turnId?: string },
   ): MaybePromise<ProjectedTimelineRow | null>;
+  /** Lists active `tool_call` rows whose status is still `"running"`. */
+  listRunningToolCalls(
+    scope: TimelineScope,
+    options?: { turnId?: string },
+  ): MaybePromise<ProjectedTimelineRow[]>;
   findSubmittedPrompt(
     scope: TimelineScope,
     clientMessageId: string,

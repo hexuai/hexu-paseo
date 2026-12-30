@@ -238,6 +238,12 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
       return this.inner.stampTurnMetrics(scope, metrics, options);
     });
   }
+  listRunningToolCalls(
+    scope: TimelineScope,
+    options?: { turnId?: string },
+  ): Promise<ProjectedTimelineRow[]> {
+    return this.defer(() => this.inner.listRunningToolCalls(scope, options));
+  }
   findSubmittedPrompt(
     scope: TimelineScope,
     clientMessageId: string,
