@@ -299,6 +299,7 @@ import {
   DaemonSession,
   type DaemonPasswordChangeOutcome,
   type DaemonRuntimeConfig,
+  type DaemonSessionOptions,
 } from "./session/daemon/daemon-session.js";
 import type { DaemonWebSocketRuntimeDiagnosticSnapshot } from "./session/daemon/diagnostics.js";
 import type { HubRelationshipManagement } from "./hub/relationship-controller.js";
@@ -931,6 +932,7 @@ export interface SessionOptions {
     password: string | null;
     currentPassword?: string;
   }) => Promise<DaemonPasswordChangeOutcome>;
+  compactDatabase?: DaemonSessionOptions["compactDatabase"];
 }
 
 export type SessionLifecycleIntent =
@@ -1745,6 +1747,7 @@ export class Session {
       getPermissions: () => this.getPermissions(),
       hubRelationships: options.hubRelationships,
       reloadConfig: () => daemonConfigStore.reload(),
+      compactDatabase: options.compactDatabase,
     });
     this.hubExecutionController = options.hubExecutionAgents
       ? new HubExecutionController({
@@ -4547,6 +4550,8 @@ export class Session {
         return this.daemonSession.handleGetPairingOfferRequest(msg);
       case "daemon.config.reload.request":
         return this.daemonSession.handleConfigReloadRequest(msg);
+      case "daemon.database.compact.request":
+        return this.daemonSession.handleDatabaseCompactRequest(msg);
       case "daemon.auth.password.set.request":
         return this.daemonSession.handleSetPasswordRequest(msg);
       case "hub.management.daemon.connect.request":
