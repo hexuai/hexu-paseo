@@ -36,6 +36,7 @@ export class OutputFileStream extends Readable {
   private partial: Buffer[] = [];
   private wanted = false;
   private finishing = false;
+  private detached = false;
   private pulling = false;
   private pullAgain = false;
 
@@ -52,8 +53,19 @@ export class OutputFileStream extends Readable {
 
   /** The writer is gone: end the stream once what it wrote has been read. */
   finish(): void {
+    if (this.detached) return;
     this.finishing = true;
     this.pull();
+  }
+
+  /** Stops watching and closes the daemon's file handle silently for graceful handover. */
+  detach(): void {
+    if (this.detached) return;
+    this.detached = true;
+    this.wanted = false;
+    clearInterval(this.poll);
+    this.watcher?.close();
+    void closeAll([this.handle]);
   }
 
   setRefed(refed: boolean): void {
@@ -67,6 +79,7 @@ export class OutputFileStream extends Readable {
   }
 
   override _read(): void {
+    if (this.detached) return;
     this.wanted = true;
     this.pull();
   }
@@ -89,6 +102,7 @@ export class OutputFileStream extends Readable {
   }
 
   private pull(): void {
+    if (this.detached) return;
     if (this.pulling) {
       this.pullAgain = true;
       return;
@@ -96,11 +110,11 @@ export class OutputFileStream extends Readable {
     this.pulling = true;
     this.readAvailable()
       .catch((error: unknown) => {
-        if (!this.destroyed) this.destroy(error as Error);
+        if (!this.detached && !this.destroyed) this.destroy(error as Error);
       })
       .finally(() => {
         this.pulling = false;
-        if (this.pullAgain) {
+        if (this.pullAgain && !this.detached) {
           this.pullAgain = false;
           this.pull();
         }
@@ -109,7 +123,7 @@ export class OutputFileStream extends Readable {
 
   private async readAvailable(): Promise<void> {
     const chunk = Buffer.allocUnsafe(READ_BYTES);
-    while (this.wanted && !this.destroyed) {
+    while (this.wanted && !this.destroyed && !this.detached) {
       if (this.boundary && this.lineEnd >= this.boundary.offset) {
         this.wanted = this.push(this.takeBoundary());
         continue;
@@ -117,7 +131,7 @@ export class OutputFileStream extends Readable {
       // Read once more after the writer is gone: an earlier read can have missed its last bytes.
       const { finishing } = this;
       const { bytesRead } = await this.handle.read(chunk, 0, READ_BYTES, this.position);
-      if (this.destroyed) return;
+      if (this.destroyed || this.detached) return;
       if (bytesRead === 0) {
         if (finishing) this.end();
         return;

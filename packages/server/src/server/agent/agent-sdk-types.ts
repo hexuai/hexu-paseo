@@ -590,10 +590,20 @@ export interface ProviderUsageEnvironment {
   launch?: Pick<import("@getpaseo/plugin/server/provider").ProviderLaunch, "command" | "args">;
 }
 
+export interface AgentClientShutdownOptions {
+  /** Shared server PIDs (such as OpenCode) that must stay running for graceful daemon handover. */
+  keepServerPids?: ReadonlySet<number>;
+}
+
 export interface AgentSession {
   /** Persist the session's current handle immediately after an interactive resume. */
   readonly persistenceUpdatedOnResume?: boolean;
   usageSession?(): AgentUsageSession | null;
+  /**
+   * Detaches local daemon streams/timers for graceful daemon handover without terminating the
+   * underlying provider process or removing surviving process files.
+   */
+  detachForHandover?(): void;
   readonly provider: AgentProvider;
   readonly id: string | null;
   readonly capabilities: AgentCapabilityFlags;
@@ -924,7 +934,7 @@ export interface AgentClient {
    * processes, sockets, cached subprocesses, etc.). Called when the daemon
    * shuts down. Must be idempotent.
    */
-  shutdown?(): Promise<void>;
+  shutdown?(options?: AgentClientShutdownOptions): Promise<void>;
   /**
    * This client was replaced by one built from newer configuration. Release what it holds once no
    * session runs on it. Unlike `shutdown`, it never ends a session or anything other clients share.

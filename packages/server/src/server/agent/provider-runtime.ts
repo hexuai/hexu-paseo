@@ -15,7 +15,7 @@ import type { PaseoToolCatalog } from "./tools/types.js";
 export interface AgentProviderRuntime {
   snapshotManager: ProviderSnapshotManager;
   setPaseoToolCatalogFactory(factory: (() => Pick<PaseoToolCatalog, "tools">) | null): void;
-  shutdown(): Promise<void>;
+  shutdown(options?: { keepServerPids?: ReadonlySet<number> }): Promise<void>;
 }
 
 interface CreateAgentProviderRuntimeOptions {
@@ -51,8 +51,8 @@ export async function createAgentProviderRuntime(
     return {
       snapshotManager,
       setPaseoToolCatalogFactory: (factory) => bridge.setManifestCatalogFactory(factory),
-      shutdown: () => {
-        shutdownPromise ??= shutdownProviderRuntime(snapshotManager, bridge);
+      shutdown: (shutdownOptions) => {
+        shutdownPromise ??= shutdownProviderRuntime(snapshotManager, bridge, shutdownOptions);
         return shutdownPromise;
       },
     };
@@ -65,9 +65,10 @@ export async function createAgentProviderRuntime(
 async function shutdownProviderRuntime(
   snapshotManager: ProviderSnapshotManager,
   bridge: OpenCodeBridge,
+  options?: { keepServerPids?: ReadonlySet<number> },
 ): Promise<void> {
   try {
-    await snapshotManager.shutdown();
+    await snapshotManager.shutdown(options);
   } finally {
     await bridge.close();
   }
