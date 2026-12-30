@@ -43,7 +43,7 @@ const BASE_CAPABILITIES = {
 class FakeSession implements AgentSession {
   readonly id: string;
   readonly provider: AgentProvider;
-  readonly capabilities = BASE_CAPABILITIES;
+  readonly capabilities: typeof BASE_CAPABILITIES & { supportsImages?: boolean };
   readonly receivedPrompts: Array<{ prompt: AgentPromptInput; options?: AgentRunOptions }> = [];
   readonly fileRewindCalls: string[] = [];
   interruptCalls = 0;
@@ -66,6 +66,7 @@ class FakeSession implements AgentSession {
     id: string;
     provider: AgentProvider;
     initialPersistence: AgentPersistenceHandle | null;
+    capabilities?: typeof BASE_CAPABILITIES & { supportsImages?: boolean };
     persistAfterFirstTurn?: boolean;
     echoBeforeStartResolves?: boolean;
     onStartTurn?: (
@@ -79,6 +80,7 @@ class FakeSession implements AgentSession {
   }) {
     this.id = params.id;
     this.provider = params.provider;
+    this.capabilities = params.capabilities ?? BASE_CAPABILITIES;
     this.persistence = params.initialPersistence;
     this.persistAfterFirstTurn = params.persistAfterFirstTurn ?? false;
     this.echoBeforeStartResolves = params.echoBeforeStartResolves ?? false;
@@ -202,7 +204,7 @@ class FakeSession implements AgentSession {
 }
 
 class FakeClient implements AgentClient {
-  readonly capabilities = BASE_CAPABILITIES;
+  readonly capabilities: typeof BASE_CAPABILITIES & { supportsImages?: boolean };
   readonly createdSessions: FakeSession[] = [];
   resumeCalls = 0;
   available = true;
@@ -221,7 +223,12 @@ class FakeClient implements AgentClient {
   ) => Promise<void> | void;
   onClose?: () => Promise<void> | void;
 
-  constructor(readonly provider: AgentProvider) {}
+  constructor(
+    readonly provider: AgentProvider,
+    capabilities?: Partial<typeof BASE_CAPABILITIES & { supportsImages?: boolean }>,
+  ) {
+    this.capabilities = { ...BASE_CAPABILITIES, ...capabilities };
+  }
 
   async isAvailable(): Promise<boolean> {
     return this.available;
@@ -237,6 +244,7 @@ class FakeClient implements AgentClient {
     const session = new FakeSession({
       id,
       provider: this.provider,
+      capabilities: this.capabilities,
       initialPersistence: this.initialPersistenceNull
         ? null
         : { provider: this.provider, sessionId: id },
@@ -285,6 +293,8 @@ function createHarness() {
   const timeline = createStoredAgentTimeline(db);
   const storage = new AgentStorage(dir, logger);
   const claude = new FakeClient("claude");
+  const claudeCloud = new FakeClient("claude-cloud", { supportsImages: false });
+  const grokCloud = new FakeClient("grok-cloud", { supportsImages: true });
   const codex = new FakeClient("codex");
   const pi = new FakeClient("pi");
   const definitions = buildProviderRegistry(logger);
@@ -296,9 +306,11 @@ function createHarness() {
       logger,
       registry: storage,
       timeline,
-      clients: { claude, codex, pi },
+      clients: { claude, "claude-cloud": claudeCloud, "grok-cloud": grokCloud, codex, pi },
       providerDefinitions: {
         claude: definitions.claude,
+        "claude-cloud": { ...definitions.claude, id: "claude-cloud", label: "Claude Code Cloud" },
+        "grok-cloud": { ...definitions.claude, id: "grok-cloud", label: "Grok Build Cloud" },
         codex: definitions.codex,
         pi: definitions.pi,
       },
@@ -316,7 +328,20 @@ function createHarness() {
     await manager.flush().catch(() => undefined);
     await timeline.close().catch(() => undefined);
   });
-  return { cwd, logger, timeline, storage, claude, codex, pi, manager, openManager, hooks };
+  return {
+    cwd,
+    logger,
+    timeline,
+    storage,
+    claude,
+    claudeCloud,
+    grokCloud,
+    codex,
+    pi,
+    manager,
+    openManager,
+    hooks,
+  };
 }
 
 async function runAndWaitIdle(
@@ -1040,5 +1065,93 @@ describe("AgentManager provider switching", () => {
 
     expect(deliveredPrompts(codex)).toEqual([]);
     expect(deliveredPrompts(pi)).toEqual(["Hello"]);
+  });
+
+  it("rejects incompatible local-to-cloud prompt atomically before closing the local session, then migrates local -> cloud -> local with branch metadata", async () => {
+    const { cwd, manager, timeline, claude, claudeCloud } = createHarness();
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+    await runAndWaitIdle(manager, created.id, "Local context", "msg-local-1");
+
+    // Pre-commit validation rejects images on a cloud provider without prompt.image support.
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "claude-cloud",
+        prompt: [
+          { type: "text", text: "Look at this" },
+          { type: "image", data: "AA==", mimeType: "image/png" },
+        ],
+      }),
+    ).rejects.toThrow(/image attachments/i);
+    // Pre-commit validation rejects local uploaded_file attachments on cloud providers.
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "claude-cloud",
+        prompt: [
+          { type: "text", text: "Read this" },
+          { type: "uploaded_file", path: "/tmp/a.txt", fileName: "a.txt", sizeBytes: 4 },
+        ],
+      }),
+    ).rejects.toThrow(/cloud agent can't read it/i);
+    // Pre-commit validation rejects turn-1 images on grok-cloud even though follow-ups allow them.
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "grok-cloud",
+        prompt: [
+          { type: "text", text: "Look at this" },
+          { type: "image", data: "AA==", mimeType: "image/png" },
+        ],
+      }),
+    ).rejects.toThrow(/only after the first message/i);
+    // Pre-commit validation rejects oversized first prompts on argv-based cloud CLIs.
+    await expect(
+      manager.switchAgentProvider(created.id, {
+        toProvider: "claude-cloud",
+        prompt: "a".repeat(120_001),
+      }),
+    ).rejects.toThrow(/120 KB at most/i);
+
+    // Local session stayed live and untouched; zero switch marker written.
+    expect(manager.getAgent(created.id)?.provider).toBe("claude");
+    expect(claude.createdSessions[0]!.closed).toBe(false);
+    expect((await timeline.describe({ agentId: created.id }))?.activeSegmentStartSeq).toBe(0);
+    expect(claudeCloud.createdSessions.every((session) => session.closed)).toBe(true);
+
+    // Now migrate local -> cloud atomically.
+    const onCloud = await manager.switchAgentProvider(created.id, { toProvider: "claude-cloud" });
+    expect(onCloud.provider).toBe("claude-cloud");
+    await runAndWaitIdle(manager, created.id, "Continue in cloud", "msg-cloud-1");
+    const cloudDelivered = deliveredPrompts(claudeCloud).at(-1)!;
+    expect(cloudDelivered).toContain("Local context");
+    expect(cloudDelivered).toContain("Migrated from a local checkout to a cloud sandbox");
+
+    // Cloud session reports its URL and pushed branch via session_metrics_updated.
+    claudeCloud.createdSessions.at(-1)!.emit({
+      type: "session_metrics_updated",
+      provider: "claude-cloud",
+      metrics: [
+        { label: "Cloud session", value: "https://claude.ai/code/session_42" },
+        { label: "Branch", value: "claude/fix-42" },
+      ],
+    });
+    await manager.flush();
+
+    // If local target creation fails, the cloud session stays live and untouched.
+    claude.failNextCreate = new Error("local claude unavailable");
+    await expect(
+      manager.switchAgentProvider(created.id, { toProvider: "claude" }),
+    ).rejects.toThrow("local claude unavailable");
+    expect(manager.getAgent(created.id)?.provider).toBe("claude-cloud");
+    expect(claudeCloud.createdSessions.at(-1)!.closed).toBe(false);
+
+    // Migrate cloud -> local atomically and verify the local agent receives the cloud branch & URL.
+    const backLocal = await manager.switchAgentProvider(created.id, { toProvider: "claude" });
+    expect(backLocal.provider).toBe("claude");
+    expect(claudeCloud.createdSessions.at(-1)!.closed).toBe(true);
+    await runAndWaitIdle(manager, created.id, "Continue locally", "msg-local-2");
+    const localDelivered = deliveredPrompts(claude).at(-1)!;
+    expect(localDelivered).toContain("Continue in cloud");
+    expect(localDelivered).toContain("Cloud session: https://claude.ai/code/session_42");
+    expect(localDelivered).toContain("Cloud branch: claude/fix-42");
+    expect(localDelivered).toContain("Fetch and inspect remote branch claude/fix-42");
   });
 });

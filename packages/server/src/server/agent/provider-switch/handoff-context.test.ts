@@ -173,4 +173,41 @@ describe("buildProviderSwitchHandoff", () => {
     expect(renderProviderPromptText(combined)).toContain("<chat-history-summary>");
     expect(renderProviderPromptText(combined)).toContain("Continue here");
   });
+
+  it("adds local/cloud environment notes and cloud branch metadata in handoff headers", () => {
+    const sampleRows = [row(1, { type: "user_message", text: "Fix tests" })];
+    const toCloud = buildProviderSwitchHandoff({
+      rows: sampleRows,
+      hasOlder: false,
+      fromProvider: "claude",
+      toProvider: "claude-cloud",
+      cwd: "/repo",
+      localGit: {
+        branch: "feat/auth",
+        dirtyCount: 2,
+        sampleDirtyFiles: ["src/a.ts", "src/b.ts"],
+        unpushedCommits: 1,
+      },
+    });
+    expect(toCloud.attachment?.text).toContain("Local branch: feat/auth");
+    expect(toCloud.attachment?.text).toContain("2 uncommitted file(s): src/a.ts, src/b.ts");
+    expect(toCloud.attachment?.text).toContain("1 unpushed commit(s)");
+    expect(toCloud.attachment?.text).toContain("Migrated from a local checkout to a cloud sandbox");
+
+    const toLocal = buildProviderSwitchHandoff({
+      rows: sampleRows,
+      hasOlder: false,
+      fromProvider: "claude-cloud",
+      toProvider: "claude",
+      cwd: "/repo",
+      sourceMetrics: [
+        { label: "Account", value: "Work" },
+        { label: "Cloud session", value: "https://claude.ai/code/session_123" },
+        { label: "Branch", value: "claude/fix-tests" },
+      ],
+    });
+    expect(toLocal.attachment?.text).toContain("Cloud session: https://claude.ai/code/session_123");
+    expect(toLocal.attachment?.text).toContain("Cloud branch: claude/fix-tests");
+    expect(toLocal.attachment?.text).toContain("Fetch and inspect remote branch claude/fix-tests");
+  });
 });

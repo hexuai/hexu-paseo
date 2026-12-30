@@ -38,6 +38,7 @@ export async function switchProviderAndSend(
       caller: input.caller,
       interruptRunning: !idleOnly,
       clearPendingPermissions: !idleOnly,
+      prompt: send.prompt,
     });
   } catch (error) {
     if (!(error instanceof AgentAlreadyOnProviderError)) throw error;
