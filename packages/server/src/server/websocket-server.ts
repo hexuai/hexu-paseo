@@ -4553,6 +4553,8 @@ export class VoiceAssistantWebSocketServer {
         "terminal-size-ownership": true,
         // COMPAT(terminalPaletteOwnership): added in v0.18.0, remove gate after 2027-06-01.
         "terminal-palette-ownership": true,
+        // COMPAT(terminalStreamResume): added in v0.23.0-tp, supports byte-offset stream resume.
+        terminalStreamResume: true,
         // COMPAT(terminalGraphemeWidths): added in v0.15.0, remove gate after 2027-05-01.
         "terminal-grapheme-widths": true,
         workspaceTerminals: true,

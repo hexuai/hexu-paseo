@@ -4222,6 +4222,13 @@ export const SubscribeTerminalRequestSchema = z.object({
         .optional(),
     })
     .optional(),
+  // COMPAT(terminalStreamResume): added in v0.23.0-tp; older daemons ignore this field.
+  resume: z
+    .object({
+      streamEpoch: z.string().min(1),
+      offset: z.number().int().nonnegative(),
+    })
+    .optional(),
 });
 
 export const UnsubscribeTerminalRequestSchema = z.object({
@@ -5143,6 +5150,8 @@ export const ServerInfoStatusPayloadSchema = z
         "terminal-size-ownership": z.boolean().optional(),
         // COMPAT(terminalPaletteOwnership): added in v0.18.0, remove gate after 2027-06-01.
         "terminal-palette-ownership": z.boolean().optional(),
+        // COMPAT(terminalStreamResume): added in v0.23.0-tp, supports byte-offset stream resume.
+        terminalStreamResume: z.boolean().optional(),
         // COMPAT(discoveryQuery): added in v0.20.x, remove gate after 2027-06-06.
         discoveryQuery: z.boolean().optional(),
         // COMPAT(terminalGraphemeWidths): added in v0.15.0, remove gate after 2027-05-01.
@@ -9003,6 +9012,9 @@ export const SubscribeTerminalResponseSchema = z.object({
       subscriptionId: z.string().optional(),
       error: z.null(),
       requestId: z.string(),
+      resumed: z.boolean().optional(),
+      streamEpoch: z.string().optional(),
+      streamOffset: z.number().int().nonnegative().optional(),
     }),
     z.object({
       terminalId: z.string(),

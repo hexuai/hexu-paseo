@@ -44,6 +44,11 @@ import { TerminalActivityTracker } from "./activity/terminal-activity-tracker.js
 import { resolveDefaultTerminalShell } from "./default-terminal-shell.js";
 import type { TerminalActivity, TerminalActivityState } from "@getpaseo/protocol/terminal-activity";
 import { resolveTerminalPalette } from "./terminal-palette.js";
+import {
+  TerminalOutputRing,
+  type TerminalStreamCursor,
+  type TerminalStreamDelta,
+} from "./terminal-output-ring.js";
 
 const require = createRequire(import.meta.url);
 let nodePtySpawnHelperChecked = false;
@@ -80,7 +85,14 @@ export type ClientMessage =
   | { type: "palette"; defaultColors: TerminalDefaultColors };
 
 export type ServerMessage =
-  | { type: "output"; data: string; revision?: number }
+  | {
+      type: "output";
+      data: string;
+      revision?: number;
+      streamEpoch?: string;
+      startOffset?: number;
+      endOffset?: number;
+    }
   | { type: "snapshotReady"; revision?: number; replayPreamble?: string }
   | { type: "titleChange"; title?: string };
 
@@ -104,6 +116,9 @@ export interface TerminalSession {
   onActivityChange(listener: (transition: TerminalActivityTransition) => void): () => void;
   getSize(): { rows: number; cols: number };
   getDefaultColors?(): TerminalDefaultColors | undefined;
+  getStreamCursor?(): TerminalStreamCursor;
+  offsetAtRevision?(revision: number): number;
+  readStreamSince?(epoch: string, offset: number): TerminalStreamDelta | null;
   hasOutput(): boolean;
   getReplayPreamble(): string;
   getTitle(): string | undefined;
@@ -759,6 +774,7 @@ export async function createTerminal(
 
   const id = options.id ?? createTerminalId();
   let activeDefaultColors: TerminalDefaultColors | undefined = defaultColors;
+  const outputRing = new TerminalOutputRing();
   const listeners = new Set<(msg: ServerMessage) => void>();
   const exitListeners = new Set<(info: TerminalExitInfo) => void>();
   const commandFinishedListeners = new Set<(info: TerminalCommandFinishedInfo) => void>();
@@ -992,8 +1008,16 @@ export async function createTerminal(
       // Commit protocol modes with the parsed bytes, so a replay cut cannot
       // combine an older screen with modes from queued future output.
       stateRevision += 1;
+      const span = outputRing.append(data, stateRevision);
       for (const listener of listeners) {
-        listener({ type: "output", data, revision: stateRevision });
+        listener({
+          type: "output",
+          data,
+          revision: stateRevision,
+          streamEpoch: span.epoch,
+          startOffset: span.startOffset,
+          endOffset: span.endOffset,
+        });
       }
     });
   }
@@ -1375,6 +1399,9 @@ export async function createTerminal(
     onActivityChange,
     getSize,
     getDefaultColors: () => activeDefaultColors,
+    getStreamCursor: () => outputRing.getCursor(),
+    offsetAtRevision: (revision: number) => outputRing.offsetAtRevision(revision),
+    readStreamSince: (epoch: string, offset: number) => outputRing.readSince(epoch, offset),
     serializeReplay,
     captureLines: (captureOptions) => terminal.captureLines(captureOptions),
     hasOutput: () => terminal.hasOutput(),

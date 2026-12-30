@@ -67,6 +67,11 @@ export function createTerminalRestoreDelivery(input: {
   slot: number;
   chunked: boolean;
   send(frame: Uint8Array): void;
+  getStreamMetadata?: (revision: number, replayPreamble: string) => {
+    streamEpoch?: string;
+    streamOffset?: number;
+    preambleBytes?: number;
+  };
 }): TerminalReplaySink {
   // COMPAT(terminalSingleRestore): added after v0.14.0; remove after 2027-04-30 when client floor supports chunked replay.
   const legacyChunks: Uint8Array[] = [];
@@ -89,10 +94,21 @@ export function createTerminalRestoreDelivery(input: {
     };
     let payload: string | Uint8Array | undefined;
     if (event.type === "begin") {
+      const streamMeta = input.getStreamMetadata?.(
+        event.metadata.revision,
+        event.metadata.replayPreamble,
+      );
       const begin = {
         rows: event.metadata.rows,
         cols: event.metadata.cols,
         retainedHistoryLines: event.metadata.retainedHistoryLines,
+        ...(streamMeta?.streamEpoch !== undefined ? { streamEpoch: streamMeta.streamEpoch } : {}),
+        ...(streamMeta?.streamOffset !== undefined
+          ? { streamOffset: streamMeta.streamOffset }
+          : {}),
+        ...(streamMeta?.preambleBytes !== undefined && streamMeta.preambleBytes > 0
+          ? { preambleBytes: streamMeta.preambleBytes }
+          : {}),
       } satisfies z.infer<typeof TerminalReplayMetadataSchema>;
       payload = JSON.stringify(begin);
     }
