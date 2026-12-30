@@ -1733,8 +1733,7 @@ function isAssistantStreamInterruptionItem(item: StreamItem | undefined): boolea
   if (!item) return false;
   if (item.kind === "notification" || item.kind === "plugin") return true;
   return (
-    item.kind === "tool_call" &&
-    item.payload.source === "agent" &&
+    isAgentToolCallItem(item) &&
     DELIVERED_PROMPT_CALL_PREFIXES.some((prefix) => item.payload.data.callId.startsWith(prefix))
   );
 }
