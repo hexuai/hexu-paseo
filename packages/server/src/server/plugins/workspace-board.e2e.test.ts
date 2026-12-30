@@ -28,6 +28,8 @@ test("workspace boards share a live feed with agents and wake only mentioned tea
   try {
     await client.connect();
     expect(client.getLastServerInfoMessage()?.features?.workspaceBoard).toBe(true);
+    expect(client.getLastServerInfoMessage()?.features?.workspaceBoardPins).toBe(true);
+    expect(client.getLastServerInfoMessage()?.features?.workspaceBoardThreads).toBe(true);
     await expect
       .poll(
         async () => (await client.getPluginLogs("workspace-board")).map(({ message }) => message),
@@ -119,6 +121,39 @@ test("workspace boards share a live feed with agents and wake only mentioned tea
       post: { recipients: expect.arrayContaining([worker.id, first.id, second.id]) },
     });
     await expect.poll(() => prompts, { timeout: 10_000 }).toHaveLength(6);
+
+    // Threads and pins work via both RPC and agent tools.
+    const reply = await client.invokePluginRpc("workspace-board", "post", {
+      workspaceId,
+      text: "Thread reply from owner",
+      parentId: 1,
+    });
+    expect(reply).toMatchObject({ post: { parentId: 1, text: "Thread reply from owner" } });
+    const agentReply = await worker.call("post_workspace_board", {
+      text: "Nested reply flattens to root",
+      parentId: (reply as { post: { id: number } }).post.id,
+    });
+    expect(agentReply.structuredContent).toMatchObject({
+      post: { parentId: 1, text: "Nested reply flattens to root" },
+    });
+    const threadView = await lead.call("read_workspace_board", { parentId: 1 });
+    expect(threadView.structuredContent?.posts).toHaveLength(3);
+
+    const pinned = await client.invokePluginRpc("workspace-board", "pin", {
+      workspaceId,
+      postId: 1,
+      pinned: true,
+    });
+    expect(pinned).toEqual({ pinnedIds: [1] });
+    const pinnedByAgent = await lead.call("pin_workspace_board", { postId: 2, pinned: true });
+    expect(pinnedByAgent.structuredContent).toEqual({ pinnedIds: [2, 1] });
+    const unpinned = await client.invokePluginRpc("workspace-board", "pin", {
+      workspaceId,
+      postId: 2,
+      pinned: false,
+    });
+    expect(unpinned).toEqual({ pinnedIds: [1] });
+
     await subscription.release();
   } finally {
     await client.close();
