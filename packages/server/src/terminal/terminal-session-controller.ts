@@ -77,6 +77,8 @@ interface ActiveTerminalStream {
   retrySnapshotErrors: boolean;
   // Readiness is independent of revision: reconnect adoption has no revision.
   snapshotReady: boolean;
+  ignoreInitialSnapshotReady: boolean;
+  resumedThroughOffset: number | null;
   restore?: TerminalRestoreOptions;
   bufferedOutputs: BufferedTerminalOutput[];
   bufferedOutputBytes: number;
@@ -797,9 +799,15 @@ export class TerminalSessionController {
       });
     }
 
+    const resumeDelta =
+      msg.resume && session.readStreamSince
+        ? session.readStreamSince(msg.resume.streamEpoch, msg.resume.offset)
+        : null;
+
     const slot = this.bindActiveStream(session, owner, {
       restore: msg.restore,
       retrySnapshotErrors: !ownership.isModern(owner.source),
+      resumedThroughOffset: resumeDelta ? resumeDelta.endOffset : null,
     });
     if (slot === null) {
       await owner.release();
@@ -821,6 +829,7 @@ export class TerminalSessionController {
       return;
     }
 
+    const cursor = session.getStreamCursor?.();
     this.emit({
       type: "subscribe_terminal_response",
       payload: {
@@ -829,11 +838,24 @@ export class TerminalSessionController {
         subscriptionId: owner.responseId,
         error: null,
         requestId: msg.requestId,
+        ...(msg.resume ? { resumed: resumeDelta !== null } : {}),
+        ...(resumeDelta
+          ? { streamEpoch: resumeDelta.epoch, streamOffset: resumeDelta.startOffset }
+          : cursor
+            ? { streamEpoch: cursor.epoch }
+            : {}),
       },
     });
 
     stream = this.activeStreams.get(slot);
-    if (stream) void this.trySendSnapshot(stream);
+    if (!stream) {
+      return;
+    }
+    if (resumeDelta) {
+      this.emitResumeDelta(stream, resumeDelta.chunks);
+    } else {
+      void this.trySendSnapshot(stream);
+    }
   }
 
   private handleTerminalInput(msg: TerminalInput, source: object): void {
@@ -947,10 +969,39 @@ export class TerminalSessionController {
     }
   }
 
+  private emitResumeDelta(activeStream: ActiveTerminalStream, chunks: readonly Uint8Array[]): void {
+    for (const chunk of chunks) {
+      if (this.activeStreams.get(activeStream.slot) !== activeStream) {
+        return;
+      }
+      if (chunk.byteLength === 0) {
+        continue;
+      }
+      for (let offset = 0; offset < chunk.byteLength; offset += MAX_TERMINAL_OUTPUT_FRAME_BYTES) {
+        const slice = chunk.subarray(
+          offset,
+          Math.min(chunk.byteLength, offset + MAX_TERMINAL_OUTPUT_FRAME_BYTES),
+        );
+        activeStream.owner.emitBinary(
+          encodeTerminalStreamFrame({
+            opcode: TerminalStreamOpcode.Output,
+            slot: activeStream.slot,
+            payload: slice,
+          }),
+        );
+      }
+    }
+    activeStream.outputCoalescer.markFlushed();
+  }
+
   private bindActiveStream(
     terminal: TerminalSession,
     owner: OwnedSubscription,
-    options: { restore?: TerminalRestoreOptions; retrySnapshotErrors: boolean },
+    options: {
+      restore?: TerminalRestoreOptions;
+      retrySnapshotErrors: boolean;
+      resumedThroughOffset?: number | null;
+    },
   ): number | null {
     if (!this.hasBinaryChannel()) {
       return null;
@@ -961,16 +1012,19 @@ export class TerminalSessionController {
       return null;
     }
 
+    const isResumed = options.resumedThroughOffset != null;
     const activeStream: ActiveTerminalStream = {
       terminalId: terminal.id,
       slot,
       owner,
       unsubscribe: () => {},
-      needsSnapshot: true,
+      needsSnapshot: !isResumed,
       snapshotInFlight: false,
       retrySnapshotErrors: options.retrySnapshotErrors,
       exiting: false,
-      snapshotReady: false,
+      snapshotReady: isResumed,
+      ignoreInitialSnapshotReady: isResumed,
+      resumedThroughOffset: options.resumedThroughOffset ?? null,
       restore: options?.restore,
       bufferedOutputs: [],
       bufferedOutputBytes: 0,
@@ -1023,6 +1077,11 @@ export class TerminalSessionController {
         return;
       }
       if (message.type === "snapshotReady") {
+        if (activeStream.ignoreInitialSnapshotReady) {
+          activeStream.ignoreInitialSnapshotReady = false;
+          return;
+        }
+        activeStream.resumedThroughOffset = null;
         activeStream.snapshotReady = true;
         activeStream.outputCoalescer.flush();
         activeStream.needsSnapshot = true;
@@ -1054,6 +1113,25 @@ export class TerminalSessionController {
           revision: message.revision,
         });
         return;
+      }
+      if (activeStream.resumedThroughOffset !== null && message.endOffset !== undefined) {
+        if (message.endOffset <= activeStream.resumedThroughOffset) {
+          return;
+        }
+        if (
+          message.startOffset !== undefined &&
+          message.startOffset < activeStream.resumedThroughOffset
+        ) {
+          const tail = Buffer.from(message.data, "utf8")
+            .subarray(activeStream.resumedThroughOffset - message.startOffset)
+            .toString("utf8");
+          activeStream.resumedThroughOffset = message.endOffset;
+          if (tail.length > 0) {
+            activeStream.outputCoalescer.handle(tail);
+          }
+          return;
+        }
+        activeStream.resumedThroughOffset = message.endOffset;
       }
       activeStream.outputCoalescer.handle(message.data);
     });
@@ -1162,11 +1240,24 @@ export class TerminalSessionController {
       return { shouldContinue: true, replay: null };
     }
 
+    const terminal = terminalManager.getTerminal(activeStream.terminalId);
     const deliver = createTerminalRestoreDelivery({
       slot: activeStream.slot,
       chunked,
       // Network delivery belongs to the bounded application transport, not the worker request.
       send: (frame) => activeStream.owner.emitBinary(frame),
+      getStreamMetadata: terminal?.getStreamCursor
+        ? (revision, replayPreamble) => {
+            const cursor = terminal.getStreamCursor!();
+            return {
+              streamEpoch: cursor.epoch,
+              streamOffset: terminal.offsetAtRevision
+                ? terminal.offsetAtRevision(revision)
+                : cursor.offset,
+              preambleBytes: Buffer.byteLength(replayPreamble, "utf8"),
+            };
+          }
+        : undefined,
     });
     const snapshot = await terminalManager.replayTerminal(
       activeStream.terminalId,

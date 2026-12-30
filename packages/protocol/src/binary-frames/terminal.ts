@@ -14,6 +14,9 @@ export const TerminalReplayMetadataSchema = z.object({
   rows: z.number().int().positive(),
   cols: z.number().int().positive(),
   retainedHistoryLines: z.number().int().nonnegative(),
+  streamEpoch: z.string().min(1).optional(),
+  streamOffset: z.number().int().nonnegative().optional(),
+  preambleBytes: z.number().int().nonnegative().optional(),
 });
 
 export const TerminalStreamResizeSchema = z.object({
