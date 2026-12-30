@@ -6,6 +6,7 @@ import { FileTransferOpcode, type FileTransferFrame } from "@getpaseo/protocol/b
 import { getErrorMessage } from "@getpaseo/protocol/error-utils";
 import type { UploadedFileAttachment, UploadedImage } from "@getpaseo/protocol/messages";
 import { createUploadId, uploadDirectory, uploadsRoot } from "../attachment-files.js";
+import { flushFile } from "../atomic-file.js";
 import type { FileUploadRequest, FileUploadResponse } from "../messages.js";
 
 export const MAX_UPLOADED_IMAGE_BYTES = 50 * 1024 * 1024;
@@ -89,6 +90,7 @@ export async function writeUploadedImage(input: {
   const path = join(directory, fileName);
   await mkdir(directory, { recursive: true });
   await writeFile(path, bytes);
+  await flushFile(path);
   return {
     type: "uploaded_file",
     role: "image",
@@ -248,6 +250,8 @@ export class FileUploadStore {
       );
     }
     await assertUploadedFileMatches(upload);
+    // The client drops its copy once this succeeds.
+    await flushFile(upload.path);
     upload.completed = true;
     return buildUploadResponse(upload, null);
   }

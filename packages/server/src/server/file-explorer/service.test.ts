@@ -4,6 +4,7 @@ import {
   link,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   readdir,
   realpath,
@@ -624,6 +625,20 @@ describe("file explorer service", () => {
         status: "error",
         error: "File or folder no longer exists",
       });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)("leaves nothing behind when a copy fails", async () => {
+    const root = await createTempDir("paseo-entry-duplicate-fail-");
+    try {
+      await mkdir(path.join(root, "docs"));
+      await writeFile(path.join(root, "docs", "a.md"), "a", "utf8");
+      await writeFile(path.join(root, "docs", "b.md"), "b", { mode: 0o000 });
+      const copy = await duplicateExplorerEntry({ root, relativePath: "docs" });
+      expect(copy.status).toBe("error");
+      expect(await readdir(root)).toEqual(["docs"]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

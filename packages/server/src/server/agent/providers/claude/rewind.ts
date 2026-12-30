@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { appendFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import type { Query, SessionStore, SessionStoreEntry } from "@anthropic-ai/claude-agent-sdk";
@@ -57,7 +57,14 @@ function projectFolderSessionStore(projectFolder: string): SessionStore {
     },
     async append({ sessionId }, entries) {
       const lines = entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
-      await appendFile(transcriptPath(sessionId), lines, "utf8");
+      // On disk before the agent's record names the fork instead of the original.
+      const transcript = await open(transcriptPath(sessionId), "a");
+      try {
+        await transcript.writeFile(lines, "utf8");
+        await transcript.sync();
+      } finally {
+        await transcript.close();
+      }
     },
   };
 }
@@ -159,10 +166,12 @@ export async function revertClaudeConversationAndFiles(input: {
   resolveMessageId?: (messageId: string) => string | Promise<string>;
   setSessionId: (sessionId: string) => void | Promise<void>;
 }): Promise<void> {
-  await revertClaudeFiles({
-    query: input.query,
-    messageId: input.messageId,
-    resolveMessageId: input.resolveMessageId,
+  await revertClaudeConversation({
+    ...input,
+    // The fork can fail and changes nothing yet, so the files are rewound only once it exists.
+    setSessionId: async (sessionId) => {
+      await revertClaudeFiles(input);
+      await input.setSessionId(sessionId);
+    },
   });
-  await revertClaudeConversation(input);
 }

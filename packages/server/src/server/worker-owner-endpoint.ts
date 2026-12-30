@@ -74,7 +74,7 @@ export async function publishWorkerOwnerEndpoint(
     startedAt: new Date().toISOString(),
     ...(bootId ? { bootId } : {}),
   };
-  await writePrivateFileAtomic(recordPath(paseoHome), JSON.stringify(record));
+  await writePrivateFileAtomic(recordPath(paseoHome), JSON.stringify(record), { flush: false });
   return async () => {
     const current = await readRecord(paseoHome);
     if (current?.pid !== record.pid || current.startedAt !== record.startedAt) return;

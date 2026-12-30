@@ -164,7 +164,10 @@
               // TODO: shared synchronous persistence supports startup identity plus Hub/plugin/push runtime writers; migrate those owners before removing these exports.
               "server/private-files.ts": [
                 "chmodSync",
+                "closeSync",
+                "fsyncSync",
                 "mkdirSync",
+                "openSync",
                 "realpathSync",
                 "renameSync",
                 "rmSync",

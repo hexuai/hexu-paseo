@@ -160,7 +160,7 @@ class CommandFiles {
   }
 
   async save(record: CommandRecord): Promise<void> {
-    await writePrivateFileAtomic(this.record, JSON.stringify(record));
+    await writePrivateFileAtomic(this.record, JSON.stringify(record), { flush: false });
   }
 
   async read(): Promise<CommandRecord | null> {

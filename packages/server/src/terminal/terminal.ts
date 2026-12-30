@@ -350,10 +350,12 @@ function prepareZshShellIntegrationRuntimeDir(sourceDir = resolveZshShellIntegra
   writePrivateFileAtomicSync(
     join(runtimeDir, ".zshenv"),
     readFileSync(join(readableSourceDir, ".zshenv")),
+    { flush: false },
   );
   writePrivateFileAtomicSync(
     join(runtimeDir, "paseo-integration.zsh"),
     readFileSync(join(readableSourceDir, "paseo-integration.zsh")),
+    { flush: false },
   );
   return runtimeDir;
 }
