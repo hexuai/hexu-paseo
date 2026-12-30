@@ -117,6 +117,16 @@ function viewportContext(): PaseoToolContext {
       : undefined;
 }
 
+function progressContext(): PaseoToolContext {
+  return (input) => {
+    if (input.percent === null) return "Cleared";
+    if (typeof input.percent !== "number" || !Number.isFinite(input.percent)) return undefined;
+    const pct = `${Math.round(Math.min(100, Math.max(0, input.percent)))}%`;
+    const status = typeof input.status === "string" ? input.status.trim() : "";
+    return status ? `${pct}: ${status}` : pct;
+  };
+}
+
 function isPresent(value: unknown): boolean {
   if (typeof value === "string") return value.trim().length > 0;
   if (Array.isArray(value)) return value.length > 0;
@@ -220,6 +230,15 @@ export const PASEO_TOOL_CATALOG = {
     completedLabel: "Set agent mode",
     context: field("modeId"),
     detail: { inputOrder: ["agentId", "modeId"] },
+  },
+  set_agent_progress: {
+    label: "Update progress",
+    completedLabel: "Updated progress",
+    context: progressContext(),
+    detail: {
+      inputOrder: ["percent", "status", "agentId"],
+      outputFields: ["agentId", "progress"],
+    },
   },
   cancel_agent: {
     label: "Cancel agent",

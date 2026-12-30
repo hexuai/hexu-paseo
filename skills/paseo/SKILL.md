@@ -100,6 +100,8 @@ Agent-scoped `create_agent` defaults `subscribe` to `true` when attached (`detac
 
 **`update_agent`** — `{ agentId, name?, labels?, settings? }`. Use `settings` for runtime changes on an existing agent: `modeId`, `model`, `thinkingOptionId`, and provider-specific `features`. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }`.
 
+**`set_agent_progress`**: `{ percent, status?, agentId? }`. Report completion percentage (`0`-`100`) and an optional short status label for the task currently in progress. Omit `agentId` to update your own progress; omit `status` to keep the current label, pass `status: null` to clear only the label, or pass `percent: null` to clear the progress indicator. Paseo displays this in the Overview card and sidebar.
+
 **`list_agents`** — list compact agent rows across the host (up to `limit`, default `20`, max `100`, with `totalCount` and `hasMore`). Filter by `query`, `workspaceId`, `cwd` (expands `~`), `statuses`, `labels`, `includeArchived`, or `includeBackground`. Omitting `cwd` searches the whole host, and `sinceHours` is removed.
 
 **`archive_agent`** — `{ agentId }`. Interrupts if running, removes from active list.
@@ -181,6 +183,8 @@ paseo run --provider <provider> --workspace <workspace-id> "<prompt>"
 paseo send <agent-id> "<follow-up>"
 paseo send <agent-id> --behavior steer "<follow-up that cannot wait>"
 paseo ls
+paseo agent progress 65 "Indexing workspace"
+paseo agent progress --clear
 paseo schedule create --cron "*/15 * * * *" "ping main build"
 paseo heartbeat create --cron "*/15 * * * *" "check the build"
 ```
