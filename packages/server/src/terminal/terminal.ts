@@ -992,16 +992,17 @@ export async function createTerminal(
   }
 
   function writeOutputToHeadless(data: string): void {
-    terminal.write(data);
-    if (disposed || killed) {
-      return;
-    }
-    // Commit protocol modes with the parsed bytes, so a replay cut cannot
-    // combine an older screen with modes from queued future output.
-    stateRevision += 1;
-    for (const listener of listeners) {
-      listener({ type: "output", data, revision: stateRevision });
-    }
+    terminal.write(data, () => {
+      if (disposed || killed) {
+        return;
+      }
+      // Commit protocol modes with the parsed bytes, so a replay cut cannot
+      // combine an older screen with modes from queued future output.
+      stateRevision += 1;
+      for (const listener of listeners) {
+        listener({ type: "output", data, revision: stateRevision });
+      }
+    });
   }
 
   // Pipe PTY output to terminal emulator
@@ -1162,8 +1163,14 @@ export async function createTerminal(
 
   function subscribe(listener: (msg: ServerMessage) => void): () => void {
     let active = true;
+    let snapshotDelivered = false;
+    const queuedMessages: ServerMessage[] = [];
     const subscriptionListener = (msg: ServerMessage): void => {
       if (!active) {
+        return;
+      }
+      if (!snapshotDelivered) {
+        queuedMessages.push(msg);
         return;
       }
       listener(msg);
@@ -1171,16 +1178,23 @@ export async function createTerminal(
 
     listeners.add(subscriptionListener);
 
-    if (!disposed) {
-      listener({
-        type: "snapshotReady",
-        revision: stateRevision,
-        replayPreamble: getReplayPreamble(),
-      });
-    }
+    terminal.flush(() => {
+      if (!disposed && active && listeners.has(subscriptionListener)) {
+        snapshotDelivered = true;
+        listener({
+          type: "snapshotReady",
+          revision: stateRevision,
+          replayPreamble: getReplayPreamble(),
+        });
+        for (const message of queuedMessages.splice(0)) {
+          listener(message);
+        }
+      }
+    });
 
     return () => {
       active = false;
+      queuedMessages.length = 0;
       listeners.delete(subscriptionListener);
     };
   }

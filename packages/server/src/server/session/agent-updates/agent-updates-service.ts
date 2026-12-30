@@ -1,5 +1,6 @@
 import type pino from "pino";
 import { isDelegatedAgent } from "@getpaseo/protocol/agent-labels";
+import { stampAgentDirtyMask } from "@getpaseo/protocol/turbopaseo";
 import type {
   AgentSnapshotPayload,
   ProjectPlacementPayload,
@@ -45,6 +46,7 @@ interface AgentUpdatesSubscriptionState {
    * so removals for agents beyond page 1 are never suppressed.
    */
   includedAgentIds: Set<string> | null;
+  lastEmittedAgentById: Map<string, AgentSnapshotPayload>;
 }
 
 /** Owns filtered agent snapshots and live updates for independent observers. */
@@ -289,7 +291,12 @@ export function createAgentUpdatesService(deps: AgentUpdatesServiceDeps): AgentU
     if (update.kind === "upsert") {
       if (!sub.isProviderVisible(update.agent.provider)) return;
       sub.includedAgentIds?.add(update.agent.id);
-      const payload = sequence(sub, update, update.agent, update.project, update.agent.id);
+      const prevAgent = sub.lastEmittedAgentById.get(update.agent.id);
+      const stampedAgent = stampAgentDirtyMask(prevAgent, update.agent);
+      sub.lastEmittedAgentById.set(update.agent.id, update.agent);
+      const stampedUpdate =
+        stampedAgent === update.agent ? update : { ...update, agent: stampedAgent };
+      const payload = sequence(sub, stampedUpdate, stampedAgent, update.project, update.agent.id);
       sub.emit({ type: "agent_update", payload });
       return;
     }
@@ -300,6 +307,7 @@ export function createAgentUpdatesService(deps: AgentUpdatesServiceDeps): AgentU
       if (!sub.includedAgentIds.has(update.agentId)) return;
       sub.includedAgentIds.delete(update.agentId);
     }
+    sub.lastEmittedAgentById.delete(update.agentId);
     const wireUpdate: Extract<AgentUpdatePayload, { kind: "remove" }> = {
       kind: "remove",
       agentId: update.agentId,
@@ -343,6 +351,7 @@ export function createAgentUpdatesService(deps: AgentUpdatesServiceDeps): AgentU
       isBootstrapping: true,
       pendingUpdatesByAgentId: new Map(),
       includedAgentIds: new Set(),
+      lastEmittedAgentById: new Map(),
     });
   }
 

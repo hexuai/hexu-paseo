@@ -7,11 +7,13 @@ export interface RgbColor {
 }
 
 export type TerminalColorScheme = "dark" | "light";
+export type TerminalOscColorCode = 10 | 11 | 12;
 
 export interface ResolvedTerminalPalette {
   readonly foreground: RgbColor;
   readonly background: RgbColor;
   readonly cursor: RgbColor;
+  readonly oscResponses: ReadonlyMap<TerminalOscColorCode, string>;
   readonly colorScheme: TerminalColorScheme;
 }
 
@@ -70,6 +72,11 @@ function resolveColor(
   return parsed ? compositeColor(parsed, background) : fallback;
 }
 
+function toOscColor(color: RgbColor): string {
+  const channel = (value: number): string => value.toString(16).padStart(2, "0").repeat(2);
+  return `rgb:${channel(color.red)}/${channel(color.green)}/${channel(color.blue)}`;
+}
+
 function deriveColorScheme(background: RgbColor): TerminalColorScheme {
   // Rec. 709 perceived luminance normalized to [0, 1].
   const luma =
@@ -109,6 +116,11 @@ export function resolveTerminalPalette(
     foreground,
     background,
     cursor,
+    oscResponses: new Map<TerminalOscColorCode, string>([
+      [10, toOscColor(foreground)],
+      [11, toOscColor(background)],
+      [12, toOscColor(cursor)],
+    ]),
     colorScheme,
   };
 }
@@ -132,6 +144,10 @@ export function terminalPalettesEqual(
 
 export function formatColorSchemeReport(colorScheme: TerminalColorScheme): string {
   return colorScheme === "light" ? "\x1b[?997;2n" : "\x1b[?997;1n";
+}
+
+export function formatColorSchemeModeReport(enabled: boolean): string {
+  return `\x1b[?2031;${enabled ? 1 : 2}$y`;
 }
 
 /**
