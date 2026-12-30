@@ -156,6 +156,12 @@ test("a plain client advertises every protocol capability and no host-owned capa
       providerSubagentArchive: _providerSubagentArchive,
       // Resource-backed: DaemonClient advertises deviceAuth when a deviceKeyStore is configured.
       deviceAuth: _deviceAuth,
+      // TP3 negotiation belongs to clients that implement the native transport.
+      turbopaseo: _turbopaseo,
+      turbopaseoVersion: _turbopaseoVersion,
+      tp3Shm: _tp3Shm,
+      tp3ShmFd: _tp3ShmFd,
+      tp3Zstd: _tp3Zstd,
       ...protocolCapabilities
     } = CLIENT_CAPS;
     // Every new capability needs a deliberate default or a host-owned exception.

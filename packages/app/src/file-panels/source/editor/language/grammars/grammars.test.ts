@@ -390,3 +390,112 @@ describe("streaming modes", () => {
     }
   });
 });
+
+function reconstructCode(lines: Array<Array<{ text: string }>>): string {
+  return lines.map((line) => line.map((token) => token.text).join("")).join("\n");
+}
+
+describe("Astro and Vue template highlighting", () => {
+  it("highlights Astro templates with 0 expressions", () => {
+    const code = `---
+const heading: string = "Static";
+---
+<main class="container">
+  <h1>Static heading</h1>
+  <p>No expressions here.</p>
+</main>`;
+    const lines = paint(code, "Static.astro");
+    expect(reconstructCode(lines)).toBe(code);
+    expect(lines.flat()).toEqual(
+      expect.arrayContaining([
+        { text: "const", style: "keyword" },
+        { text: "string", style: "type" },
+        { text: "main", style: "tag" },
+      ]),
+    );
+  });
+
+  it("highlights Astro templates with many, nested, and multi-line expressions", () => {
+    const code = `---
+const items = [1, 2, 3];
+---
+<section>
+  {
+    items
+      .filter((x) => /}/g.test(String(x)))
+      .map((x) => ({ value: x / 2 }))
+  }
+  <p data-obj={{ a: 1, b: { c: 2 } }}>{items[0]} {items[1]} {}</p>
+</section>`;
+    const lines = paint(code, "Complex.astro");
+    expect(reconstructCode(lines)).toBe(code);
+    expect(lines.flat()).toEqual(
+      expect.arrayContaining([
+        { text: "section", style: "tag" },
+        { text: "items", style: "variable" },
+        { text: "filter", style: "function" },
+        { text: "/}/g", style: "regexp" },
+      ]),
+    );
+  });
+
+  it("highlights Astro <script> tags across JS, TS, JSX, TSX, and external src", () => {
+    const code = `<main>Hello</main>
+<script>
+  const plain = 1 / 2;
+</script>
+<script lang="ts">
+  const typed: number = 42;
+</script>
+<script lang="jsx">
+  const jsxEl = <span>hi</span>;
+</script>
+<script lang="tsx">
+  const tsxEl: unknown = <div>hi</div>;
+</script>
+<script src="/external.js"></script>`;
+
+    const lines = paint(code, "Scripts.astro");
+    expect(reconstructCode(lines)).toBe(code);
+    const flat = lines.flat();
+    expect(flat).toEqual(
+      expect.arrayContaining([
+        { text: "plain", style: "definition" },
+        { text: "typed", style: "definition" },
+        { text: "number", style: "type" },
+        { text: "jsxEl", style: "definition" },
+        { text: "tsxEl", style: "definition" },
+        { text: "unknown", style: "type" },
+      ]),
+    );
+  });
+
+  it("highlights Vue templates with multi-line interpolations, division, and regexes", () => {
+    const code = `<script>
+  const ratio = 10 / 2;
+</script>
+<script lang="ts">
+  const pattern: RegExp = /}}/g;
+</script>
+<template>
+  <div>
+    {{
+      pattern.test("}}")
+        ? ratio / 2
+        : 0
+    }}
+  </div>
+</template>`;
+
+    const lines = paint(code, "Regex.vue");
+    expect(reconstructCode(lines)).toBe(code);
+    expect(lines.flat()).toEqual(
+      expect.arrayContaining([
+        { text: "ratio", style: "definition" },
+        { text: "RegExp", style: "type" },
+        { text: "/}}/g", style: "regexp" },
+        { text: "template", style: "tag" },
+      ]),
+    );
+  });
+});
