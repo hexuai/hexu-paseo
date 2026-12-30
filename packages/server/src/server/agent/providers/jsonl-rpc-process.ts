@@ -98,6 +98,7 @@ export class JsonlRpcProcess {
   private readonly closeController = new AbortController();
   private streamFailure: ProviderStreamLimitError | null = null;
   private exited = false;
+  private exitNotified = false;
   private stopTimedOut = false;
   private closing: Promise<void> | null = null;
   private readonly frameDecoder: JsonlFrameDecoder;
@@ -135,7 +136,9 @@ export class JsonlRpcProcess {
       this.handleStdinError(error);
     });
     this.child.on("error", (error) => {
-      this.failAll(error instanceof Error ? error : new Error(String(error)));
+      const err = error instanceof Error ? error : new Error(String(error));
+      this.notifyExit({ code: null, signal: null, error: err, stopTimedOut: this.stopTimedOut });
+      this.failAll(err);
     });
     this.child.on("exit", (code, signal) => {
       this.exited = true;
@@ -144,10 +147,7 @@ export class JsonlRpcProcess {
         new Error(
           `${this.diagnosticName} process exited with code ${code ?? "null"} and signal ${signal ?? "null"}\n${this.stderrBuffer}`.trim(),
         );
-      const exit = { code, signal, error, stopTimedOut: this.stopTimedOut };
-      for (const subscriber of this.exitSubscribers) {
-        subscriber(exit);
-      }
+      this.notifyExit({ code, signal, error, stopTimedOut: this.stopTimedOut });
       this.failAll(error);
     });
   }
@@ -365,13 +365,25 @@ export class JsonlRpcProcess {
     pending.resolve(response.data);
   }
 
+  private notifyExit(exit: JsonlRpcExit): void {
+    if (this.exitNotified) {
+      return;
+    }
+    this.exitNotified = true;
+    for (const subscriber of this.exitSubscribers) {
+      subscriber(exit);
+    }
+  }
+
   private handleStdinError(error: unknown): void {
     if (this.closed.aborted) {
       return;
     }
     const err = error instanceof Error ? error : new Error(String(error));
     this.options.logger.warn({ err }, `${this.diagnosticName} stdin write failed`);
-    void this.close(err);
+    void this.close(err).finally(() => {
+      this.notifyExit({ code: null, signal: null, error: err, stopTimedOut: this.stopTimedOut });
+    });
   }
 
   private failAll(error: Error): void {

@@ -16,6 +16,7 @@ import type {
   ProviderNotice,
   ProviderPersistence,
   ProviderRegistration,
+  ProviderSessionSummary,
   ProviderTimelineItem,
   ProviderToolCallDetail,
 } from "./provider.js";
@@ -65,6 +66,12 @@ export type AcpConnector = () => AcpStream | Promise<AcpStream>;
 export interface AcpOptions {
   protocol?: "auto" | "v1";
   startupTimeoutMs?: number;
+  /** How long `session/new` waits before timing out. Defaults to 30_000ms. */
+  sessionSetupTimeoutMs?: number;
+  /** How long `session/load` waits without progress before timing out. Defaults to 60_000ms. */
+  sessionLoadTimeoutMs?: number;
+  /** How long control RPCs (`setSessionMode`, `setSessionConfigOption`, `extMethod`) wait before timing out. Defaults to 30_000ms. */
+  controlRequestTimeoutMs?: number;
   /** How long Stop waits for an in-flight prompt to settle after `session/cancel` before retiring the process. Defaults to 10_000ms. */
   interruptGraceMs?: number;
   /** How long forced process termination waits after SIGTERM before sending SIGKILL. Defaults to 2_000ms. */
@@ -226,6 +233,7 @@ export type AcpSessionObserverEvent =
       restoration: "parent";
     })
   | Extract<ProviderEvent, { type: "timeline.item" }>
+  | Extract<ProviderEvent, { type: "session.updated" }>
   | Extract<ProviderEvent, { type: "session.turn" }>
   | Extract<ProviderEvent, { type: "session.closed" }>;
 
@@ -269,6 +277,11 @@ export interface AcpSessionObserver {
 export interface AcpTransformer {
   /** Observes a session's lifecycle and publishes provider subsessions or companion timeline updates. */
   createSessionObserver?(context: AcpSessionObserverContext): AcpSessionObserver | null | undefined;
+  /** Filters or rewrites sessions returned by ACP `session/list` before publishing them to Paseo. */
+  sessions?(
+    sessions: readonly ProviderSessionSummary[],
+    context: { launch?: ProviderLaunch },
+  ): Promise<ProviderSessionSummary[]> | ProviderSessionSummary[];
   /** Decode an older saved session and supply extension metadata for session/new or session/load. */
   sessionOpen?(context: {
     persistence?: ProviderPersistence;

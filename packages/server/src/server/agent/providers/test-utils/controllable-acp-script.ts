@@ -9,6 +9,15 @@ export interface ControllableAcpScriptConfig {
   resumeMode: "load" | "resume" | "none";
   responsiveDelayMs?: number;
   loadResult?: Record<string, unknown>;
+  newSessionResult?: Record<string, unknown>;
+  /** JSON-RPC methods to ignore without replying (simulates a wedged ACP process). */
+  hangMethods?: string[];
+  /** When set, hangMethods only applies while this file exists on disk. */
+  hangWhileFileExists?: string;
+  /** Session updates emitted during session/load before returning loadResult. */
+  loadUpdates?: Array<Record<string, unknown>>;
+  /** When true, session/prompt emits an in_progress tool call and returns end_turn without closing it. */
+  leaveToolRunningOnEndTurn?: boolean;
 }
 
 export interface ControllableAcpLogEntry {
@@ -38,22 +47,31 @@ export async function writeControllableAcpScript(
   const normalized = {
     cancelMode: config.cancelMode ?? "responsive",
     loadResult: config.loadResult ?? {},
+    newSessionResult: config.newSessionResult ?? {},
+    hangMethods: config.hangMethods ?? [],
+    hangWhileFileExists: config.hangWhileFileExists ?? null,
+    loadUpdates: config.loadUpdates ?? [],
+    leaveToolRunningOnEndTurn: config.leaveToolRunningOnEndTurn ?? false,
     ...config,
   };
   await writeFile(
     scriptPath,
     [
-      `import { appendFileSync } from "node:fs";`,
+      `import { appendFileSync, existsSync } from "node:fs";`,
       `import { createInterface } from "node:readline";`,
       `const cfg = ${JSON.stringify(normalized)};`,
       `if (cfg.pidLog) { appendFileSync(cfg.pidLog, String(process.pid) + "\\n"); }`,
       `if (cfg.ignoreSigterm) { process.on("SIGTERM", () => {}); }`,
       `const write = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");`,
+      `const shouldHang = (method) => cfg.hangMethods.includes(method) && (!cfg.hangWhileFileExists || existsSync(cfg.hangWhileFileExists));`,
       `let pendingPromptId = null;`,
       `createInterface({ input: process.stdin }).on("line", (line) => {`,
       `  if (!line.trim()) return;`,
       `  const msg = JSON.parse(line);`,
       `  appendFileSync(cfg.methodLog, JSON.stringify({ pid: process.pid, method: msg.method, params: msg.params }) + "\\n");`,
+      `  if (shouldHang(msg.method)) {`,
+      `    return;`,
+      `  }`,
       `  if (msg.method === "initialize") {`,
       `    const agentCapabilities =`,
       `      cfg.resumeMode === "load"`,
@@ -65,10 +83,15 @@ export async function writeControllableAcpScript(
       `    return;`,
       `  }`,
       `  if (msg.method === "session/new") {`,
-      `    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-session-1" } });`,
+      `    write({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-session-1", ...cfg.newSessionResult } });`,
       `    return;`,
       `  }`,
       `  if (msg.method === "session/load" || msg.method === "session/resume") {`,
+      `    if (msg.method === "session/load") {`,
+      `      for (const update of cfg.loadUpdates) {`,
+      `        write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update } });`,
+      `      }`,
+      `    }`,
       `    write({ jsonrpc: "2.0", id: msg.id, result: cfg.loadResult });`,
       `    return;`,
       `  }`,
@@ -85,6 +108,16 @@ export async function writeControllableAcpScript(
       `        },`,
       `      });`,
       `      return;`,
+      `    }`,
+      `    if (cfg.leaveToolRunningOnEndTurn) {`,
+      `      write({`,
+      `        jsonrpc: "2.0",`,
+      `        method: "session/update",`,
+      `        params: {`,
+      `          sessionId: msg.params.sessionId,`,
+      `          update: { sessionUpdate: "tool_call", toolCallId: "dangling-tool", title: "Dangling op", status: "in_progress" },`,
+      `        },`,
+      `      });`,
       `    }`,
       `    write({`,
       `      jsonrpc: "2.0",`,

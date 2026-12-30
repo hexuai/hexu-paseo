@@ -27,6 +27,7 @@ import {
 import {
   ACPAgentClient,
   ACPAgentSession,
+  ACPRequestTimeoutError,
   ACPToolNameSchema,
   type ACPToolSnapshot,
   type SpawnedACPProcess,
@@ -7772,6 +7773,213 @@ describe("ACPAgentSession.readTextFile", () => {
         const actual = await session.readTextFile({ path: filePath, ...win });
         expect(actual).toEqual({ content: referenceRead(raw, win.line, win.limit) });
       }
+    }
+  });
+});
+
+describe("ACPAgentSession RPC timeouts and settled tool calls", () => {
+  test.each(["load", "resume"] as const)(
+    "times out hung session/%s during resume, kills the wedged child, and recovers on retry",
+    async (resumeMode) => {
+      const dir = await mkdtemp(path.join(tmpdir(), `paseo-acp-hang-${resumeMode}-`));
+      const pidLog = path.join(dir, "pids.log");
+      const methodLog = path.join(dir, "methods.jsonl");
+      const hangFile = path.join(dir, "hang.flag");
+      await writeFile(hangFile, "1", "utf8");
+      const method = resumeMode === "load" ? "session/load" : "session/resume";
+      const scriptPath = await writeControllableAcpScript(dir, {
+        pidLog,
+        methodLog,
+        resumeMode,
+        hangMethods: [method],
+        hangWhileFileExists: hangFile,
+      });
+      const logger = createTestLogger();
+      const client = new ACPAgentClient({
+        provider: "acp-test",
+        logger,
+        defaultCommand: [process.execPath, scriptPath],
+        capabilities: {
+          supportsStreaming: true,
+          supportsSessionPersistence: true,
+          supportsDynamicModes: true,
+          supportsMcpServers: false,
+          supportsReasoningStream: true,
+          supportsToolInvocations: true,
+        },
+        sessionLoadTimeoutMs: 120,
+      });
+
+      const handle: AgentPersistenceHandle = {
+        provider: "acp-test",
+        sessionId: "acp-session-1",
+        nativeHandle: "acp-session-1",
+        metadata: { cwd: dir },
+      };
+
+      try {
+        await expect(client.resumeSession(handle, { cwd: dir })).rejects.toBeInstanceOf(
+          ACPRequestTimeoutError,
+        );
+
+        const firstPids = (await readFile(pidLog, "utf8")).trim().split("\n").map(Number);
+        const hungPid = firstPids.at(-1)!;
+        await vi.waitFor(() => {
+          expect(() => process.kill(hungPid, 0)).toThrow();
+        });
+
+        // Once the wedged condition clears, a retry spawns a healthy child and resumes cleanly.
+        await rm(hangFile, { force: true });
+        const recovered = await client.resumeSession(handle, { cwd: dir });
+        try {
+          expect(recovered.id).toBe("acp-session-1");
+          const result = await recovered.run("after-resume");
+          expect(result.finalText).toBe("ok:after-resume");
+        } finally {
+          await recovered.close();
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+    },
+  );
+
+  test("times out hung setModel RPC, retires the wedged child, and recovers through AgentManager", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "paseo-acp-hang-model-"));
+    const pidLog = path.join(dir, "pids.log");
+    const methodLog = path.join(dir, "methods.jsonl");
+    const hangFile = path.join(dir, "hang.flag");
+    await writeFile(hangFile, "1", "utf8");
+    const modelOption = selectConfigOption("model", ["model-a", "model-b"], "model-a");
+    const scriptPath = await writeControllableAcpScript(dir, {
+      pidLog,
+      methodLog,
+      resumeMode: "load",
+      newSessionResult: { configOptions: [modelOption] },
+      loadResult: { configOptions: [modelOption] },
+      hangMethods: ["session/set_config_option"],
+      hangWhileFileExists: hangFile,
+    });
+    const logger = createTestLogger();
+    const client = new ACPAgentClient({
+      provider: "acp-test",
+      logger,
+      defaultCommand: [process.execPath, scriptPath],
+      capabilities: {
+        supportsStreaming: true,
+        supportsSessionPersistence: true,
+        supportsDynamicModes: true,
+        supportsMcpServers: false,
+        supportsReasoningStream: true,
+        supportsToolInvocations: true,
+      },
+      controlRequestTimeoutMs: 120,
+      interruptKillGraceMs: 120,
+    });
+    const manager = new AgentManager({
+      clients: { "acp-test": client },
+      logger,
+    });
+
+    try {
+      const agent = await manager.createAgent({ provider: "acp-test", cwd: dir }, undefined, {
+        workspaceId: undefined,
+      });
+      const firstPid = (await readFile(pidLog, "utf8")).trim().split("\n").map(Number).at(-1)!;
+
+      await expect(
+        manager.applyAgentConfig(agent.id, { modelId: "model-b" }),
+      ).rejects.toBeInstanceOf(ACPRequestTimeoutError);
+
+      await vi.waitFor(() => {
+        expect(() => process.kill(firstPid, 0)).toThrow();
+      });
+
+      // Next operation sees the retired session as stale and reloads cleanly.
+      await rm(hangFile, { force: true });
+      const result = await manager.runAgent(agent.id, "after-model-timeout");
+      expect(result.finalText).toBe("ok:after-model-timeout");
+      const allPids = (await readFile(pidLog, "utf8")).trim().split("\n").map(Number);
+      expect(allPids.at(-1)).not.toBe(firstPid);
+    } finally {
+      await Promise.all(manager.listAgents().map((item) => manager.closeAgent(item.id)));
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  test("settles unclosed running tool calls on history replay and turn completion", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "paseo-acp-settled-tools-"));
+    const methodLog = path.join(dir, "methods.jsonl");
+    const scriptPath = await writeControllableAcpScript(dir, {
+      methodLog,
+      resumeMode: "load",
+      loadUpdates: [
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "stale-history-tool",
+          title: "Stale op",
+          status: "in_progress",
+        },
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "done-history-tool",
+          title: "Done op",
+          status: "completed",
+        },
+      ],
+      leaveToolRunningOnEndTurn: true,
+    });
+    const logger = createTestLogger();
+    const client = new ACPAgentClient({
+      provider: "acp-test",
+      logger,
+      defaultCommand: [process.execPath, scriptPath],
+      capabilities: {
+        supportsStreaming: true,
+        supportsSessionPersistence: true,
+        supportsDynamicModes: true,
+        supportsMcpServers: false,
+        supportsReasoningStream: true,
+        supportsToolInvocations: true,
+      },
+    });
+
+    const handle: AgentPersistenceHandle = {
+      provider: "acp-test",
+      sessionId: "acp-session-1",
+      nativeHandle: "acp-session-1",
+      metadata: { cwd: dir },
+    };
+
+    const session = await client.resumeSession(handle, { cwd: dir });
+    try {
+      const replayedTools: Array<{ callId: string; status: string }> = [];
+      for await (const event of session.streamHistory()) {
+        if (event.type === "timeline" && event.item.type === "tool_call") {
+          replayedTools.push({ callId: event.item.callId, status: event.item.status });
+        }
+      }
+      expect(replayedTools).toEqual([
+        { callId: "stale-history-tool", status: "canceled" },
+        { callId: "done-history-tool", status: "completed" },
+      ]);
+
+      // Live turn that leaves a tool call unclosed at end_turn must also settle it.
+      const liveEvents: AgentStreamEvent[] = [];
+      session.subscribe((event) => liveEvents.push(event));
+      await session.run("check-dangling");
+      const danglingStatuses = liveEvents
+        .filter(
+          (event) =>
+            event.type === "timeline" &&
+            event.item.type === "tool_call" &&
+            event.item.callId === "dangling-tool",
+        )
+        .map((event) => (event.type === "timeline" && event.item.type === "tool_call" ? event.item.status : null));
+      expect(danglingStatuses).toEqual(["running", "canceled"]);
+    } finally {
+      await session.close();
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

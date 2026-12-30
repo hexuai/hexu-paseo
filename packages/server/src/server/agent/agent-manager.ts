@@ -8646,6 +8646,19 @@ export class AgentManager {
         history.sessionMetrics = sanitizeAgentMetrics(event.metrics);
       }
     }
+    // Replayed provider history belongs to an idle/loaded conversation: settle any
+    // tool call that the provider never closed so no stale spinner lingers.
+    for (const row of projection.getRows()) {
+      if (row.item.type === "tool_call" && row.item.status === "running") {
+        const entry = history.entries[row.seqEnd - 1];
+        if (entry && entry.item.type === "tool_call" && entry.item.callId === row.item.callId) {
+          history.entries[row.seqEnd - 1] = {
+            ...entry,
+            item: { ...row.item, status: "canceled", error: null },
+          };
+        }
+      }
+    }
     return history;
   }
 
@@ -9521,6 +9534,12 @@ export class AgentManager {
     const event = withTurnMetrics(params);
     try {
       await this.dispatchStreamEventByType({ ...params, event });
+      if (isTurnTerminalEvent(event) && !options?.fromHistory && terminalDisposition !== "stale") {
+        await this.settleOrphanedRunningToolCalls(agent, {
+          turnId: eventTurnId,
+          reason: event.type,
+        });
+      }
       if (event.type === "turn_completed" && event.metrics && terminalDisposition !== "stale") {
         await this.timeline.stampTurnMetrics({ agentId: agent.id }, event.metrics, {
           turnId: event.turnId,
@@ -9534,6 +9553,45 @@ export class AgentManager {
       );
     }
     return event;
+  }
+
+  /**
+   * Finalizes any `tool_call` rows still left in `"running"` when a turn ends, fails, or cancels,
+   * so no provider can leave phantom running tools on a settled conversation. Preserves legitimate
+   * background tasks and active backgrounded subagents/shells on normal turn completion.
+   */
+  private async settleOrphanedRunningToolCalls(
+    agent: ActiveManagedAgent,
+    options: { turnId?: string; reason: TurnTerminalEvent["type"] },
+  ): Promise<void> {
+    const runningRows = await this.timeline.listRunningToolCalls({ agentId: agent.id });
+    if (runningRows.length === 0) return;
+
+    const hasRunningBackground = countedBackgroundWork(this.backgroundWork.summary(agent.id)) > 0;
+    const hasRunningSubagents = (this.runningProviderSubagents.get(agent.id)?.size ?? 0) > 0;
+
+    for (const row of runningRows) {
+      if (row.item.type !== "tool_call" || row.item.status !== "running") continue;
+      if (
+        options.turnId &&
+        row.turnId &&
+        row.turnId !== options.turnId &&
+        agent.activeForegroundTurnId &&
+        row.turnId === agent.activeForegroundTurnId
+      ) {
+        continue;
+      }
+      if (options.reason === "turn_completed") {
+        if (row.item.detail.type === "sub_agent" && hasRunningSubagents) continue;
+        if (row.item.detail.type === "shell" && hasRunningBackground) continue;
+      }
+      await this.recordAndDispatchTimelineItem(
+        agent.id,
+        { ...row.item, status: "canceled", error: null },
+        row.provider ?? agent.provider,
+        row.turnId,
+      );
+    }
   }
 
   private dispatchStreamEventByType(params: StreamEventDispatch): Promise<void> | undefined {
