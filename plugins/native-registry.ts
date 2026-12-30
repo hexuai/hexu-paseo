@@ -11,6 +11,7 @@ import plugin8 from "./grok-usage-source/index.server.js";
 import plugin9 from "./hermes-provider/index.server.js";
 import plugin10 from "./hoplite-provider/index.server.js";
 import plugin11 from "./kimi-usage-source/index.server.js";
+import plugin22 from "./microagent-provider/index.server.js";
 import plugin12 from "./minimax-usage-source/index.server.js";
 import plugin13 from "./mistral-vibe-provider/index.server.js";
 import plugin14 from "./muse-provider/index.server.js";
@@ -35,6 +36,7 @@ export const builtinPluginContributions: Readonly<Record<string, PluginServerCon
   "hermes-provider": plugin9,
   "hoplite-provider": plugin10,
   "kimi-usage-source": plugin11,
+  "microagent-provider": plugin22,
   "minimax-usage-source": plugin12,
   "mistral-vibe-provider": plugin13,
   "muse-provider": plugin14,
