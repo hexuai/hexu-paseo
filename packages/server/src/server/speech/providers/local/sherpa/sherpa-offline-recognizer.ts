@@ -4,8 +4,13 @@ import { assertSherpaModelFileExists, joinSherpaModelPath } from "../worker-path
 import { engineFiles, type SttEngine } from "./model-catalog.js";
 import { loadSherpaOnnxNode } from "./sherpa-onnx-node-loader.js";
 
+export type OfflineSttEngine = Exclude<
+  SttEngine,
+  { family: "online_transducer" | "transcribe_cpp" }
+>;
+
 // Each engine family takes its own block under sherpa's modelConfig.
-function buildModelConfig(modelDir: string, engine: SttEngine): Record<string, unknown> {
+function buildModelConfig(modelDir: string, engine: OfflineSttEngine): Record<string, unknown> {
   const file = (name: string) => joinSherpaModelPath(modelDir, name);
   switch (engine.family) {
     case "transducer":
@@ -35,12 +40,29 @@ function buildModelConfig(modelDir: string, engine: SttEngine): Record<string, u
       return { dolphin: { model: file(engine.model) } };
     case "nemo_ctc":
       return { nemoCtc: { model: file(engine.model) } };
+    case "cohere_transcribe":
+      return {
+        cohereTranscribe: {
+          encoder: file(engine.encoder),
+          decoder: file(engine.decoder),
+          language: "en",
+          usePunct: 1,
+          useItn: 1,
+        },
+      };
+    case "moonshine_v2":
+      return {
+        moonshine: {
+          encoder: file(engine.encoder),
+          mergedDecoder: file(engine.mergedDecoder),
+        },
+      };
   }
 }
 
 export interface SherpaOfflineRecognizerConfig {
   modelDir: string;
-  engine: SttEngine;
+  engine: OfflineSttEngine;
   numThreads?: number;
   provider?: "cpu";
   debug?: 0 | 1;
@@ -63,6 +85,7 @@ interface SherpaOfflineRecognizerNative {
 interface SherpaOfflineStreamNative {
   acceptWaveform: ((arg: { samples: Float32Array; sampleRate: number }) => void) &
     ((sampleRate: number, samples: Float32Array) => void);
+  setOption?: (key: string, value: string) => void;
   free?: () => void;
 }
 

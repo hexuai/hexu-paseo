@@ -8,7 +8,9 @@ import type { LocalSpeechWorkerBytes } from "./worker-bytes.js";
 export interface LocalSpeechWorkerConfig {
   modelsDir: string;
   voiceSttModel: string;
+  voiceSttDevice?: "auto" | "gpu" | "cpu";
   dictationSttModel: string;
+  dictationSttDevice?: "auto" | "gpu" | "cpu";
   voiceTtsModel: string;
   voiceTtsSpeakerId?: number;
   voiceTtsSpeed?: number;

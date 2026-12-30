@@ -1,13 +1,16 @@
+import path from "node:path";
 import type pino from "pino";
 
-import type { StreamingTranscriptionSession } from "../../speech-provider.js";
+import type { SpeechToTextProvider, StreamingTranscriptionSession } from "../../speech-provider.js";
 import type { TurnDetectionSession } from "../../turn-detection-provider.js";
 import { getLocalSpeechModelDir, type LocalSttModelId, type LocalTtsModelId } from "./models.js";
 import { getLocalSttEngine, getLocalTtsEngine } from "./sherpa/model-catalog.js";
 import { SherpaOfflineRecognizerEngine } from "./sherpa/sherpa-offline-recognizer.js";
+import { SherpaOnlineRecognizerEngine } from "./sherpa/sherpa-online-recognizer.js";
 import type { SherpaOnnxNodeModule } from "./sherpa/sherpa-onnx-node-loader.js";
 import { SherpaOnnxTTS } from "./sherpa/sherpa-tts.js";
 import { SherpaOnnxParakeetSTT } from "./sherpa/sherpa-parakeet-stt.js";
+import { TranscribeCppSTT } from "./transcribe-cpp/transcribe-cpp-stt.js";
 import {
   ensureSileroVadModel,
   SherpaSileroTurnDetectionProvider,
@@ -20,7 +23,15 @@ import type {
   LocalSpeechWorkerToParentMessage,
 } from "./worker-protocol.js";
 
-type LocalSttEngine = SherpaOfflineRecognizerEngine;
+type LocalSttEngine = SherpaOfflineRecognizerEngine | SherpaOnlineRecognizerEngine;
+type LocalSttProviderInstance = SpeechToTextProvider & {
+  transcribeAudio(
+    audioBuffer: Buffer,
+    format: string,
+    language?: string,
+  ): Promise<import("../../speech-provider.js").TranscriptionResult>;
+  free?: () => void;
+};
 
 type LocalSpeechWorkerSessionRequest = Extract<
   LocalSpeechWorkerRequest,
@@ -56,6 +67,13 @@ function ttsModelId(config: LocalSpeechWorkerConfig): LocalTtsModelId {
   return config.voiceTtsModel as LocalTtsModelId;
 }
 
+function sttDevice(
+  config: LocalSpeechWorkerConfig,
+  model: "voice" | "dictation",
+): "auto" | "gpu" | "cpu" {
+  return (model === "voice" ? config.voiceSttDevice : config.dictationSttDevice) ?? "auto";
+}
+
 function sttEngineKey(modelsDir: string, modelId: LocalSttModelId): string {
   return `${modelsDir}:${modelId}`;
 }
@@ -78,7 +96,7 @@ export class LocalSpeechWorkerRuntime {
   private readonly workerPaths: WorkerModelsDirScope;
 
   private readonly sttEngines = new Map<string, LocalSttEngine>();
-  private readonly sttProviders = new Map<string, SherpaOnnxParakeetSTT>();
+  private readonly sttProviders = new Map<string, LocalSttProviderInstance>();
   private readonly ttsProviders = new Map<string, SherpaOnnxTTS>();
   private readonly sessions = new Map<
     string,
@@ -159,6 +177,13 @@ export class LocalSpeechWorkerRuntime {
         // ignore
       }
     }
+    for (const provider of this.sttProviders.values()) {
+      try {
+        provider.free?.();
+      } catch {
+        // ignore
+      }
+    }
     for (const engine of this.sttEngines.values()) {
       engine.free();
     }
@@ -175,21 +200,37 @@ export class LocalSpeechWorkerRuntime {
     if (existing) {
       return existing;
     }
+    const engineSpec = getLocalSttEngine(modelId);
+    if (engineSpec.family === "transcribe_cpp") {
+      throw new Error(`Model ${modelId} uses transcribe.cpp, not sherpa-onnx`);
+    }
     const created = this.workerPaths.loadFromModelDir(
       modelsDir,
       getLocalSpeechModelDir(modelsDir, modelId),
       () =>
-        new SherpaOfflineRecognizerEngine(
-          {
-            modelDir: ".",
-            engine: getLocalSttEngine(modelId),
-            numThreads: 2,
-            debug: 0,
-            loadNative: this.loadNative,
-            fileExists: this.fileExists,
-          },
-          this.logger,
-        ),
+        engineSpec.family === "online_transducer"
+          ? new SherpaOnlineRecognizerEngine(
+              {
+                modelDir: ".",
+                engine: engineSpec,
+                numThreads: 2,
+                debug: 0,
+                loadNative: this.loadNative,
+                fileExists: this.fileExists,
+              },
+              this.logger,
+            )
+          : new SherpaOfflineRecognizerEngine(
+              {
+                modelDir: ".",
+                engine: engineSpec,
+                numThreads: 2,
+                debug: 0,
+                loadNative: this.loadNative,
+                fileExists: this.fileExists,
+              },
+              this.logger,
+            ),
     );
     this.sttEngines.set(key, created);
     return created;
@@ -199,20 +240,32 @@ export class LocalSpeechWorkerRuntime {
     modelsDir: string,
     config: LocalSpeechWorkerConfig,
     model: "voice" | "dictation",
-  ): SherpaOnnxParakeetSTT {
+  ): LocalSttProviderInstance {
     const modelId = sttModelId(config, model);
-    const key = `${sttEngineKey(modelsDir, modelId)}:${model}`;
+    const engineSpec = getLocalSttEngine(modelId);
+    const device = engineSpec.family === "transcribe_cpp" ? sttDevice(config, model) : "cpu";
+    const key = `${sttEngineKey(modelsDir, modelId)}:${model}:${device}`;
     const existing = this.sttProviders.get(key);
     if (existing) {
       return existing;
     }
-    const created = new SherpaOnnxParakeetSTT(
-      {
-        engine: this.getSttEngine(modelsDir, config, model),
-        ...(model === "dictation" ? { silencePeakThreshold: 0 } : {}),
-      },
-      this.logger,
-    );
+    const created: LocalSttProviderInstance =
+      engineSpec.family === "transcribe_cpp"
+        ? new TranscribeCppSTT(
+            {
+              modelPath: path.join(getLocalSpeechModelDir(modelsDir, modelId), engineSpec.model),
+              device,
+              ...(model === "dictation" ? { silencePeakThreshold: 0 } : {}),
+            },
+            this.logger,
+          )
+        : new SherpaOnnxParakeetSTT(
+            {
+              engine: this.getSttEngine(modelsDir, config, model),
+              ...(model === "dictation" ? { silencePeakThreshold: 0 } : {}),
+            },
+            this.logger,
+          );
     this.sttProviders.set(key, created);
     return created;
   }
