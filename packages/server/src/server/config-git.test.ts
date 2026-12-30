@@ -19,13 +19,13 @@ describe("daemon Git process config", () => {
     await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
   });
 
-  test("defaults the global process limits", async () => {
+  test("defaults to regular git and the global process limits", async () => {
     const home = await createHome();
 
     expect(loadConfig(home, { env: {} }).git).toEqual({
       maxProcessesPerSecond: 64,
       maxProcessConcurrency: 8,
-      useUgit: true,
+      useUgit: false,
     });
   });
 
