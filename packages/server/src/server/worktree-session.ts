@@ -1,4 +1,5 @@
 import { commandRunHook } from "./command-run-hook.js";
+import type { WorkspaceSandboxManager } from "./workspace-sandbox/index.js";
 import type { DaemonCaller } from "./authorization/index.js";
 import type { ProjectConfigStore } from "../utils/paseo-config-file.js";
 import type { PluginLifecycle } from "./plugins/lifecycle/index.js";
@@ -69,6 +70,8 @@ interface CreatePaseoWorktreeInBackgroundDependencies {
   onScriptsChanged: ((workspaceId: string, workspaceDirectory: string) => void) | null;
   /** Plugins' lifecycle, for `command.run.before` on setup commands. */
   lifecycle: Pick<PluginLifecycle, "before"> | null;
+  /** Per-workspace process containment for setup commands. */
+  workspaceSandbox?: Pick<WorkspaceSandboxManager, "enabled" | "prepareLaunch"> | null;
 }
 
 interface CreatePaseoWorktreeWorkflowDependencies extends CreatePaseoWorktreeInBackgroundDependencies {
@@ -583,12 +586,16 @@ export async function runWorktreeSetupInBackground(
               applyWorktreeSetupProgressEvent(progressAccumulator, event);
               emitSetupProgress("running", null);
             },
-            prepareCommand: commandRunHook(dependencies.lifecycle, {
-              workspaceId,
-              cwd: workspaceCwd,
-              purpose: "setup",
-              caller: options.caller,
-            }),
+            prepareCommand: commandRunHook(
+              dependencies.lifecycle,
+              {
+                workspaceId,
+                cwd: workspaceCwd,
+                purpose: "setup",
+                caller: options.caller,
+              },
+              dependencies.workspaceSandbox,
+            ),
           });
           emitSetupProgress("completed", null);
         }

@@ -888,6 +888,7 @@ describe("CheckoutSession", () => {
         git?: Partial<WorkspaceGitRuntimeSnapshot["git"]>;
         forge?: Partial<WorkspaceGitRuntimeSnapshot["forge"]>;
         forgeWeb?: WorkspaceGitRuntimeSnapshot["forgeWeb"];
+        fetchState?: WorkspaceGitRuntimeSnapshot["fetchState"];
       },
     ): WorkspaceGitRuntimeSnapshot {
       return {
@@ -896,11 +897,13 @@ describe("CheckoutSession", () => {
           isGit: true,
           repoRoot: cwd,
           mainRepoRoot: "/main-repo",
+          worktreeRelativeCwd: null,
           currentBranch: "feat/status-dedup",
           headSha: "1111111111111111111111111111111111111111",
           remoteUrl: "https://github.com/acme/paseo.git",
           isPaseoOwnedWorktree: true,
           isDirty: false,
+          conflictedCount: 1,
           baseRef: "origin/main",
           baseRefExact: "refs/remotes/origin/main",
           comparisonBaseRef: "refs/remotes/origin/main",
@@ -980,6 +983,14 @@ describe("CheckoutSession", () => {
           overrides && "forgeWeb" in overrides
             ? overrides.forgeWeb
             : { host: "github.com", referenceRepository: "acme/paseo" },
+        fetchState:
+          overrides && "fetchState" in overrides
+            ? overrides.fetchState
+            : {
+                status: "idle",
+                lastFetchedAt: "2026-01-01T00:00:00.000Z",
+                lastError: null,
+              },
       };
     }
 
@@ -1015,13 +1026,13 @@ describe("CheckoutSession", () => {
       checkout.emitStatusUpdate("/repo", second);
       expect(emitted).toHaveLength(1);
 
-      // Non-projected snapshot fields (cwd, headSha, diffStat, pullRequest.headSha)
+      // The payload omits the snapshot cwd, SHA suffix, diffStat and pullRequest.headSha.
       checkout.emitStatusUpdate(
         "/repo",
         createRichSnapshot("/other-snapshot-cwd", {
           git: {
             repoRoot: "/repo",
-            headSha: "2222222222222222222222222222222222222222",
+            headSha: "1111111222222222222222222222222222222222",
             diffStat: { additions: 99, deletions: 50 },
           },
           forge: {
@@ -1119,6 +1130,70 @@ describe("CheckoutSession", () => {
         {
           label: "git.isDirty",
           mutate: () => createRichSnapshot("/repo", { git: { isDirty: true } }),
+        },
+        {
+          label: "git.headSha prefix",
+          mutate: () =>
+            createRichSnapshot("/repo", {
+              git: { headSha: "2222222111111111111111111111111111111111" },
+            }),
+        },
+        {
+          label: "git.headSha undefined",
+          mutate: () => createRichSnapshot("/repo", { git: { headSha: undefined } }),
+        },
+        {
+          label: "git.worktreeRelativeCwd",
+          mutate: () => createRichSnapshot("/repo", { git: { worktreeRelativeCwd: "packages" } }),
+        },
+        {
+          label: "git.conflictedCount",
+          mutate: () => createRichSnapshot("/repo", { git: { conflictedCount: 2 } }),
+        },
+        {
+          label: "git.conflictedCount zero",
+          mutate: () => createRichSnapshot("/repo", { git: { conflictedCount: 0 } }),
+        },
+        {
+          label: "git.conflictedCount undefined",
+          mutate: () => createRichSnapshot("/repo", { git: { conflictedCount: undefined } }),
+        },
+        {
+          label: "fetchState.status",
+          mutate: () =>
+            createRichSnapshot("/repo", {
+              fetchState: {
+                status: "fetching",
+                lastFetchedAt: "2026-01-01T00:00:00.000Z",
+                lastError: null,
+              },
+            }),
+        },
+        {
+          label: "fetchState.lastFetchedAt",
+          mutate: () =>
+            createRichSnapshot("/repo", {
+              fetchState: {
+                status: "idle",
+                lastFetchedAt: "2026-01-02T00:00:00.000Z",
+                lastError: null,
+              },
+            }),
+        },
+        {
+          label: "fetchState.lastError",
+          mutate: () =>
+            createRichSnapshot("/repo", {
+              fetchState: {
+                status: "idle",
+                lastFetchedAt: "2026-01-01T00:00:00.000Z",
+                lastError: "auth failed",
+              },
+            }),
+        },
+        {
+          label: "fetchState undefined",
+          mutate: () => createRichSnapshot("/repo", { fetchState: undefined }),
         },
         {
           label: "git.baseRef",

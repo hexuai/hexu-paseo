@@ -265,6 +265,16 @@
           },
           "additionalProperties": false
         },
+        "lanPairing": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "description": "Announce this daemon on the local network and accept PIN pairing from it. Defaults to true. Read at daemon start.",
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "serviceProxy": {
           "description": "Deprecated and ignored. Removed in favor of tunnel providers such as Cloudflare Tunnel and Tailscale Funnel.",
           "type": "object",
@@ -359,6 +369,36 @@
                 }
               },
               "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "workspaceSandbox": {
+          "description": "Per-workspace process containment and optional resource ceilings (Linux cgroup v2 / systemd, Windows Job Objects, macOS best-effort process groups).",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "description": "Per-workspace process containment backend: none, auto, cgroup, systemd, job, or process-group.",
+              "type": "string",
+              "enum": ["none", "auto", "cgroup", "systemd", "job", "process-group"]
+            },
+            "memory": {
+              "description": "Per-workspace memory ceiling (e.g. 4G, 512M, 25%, or none; at least 16M).",
+              "type": "string"
+            },
+            "swap": {
+              "description": "Per-workspace swap ceiling (size, 0, or none).",
+              "type": "string"
+            },
+            "cpu": {
+              "description": "Per-workspace CPU ceiling (e.g. 50%, 2, 0.5, or none).",
+              "type": "string"
+            },
+            "tasks": {
+              "description": "Per-workspace process/thread limit (>= 16).",
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 9007199254740991
             }
           },
           "additionalProperties": false
@@ -656,6 +696,10 @@
         "resumePrompt": {
           "type": "string"
         },
+        "shell": {
+          "description": "Shell path (SHELL) used when starting agents. Omit to inherit the daemon shell.",
+          "type": "string"
+        },
         "catalogRefreshTimeoutMs": {
           "type": "integer",
           "exclusiveMinimum": 0,
@@ -758,6 +802,10 @@
                     "language": {
                       "type": "string",
                       "minLength": 1
+                    },
+                    "device": {
+                      "type": "string",
+                      "enum": ["auto", "gpu", "cpu"]
                     }
                   },
                   "required": ["provider"],
@@ -833,6 +881,10 @@
                     "language": {
                       "type": "string",
                       "minLength": 1
+                    },
+                    "device": {
+                      "type": "string",
+                      "enum": ["auto", "gpu", "cpu"]
                     }
                   },
                   "required": ["provider"],

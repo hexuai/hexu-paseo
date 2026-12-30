@@ -196,6 +196,7 @@ async function bootDaemon(): Promise<BootedDaemon> {
     env: {
       ...process.env,
       PASEO_HOME: paseoHome,
+      PASEO_LAN_DISCOVERY: "0",
       PASEO_SERVER_ID: "srv_terminal_bench",
       PASEO_LISTEN: `127.0.0.1:${port}`,
       PASEO_NODE_ENV: "development",

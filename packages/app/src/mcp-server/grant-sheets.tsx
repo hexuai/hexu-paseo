@@ -65,7 +65,7 @@ export function TokenCreator({
           testID="mcp-server-token-offline"
         />
       ) : null}
-      <Field label={t("mcpServer.token.name")}>
+      <Field label={t("mcpServer.token.name")} hint={t("mcpServer.access.createTokenHint")}>
         <FormTextInput
           initialValue={defaultName}
           onChangeText={setName}

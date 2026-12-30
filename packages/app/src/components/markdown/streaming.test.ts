@@ -123,6 +123,14 @@ describe("streaming Markdown split", () => {
       previous = head.length;
     }
   });
+  it.each([
+    ["-   item\n", "  # Next block\n"],
+    ["- first\n-   second\n", "  # Next block\n"],
+    ["- first\n - second\n", "  # Next block\n"],
+    ["Paragraph\r# Heading\n", "Next paragraph\n"],
+  ])("settles earlier blocks before a separate trailing block", (head, tail) => {
+    expect(splitOnce(head + tail)).toEqual({ head, tail });
+  });
   it("preserves the indentation that controls fence content and list continuation", () => {
     for (const tail of ["   ```ts\n   const n = 1;\n", "   - first\n     continued\n"]) {
       expect(splitOnce(`Intro.\n\n${tail}`)).toEqual({ head: "Intro.\n\n", tail });
@@ -299,15 +307,15 @@ describe("streaming Markdown split", () => {
 
     // Definition stays collapsed on further appends, then resets if edited away.
     expect(split("Ref [x].\n\n[x]: https://example.com\n", opts).head).toEqual([]);
-    expect(
-      split("Ref [x].\n\n[x]: https://example.com\n\nMore.\n\nTail.\n", opts).head,
-    ).toEqual([]);
-    expect(split("No ref.\n\nNext.\n", opts).head.map((part) => part.text)).toEqual(["No ref.\n\n"]);
+    expect(split("Ref [x].\n\n[x]: https://example.com\n\nMore.\n\nTail.\n", opts).head).toEqual(
+      [],
+    );
+    expect(split("No ref.\n\nNext.\n", opts).head.map((part) => part.text)).toEqual([
+      "No ref.\n\n",
+    ]);
 
     // Escaped-bracket link definition collapses head to [] just like from-scratch parse.
-    expect(
-      split("Ref [a\\]].\n\n[a\\]]: https://example.com\n\nTail.\n", opts).head,
-    ).toEqual([]);
+    expect(split("Ref [a\\]].\n\n[a\\]]: https://example.com\n\nTail.\n", opts).head).toEqual([]);
   });
   it("reuses head identity without re-parsing when only the unfinished trailing line changes", () => {
     const parsed: string[] = [];

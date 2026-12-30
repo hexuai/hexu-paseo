@@ -97,11 +97,26 @@ export interface V2RuntimeAcquireOptions {
   dedicated?: V2DedicatedLaunch;
   /** Continue on this server, which an earlier daemon started, instead of starting one. */
   adopt?: OwnedServer;
+  /**
+   * Requested `SHELL` for the shared helper server. `null` requests the daemon's inherited shell;
+   * `undefined` reuses whichever shared server is currently active.
+   */
+  shell?: string | null;
+}
+
+/** Settings a started server gets before provider settings and its launch override them. */
+function inheritedLaunchEnv(shell: string | undefined): Record<string, string> {
+  const inheritedConfig = globalThis.process.env.OPENCODE_CONFIG_CONTENT;
+  return {
+    ...(inheritedConfig ? { OPENCODE_CONFIG_CONTENT: inheritedConfig } : {}),
+    ...(shell ? { SHELL: shell } : {}),
+  };
 }
 
 // The runtime owns a credential for each subprocess; sessions only receive its authenticated client.
 export class V2Runtime {
   private current: Promise<Generation> | null = null;
+  private currentShell: string | null = null;
   private generations = new Set<Generation>();
   private starts = new Set<Promise<Generation>>();
   /** Servers of earlier daemons by process identity. They stay until no session works in them. */
@@ -165,16 +180,36 @@ export class V2Runtime {
     return connection;
   }
 
-  private selectGeneration({ adopt, dedicated }: V2RuntimeAcquireOptions): Promise<Generation> {
+  private selectGeneration({
+    adopt,
+    dedicated,
+    shell,
+  }: V2RuntimeAcquireOptions): Promise<Generation> {
     if (!adopt) {
-      return dedicated
-        ? this.track(this.start(dedicated))
-        : (this.current ??= this.track(this.start(undefined)));
+      if (dedicated) return this.track(this.start(dedicated));
+      const requestedShell = shell === undefined ? this.currentShell : shell;
+      if (this.current && this.currentShell !== requestedShell) {
+        const retired = this.current;
+        this.current = null;
+        void retired
+          .then(async (generation) => {
+            if (generation.users !== 0) return undefined;
+            this.generations.delete(generation);
+            await generation.stop();
+            return undefined;
+          })
+          .catch(() => undefined);
+      }
+      this.currentShell = requestedShell;
+      return (this.current ??= this.track(this.start(undefined, requestedShell ?? undefined)));
     }
     const identity = `${adopt.pid}:${adopt.birth}`;
     const pending = this.adopted.get(identity) ?? this.track(this.adopt(adopt));
     this.adopted.set(identity, pending);
-    if (!dedicated) this.current ??= pending;
+    if (!dedicated && !this.current) {
+      this.current = pending;
+      if (shell !== undefined) this.currentShell = shell;
+    }
     return pending;
   }
 
@@ -250,14 +285,20 @@ export class V2Runtime {
     return pending;
   }
 
-  private async start(dedicated: V2DedicatedLaunch | undefined): Promise<Generation> {
+  private async start(
+    dedicated: V2DedicatedLaunch | undefined,
+    shell?: string,
+  ): Promise<Generation> {
     const selection = await this.selection;
     if (dedicated && selection.kind === "explicit")
       throw new Error(
         "OpenCode is configured to use an existing server, so Paseo cannot start it behind a launch wrap",
       );
-    // A discovered server is only a preference; a wrapped caller gets a server Paseo starts.
-    if (selection.kind !== "owned" && !dedicated) {
+    // A discovered server is only a preference; a wrapped caller or configured shell gets a server Paseo starts.
+    if (
+      !dedicated &&
+      (selection.kind === "explicit" || (selection.kind === "discovered" && !shell))
+    ) {
       const generation: Generation = {
         ...(await connectSharedService(selection, this.options)),
         users: 0,
@@ -274,9 +315,8 @@ export class V2Runtime {
     const cwd = resolveOpenCodeHomeDir();
     await mkdir(cwd, { recursive: true });
     const password = randomBytes(32).toString("base64url");
-    const inheritedConfig = globalThis.process.env.OPENCODE_CONFIG_CONTENT;
     const configured = {
-      ...(inheritedConfig ? { OPENCODE_CONFIG_CONTENT: inheritedConfig } : {}),
+      ...inheritedLaunchEnv(shell),
       ...settings?.env,
       ...dedicated?.env,
     };

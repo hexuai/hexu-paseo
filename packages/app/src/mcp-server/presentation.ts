@@ -44,12 +44,27 @@ export function customMcpUrl(status: McpServerStatus): string | null {
   return status.mcpUrls.find((url) => mcpUrlKind(status, url) === "public") ?? null;
 }
 
-/** The addresses on this host's own networks: the local URL and any LAN URLs. */
+/** Accept a pasted MCP endpoint as well as the origin the host stores. */
+export function customUrlOrigin(input: string): string | null {
+  const value = input.trim();
+  if (!/^https?:\/\//iu.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+      return null;
+    }
+    if (url.username || url.password || url.search || url.hash) return null;
+    return url.pathname === "/" || url.pathname === "/mcp" ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Show this computer first, preserving the daemon's order among LAN addresses. */
 export function hostMcpUrls(status: McpServerStatus): string[] {
-  return status.mcpUrls.filter((url) => {
-    const kind = mcpUrlKind(status, url);
-    return kind === "local" || kind === "network";
-  });
+  const local = localMcpUrl(status);
+  const network = status.mcpUrls.filter((url) => mcpUrlKind(status, url) === "network");
+  return local ? [local, ...network] : network;
 }
 
 /** Whether Bearer tokens or OAuth is on. A tunnel needs one of them. */
