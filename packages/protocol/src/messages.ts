@@ -5110,6 +5110,8 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(pluginSubscriptions): added in v0.15.0, remove gate after 2027-05-02.
         pluginSubscriptions: z.boolean().optional(),
         workspaceBoard: z.boolean().optional(),
+        workspaceBoardPins: z.boolean().optional(),
+        workspaceBoardThreads: z.boolean().optional(),
         // COMPAT(pluginNotifications): added in v0.18.0, remove gate after 2027-06-01.
         pluginNotifications: z.boolean().optional(),
         // COMPAT(tunnelProviders): added in v0.18.0, remove gate after 2027-06-01.
