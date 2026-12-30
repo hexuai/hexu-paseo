@@ -309,6 +309,11 @@ export interface ScheduleServiceOptions {
     input: ScheduleWorkspaceCreateInput,
   ) => Promise<CreatePaseoWorktreeWorkflowResult>;
   archiveWorkspace: (workspaceId: string) => Promise<void>;
+  /**
+   * Resolves whether an agent from a previously running scheduled run survived daemon restart
+   * (e.g., after process takeover). Runs whose agent survived are kept instead of marked failed.
+   */
+  isAgentSurviving?: (agentId: string) => Promise<boolean> | boolean;
   now?: () => Date;
   runner?: (schedule: StoredSchedule, runId: string) => Promise<ScheduleExecutionResult>;
 }
@@ -334,6 +339,7 @@ export class ScheduleService {
     input: ScheduleWorkspaceCreateInput,
   ) => Promise<CreatePaseoWorktreeWorkflowResult>;
   private readonly archiveWorkspace: (workspaceId: string) => Promise<void>;
+  private readonly isAgentSurviving: (agentId: string) => Promise<boolean> | boolean;
   private readonly now: () => Date;
   private readonly runner: (
     schedule: StoredSchedule,
@@ -361,6 +367,8 @@ export class ScheduleService {
     this.createDirectoryWorkspace = options.createDirectoryWorkspace;
     this.createPaseoWorktreeWorkspace = options.createPaseoWorktreeWorkspace;
     this.archiveWorkspace = options.archiveWorkspace;
+    this.isAgentSurviving =
+      options.isAgentSurviving ?? ((agentId) => Boolean(this.agentManager.getAgent(agentId)));
     this.now = options.now ?? (() => new Date());
     this.runner = options.runner ?? ((schedule, runId) => this.executeSchedule(schedule, runId));
   }
@@ -784,44 +792,82 @@ export class ScheduleService {
   }
 
   private async recoverInterruptedSchedule(scheduleId: string, now: Date): Promise<void> {
-    const interruptedWorkspaces: Array<{
+    const initial = await this.store.get(scheduleId);
+    if (!initial) {
+      return;
+    }
+
+    const initialRunning = initial.runs.find((run) => run.status === "running");
+    let survivingRunId: string | null = null;
+    if (initialRunning?.agentId) {
+      try {
+        if (await this.isAgentSurviving(initialRunning.agentId)) {
+          survivingRunId = initialRunning.id;
+        }
+      } catch (error) {
+        this.logger.warn(
+          {
+            err: error,
+            scheduleId,
+            runId: initialRunning.id,
+            agentId: initialRunning.agentId,
+          },
+          "Failed to check surviving scheduled agent during recovery; treating run as interrupted",
+        );
+      }
+    }
+
+    const pendingCleanups: Array<{
       workspaceId: string;
       agentId: string | null;
       runId: string;
     }> = [];
+    let survivingSchedule: StoredSchedule | null = null;
+    let survivingRun: ScheduleRun | null = null;
+
     await this.store.update(scheduleId, (current) => {
       let updated = { ...current };
       let dirty = false;
 
       const runningIndex = updated.runs.findIndex((run) => run.status === "running");
       if (runningIndex !== -1) {
-        const runs = [...updated.runs];
-        const runningRun = runs[runningIndex];
-        if (
-          updated.target.type === "new-agent" &&
-          runningRun.workspaceId &&
-          shouldArchiveScheduleRunWorkspace({
-            agentId: runningRun.agentId,
-            archiveOnFinish: updated.target.config.archiveOnFinish,
-          })
-        ) {
-          interruptedWorkspaces.push({
-            workspaceId: runningRun.workspaceId,
-            agentId: runningRun.agentId,
-            runId: runningRun.id,
+        const runningRun = updated.runs[runningIndex];
+        if (runningRun.id === survivingRunId && runningRun.agentId) {
+          survivingSchedule = updated;
+          survivingRun = runningRun;
+        } else {
+          const runs = [...updated.runs];
+          const needsCleanup =
+            updated.target.type === "new-agent" &&
+            Boolean(runningRun.workspaceId) &&
+            shouldArchiveScheduleRunWorkspace({
+              agentId: runningRun.agentId,
+              archiveOnFinish: updated.target.config.archiveOnFinish,
+            });
+          runs[runningIndex] = {
+            ...runningRun,
+            status: "failed",
+            endedAt: now.toISOString(),
+            error: "Daemon restarted before the scheduled run completed",
+            ...(needsCleanup ? { cleanupPending: true } : {}),
+          };
+          updated = { ...updated, runs };
+          dirty = true;
+        }
+      }
+
+      for (const run of updated.runs) {
+        if (run.cleanupPending && run.workspaceId && run.status !== "running") {
+          pendingCleanups.push({
+            workspaceId: run.workspaceId,
+            agentId: run.agentId,
+            runId: run.id,
           });
         }
-        runs[runningIndex] = {
-          ...runningRun,
-          status: "failed",
-          endedAt: now.toISOString(),
-          error: "Daemon restarted before the scheduled run completed",
-        };
-        updated = { ...updated, runs };
-        dirty = true;
       }
 
       if (
+        !survivingRun &&
         (updated.status === "active" || runningIndex !== -1) &&
         shouldCompleteSchedule(updated, now)
       ) {
@@ -841,24 +887,131 @@ export class ScheduleService {
       }
       return current;
     });
-    const interruptedWorkspace = interruptedWorkspaces[0];
-    if (!interruptedWorkspace) {
-      return;
+
+    if (survivingSchedule && survivingRun) {
+      this.resumeWatchingSurvivingRun(survivingSchedule, survivingRun);
     }
+
+    for (const pending of pendingCleanups) {
+      await this.archivePendingRunWorkspace(scheduleId, pending);
+    }
+  }
+
+  private async setRunCleanupPending(
+    scheduleId: string,
+    runId: string,
+    cleanupPending: boolean,
+  ): Promise<void> {
+    await this.store.update(scheduleId, (schedule) => {
+      let changed = false;
+      const runs = schedule.runs.map((run) => {
+        if (run.id !== runId) {
+          return run;
+        }
+        if (Boolean(run.cleanupPending) === cleanupPending) {
+          return run;
+        }
+        changed = true;
+        if (cleanupPending) {
+          return { ...run, cleanupPending: true };
+        }
+        const { cleanupPending: _cleared, ...rest } = run;
+        return rest;
+      });
+      if (!changed) {
+        return schedule;
+      }
+      return {
+        ...schedule,
+        updatedAt: this.now().toISOString(),
+        runs,
+      };
+    });
+  }
+
+  private async archivePendingRunWorkspace(
+    scheduleId: string,
+    pending: { workspaceId: string; agentId: string | null; runId: string },
+  ): Promise<void> {
     try {
-      await this.archiveWorkspace(interruptedWorkspace.workspaceId);
+      await this.archiveWorkspace(pending.workspaceId);
+      await this.setRunCleanupPending(scheduleId, pending.runId, false);
     } catch (error) {
       this.logger.warn(
         {
           err: error,
-          agentId: interruptedWorkspace.agentId,
-          workspaceId: interruptedWorkspace.workspaceId,
+          agentId: pending.agentId,
+          workspaceId: pending.workspaceId,
           scheduleId,
-          runId: interruptedWorkspace.runId,
+          runId: pending.runId,
         },
-        "Failed to archive interrupted scheduled workspace after daemon restart",
+        "Failed to archive scheduled workspace; leaving cleanupPending for retry",
       );
     }
+  }
+
+  private resumeWatchingSurvivingRun(schedule: StoredSchedule, run: ScheduleRun): void {
+    const agentId = run.agentId;
+    if (!agentId) {
+      return;
+    }
+    this.runningScheduleIds.add(schedule.id);
+    const shouldArchiveWorkspace =
+      schedule.target.type === "new-agent" &&
+      Boolean(run.workspaceId) &&
+      shouldArchiveScheduleRunWorkspace({
+        agentId,
+        archiveOnFinish: schedule.target.config.archiveOnFinish,
+      });
+
+    void (async () => {
+      try {
+        const waitResult = await this.agentManager.waitForAgentEvent(agentId, {
+          waitForActive: true,
+        });
+        if (waitResult.permission) {
+          throw new Error(`Scheduled agent ${agentId} is waiting for permission`);
+        }
+        if (waitResult.status === "error") {
+          throw new Error(waitResult.lastMessage ?? `Scheduled agent ${agentId} failed`);
+        }
+        await this.finishRun({
+          scheduleId: schedule.id,
+          runId: run.id,
+          status: "succeeded",
+          agentId,
+          output: buildRunOutput({
+            output: waitResult.lastMessage ?? null,
+            timelineText: "",
+            finalText: "",
+          }),
+          error: null,
+          targetGone: false,
+          manual: false,
+        });
+      } catch (error) {
+        await this.finishRun({
+          scheduleId: schedule.id,
+          runId: run.id,
+          status: "failed",
+          agentId,
+          output: null,
+          error: error instanceof Error ? error.message : String(error),
+          targetGone: false,
+          manual: false,
+        });
+      } finally {
+        if (shouldArchiveWorkspace && run.workspaceId) {
+          await this.setRunCleanupPending(schedule.id, run.id, true).catch(() => undefined);
+          await this.archivePendingRunWorkspace(schedule.id, {
+            workspaceId: run.workspaceId,
+            agentId,
+            runId: run.id,
+          });
+        }
+        this.runningScheduleIds.delete(schedule.id);
+      }
+    })();
   }
 
   // Orphaned agent-target schedules (agent deleted while the daemon was down, or
@@ -1219,20 +1372,12 @@ export class ScheduleService {
         workspace &&
         shouldArchiveScheduleRunWorkspace({ agentId, archiveOnFinish: config.archiveOnFinish })
       ) {
-        try {
-          await this.archiveWorkspace(workspace.workspaceId);
-        } catch (error) {
-          this.logger.warn(
-            {
-              err: error,
-              agentId,
-              workspaceId: workspace.workspaceId,
-              scheduleId: schedule.id,
-              runId,
-            },
-            "Failed to archive scheduled workspace after run",
-          );
-        }
+        await this.setRunCleanupPending(schedule.id, runId, true).catch(() => undefined);
+        await this.archivePendingRunWorkspace(schedule.id, {
+          workspaceId: workspace.workspaceId,
+          agentId,
+          runId,
+        });
       }
     }
   }

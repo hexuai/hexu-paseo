@@ -3,7 +3,7 @@ import { constants as fsConstants, type Dirent, realpath } from "fs";
 import { copyFile, mkdir, readdir, readFile, rm, rmdir, stat } from "fs/promises";
 import { join, basename, dirname, isAbsolute, resolve, sep } from "path";
 import net from "node:net";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createGitOutputFields } from "./git-output-fields.js";
 import stripAnsi from "strip-ansi";
 import pLimit from "p-limit";
@@ -33,10 +33,12 @@ import {
   type PaseoWorktreeUntrustedSource,
   readPaseoWorktreeMetadata,
   readPaseoWorktreeRuntimePort,
+  setPaseoWorktreeUntrustedSource,
   UntrustedWorktreeSourceSchema,
   writePaseoWorktreeMetadata,
   writePaseoWorktreeRuntimeMetadata,
 } from "./worktree-metadata.js";
+import { writeFileAtomic } from "../server/atomic-file.js";
 import { runWithRepositoryRoot } from "./git-repository-discovery.js";
 import { runGitCommand, type RunGitCommand } from "./run-git-command.js";
 import { resolveManagedWorkspaceScopeAsync } from "./managed-workspace.js";
@@ -340,6 +342,14 @@ export interface CreateWorktreeOptions {
   paseoHome?: string;
   worktreesRoot?: string;
   worktreePath?: string;
+  /** Untrusted source marker written inside the creation rollback scope. */
+  untrustedSource?: PaseoWorktreeUntrustedSource;
+  /**
+   * Optional hook invoked with a journal-clear callback when a pending creation record is
+   * persisted under `paseoHome`. When provided, the caller is responsible for calling it once
+   * outer registration completes (or rolls back); otherwise `createWorktree` clears it on return.
+   */
+  onPendingCreationJournal?: (clear: () => Promise<void>) => void;
 }
 
 export class BranchAlreadyCheckedOutError extends Error {
@@ -2245,6 +2255,250 @@ export function createWorktree(
   return runWithRepositoryRoot(options.cwd, () => createWorktreeAtRepositoryRoot(options));
 }
 
+const PENDING_WORKTREE_CREATIONS_DIR = "pending-worktree-creations";
+
+export interface PendingWorktreeCreationRecord {
+  version: 1;
+  id: string;
+  repoRoot: string;
+  worktreePath: string;
+  branchName: string | null;
+  createdBranch: boolean;
+  branchTip: string | null;
+  createdAt: string;
+}
+
+function pendingWorktreeCreationsDir(paseoHome: string): string {
+  return join(resolve(paseoHome), PENDING_WORKTREE_CREATIONS_DIR);
+}
+
+function pendingWorktreeCreationFile(paseoHome: string, id: string): string {
+  return join(pendingWorktreeCreationsDir(paseoHome), `${id}.json`);
+}
+
+async function writePendingWorktreeCreation(
+  paseoHome: string,
+  record: PendingWorktreeCreationRecord,
+): Promise<void> {
+  const dir = pendingWorktreeCreationsDir(paseoHome);
+  await mkdir(dir, { recursive: true });
+  await writeFileAtomic(
+    pendingWorktreeCreationFile(paseoHome, record.id),
+    `${JSON.stringify(record, null, 2)}\n`,
+  );
+}
+
+async function removePendingWorktreeCreation(paseoHome: string, id: string): Promise<void> {
+  await rm(pendingWorktreeCreationFile(paseoHome, id), { force: true }).catch(() => {});
+}
+
+function parsePendingWorktreeCreation(raw: string): PendingWorktreeCreationRecord | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<PendingWorktreeCreationRecord> | null;
+    if (
+      !parsed ||
+      parsed.version !== 1 ||
+      typeof parsed.id !== "string" ||
+      typeof parsed.repoRoot !== "string" ||
+      typeof parsed.worktreePath !== "string" ||
+      (parsed.branchName !== null && typeof parsed.branchName !== "string") ||
+      typeof parsed.createdBranch !== "boolean" ||
+      (parsed.branchTip !== null && typeof parsed.branchTip !== "string") ||
+      typeof parsed.createdAt !== "string"
+    ) {
+      return null;
+    }
+    return parsed as PendingWorktreeCreationRecord;
+  } catch {
+    return null;
+  }
+}
+
+async function cleanupOrphanedWorktreeAndBranch(options: {
+  cwd: string;
+  worktreePath: string | null;
+  branchName: string | null;
+  branchTip: string | null;
+}): Promise<void> {
+  const { cwd, worktreePath, branchName, branchTip } = options;
+  let cleanupError: unknown;
+
+  if (worktreePath) {
+    try {
+      await runGitCommand(["worktree", "remove", "--force", worktreePath], {
+        cwd,
+        timeout: 120_000,
+      }).catch(() => {});
+      if (await pathExists(worktreePath)) {
+        await removeDirectoryWithRetries(worktreePath);
+      }
+      await runGitCommand(["worktree", "prune"], { cwd, timeout: 60_000 }).catch(() => {});
+    } catch (error) {
+      cleanupError = error;
+    }
+  }
+
+  if (branchName) {
+    try {
+      const currentTip = await readLocalBranchTip(cwd, branchName);
+      if (currentTip !== null && (branchTip === null || currentTip === branchTip)) {
+        const checkedOutElsewhere = await isBranchCheckedOut(cwd, branchName).catch(() => false);
+        if (!checkedOutElsewhere) {
+          await runGitCommand(["branch", "-D", branchName], { cwd, timeout: 60_000 });
+        }
+      }
+    } catch (error) {
+      cleanupError ??= error;
+    }
+  }
+
+  if (cleanupError) {
+    throw cleanupError;
+  }
+}
+
+/**
+ * Cleans up worktrees and newly created branches left behind by worktree creations that were
+ * interrupted by a crash or whose in-process rollback failed.
+ */
+export async function cleanupPendingWorktreeCreations(options: {
+  paseoHome: string;
+  isRegisteredWorktree?: (worktreePath: string) => Promise<boolean> | boolean;
+  logger?: { warn: (obj: Record<string, unknown>, msg: string) => void };
+}): Promise<{ cleaned: number; skipped: number }> {
+  const dir = pendingWorktreeCreationsDir(options.paseoHome);
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { cleaned: 0, skipped: 0 };
+    }
+    throw error;
+  }
+
+  let cleaned = 0;
+  let skipped = 0;
+  for (const entry of entries) {
+    if (!entry.endsWith(".json")) {
+      continue;
+    }
+    const filePath = join(dir, entry);
+    const raw = await readFile(filePath, "utf8").catch(() => null);
+    if (raw === null) {
+      continue;
+    }
+    const record = parsePendingWorktreeCreation(raw);
+    if (!record) {
+      continue;
+    }
+    try {
+      if (
+        options.isRegisteredWorktree &&
+        (await options.isRegisteredWorktree(record.worktreePath))
+      ) {
+        await removePendingWorktreeCreation(options.paseoHome, record.id);
+        skipped += 1;
+        continue;
+      }
+      if (await pathExists(record.repoRoot)) {
+        await cleanupOrphanedWorktreeAndBranch({
+          cwd: record.repoRoot,
+          worktreePath: record.worktreePath,
+          branchName: record.createdBranch ? record.branchName : null,
+          branchTip: record.branchTip,
+        });
+      } else if (await pathExists(record.worktreePath)) {
+        await removeDirectoryWithRetries(record.worktreePath);
+      }
+      await removePendingWorktreeCreation(options.paseoHome, record.id);
+      cleaned += 1;
+    } catch (error) {
+      options.logger?.warn(
+        { err: error, record },
+        "Failed to clean up pending worktree creation at startup",
+      );
+    }
+  }
+  return { cleaned, skipped };
+}
+
+function resolveCreatedBranchName(
+  sourcePlan: WorktreeSourcePlan,
+  fetchedBranch: string | null,
+  branchesBefore: ReadonlySet<string>,
+): string | null {
+  if (sourcePlan.branchName && !branchesBefore.has(sourcePlan.branchName)) {
+    return sourcePlan.branchName;
+  }
+  if (fetchedBranch && !branchesBefore.has(fetchedBranch)) {
+    return fetchedBranch;
+  }
+  return null;
+}
+
+async function applyCreatedWorktreePostAdd(options: {
+  cwd: string;
+  worktreePath: string;
+  sourcePlan: WorktreeSourcePlan;
+  untrustedSource?: PaseoWorktreeUntrustedSource;
+}): Promise<void> {
+  const { cwd, worktreePath, sourcePlan, untrustedSource } = options;
+  if (sourcePlan.branchName) {
+    await applyWorktreeRemotePlan(cwd, sourcePlan.branchName, sourcePlan);
+  }
+  await writePaseoWorktreeMetadata(worktreePath, {
+    baseRefName: sourcePlan.metadataBaseRefName,
+    ...(sourcePlan.metadataBaseRef ? { baseRef: sourcePlan.metadataBaseRef } : {}),
+    ...(sourcePlan.changeRequestLookupTarget
+      ? { changeRequestLookupTarget: sourcePlan.changeRequestLookupTarget }
+      : {}),
+  });
+  if (untrustedSource) {
+    await setPaseoWorktreeUntrustedSource(worktreePath, untrustedSource);
+    if (sourcePlan.branchName) {
+      await setBranchUntrustedSource({
+        cwd,
+        branchName: sourcePlan.branchName,
+        untrustedSource,
+      });
+    }
+  }
+  await seedPaseoConfigFile({ sourceCwd: cwd, targetCwd: worktreePath });
+}
+
+async function rollbackFailedWorktreeCreation(options: {
+  cwd: string;
+  worktreePath: string | null;
+  branchName: string | null;
+  branchTip: string | null;
+  clearJournal: () => Promise<void>;
+  cause: unknown;
+}): Promise<never> {
+  let cleanupError: unknown;
+  try {
+    await cleanupOrphanedWorktreeAndBranch({
+      cwd: options.cwd,
+      worktreePath: options.worktreePath,
+      branchName: options.branchName,
+      branchTip: options.branchTip,
+    });
+    await options.clearJournal();
+  } catch (rollbackError) {
+    cleanupError = rollbackError;
+  }
+  if (cleanupError) {
+    const primary = options.cause instanceof Error ? options.cause.message : String(options.cause);
+    const cleanupMsg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+    const failure = new Error(`${primary}; worktree creation cleanup failed: ${cleanupMsg}`, {
+      cause: options.cause,
+    });
+    Object.assign(failure, { cleanupError });
+    throw failure;
+  }
+  throw options.cause;
+}
+
 async function createWorktreeAtRepositoryRoot({
   cwd,
   source,
@@ -2253,15 +2507,12 @@ async function createWorktreeAtRepositoryRoot({
   paseoHome,
   worktreesRoot,
   worktreePath: explicitWorktreePath,
+  untrustedSource,
+  onPendingCreationJournal,
 }: CreateWorktreeOptions): Promise<
   Omit<CreatedWorktree, "branchName"> & { branchName: string | null }
 > {
-  const branchesBefore =
-    source.kind === "checkout-branch" ||
-    source.kind === "checkout-change-request" ||
-    source.kind === "checkout-github-pr"
-      ? await listLocalBranchNames(cwd)
-      : new Set<string>();
+  const branchesBefore = await listLocalBranchNames(cwd);
   const sourcePlan = await resolveWorktreeSourcePlan({
     cwd,
     source,
@@ -2273,32 +2524,56 @@ async function createWorktreeAtRepositoryRoot({
     fetchedBranch && !branchesBefore.has(fetchedBranch)
       ? await readLocalBranchTip(cwd, fetchedBranch)
       : null;
+  const createdBranchName = resolveCreatedBranchName(sourcePlan, fetchedBranch, branchesBefore);
+  const journalId = paseoHome ? randomUUID() : null;
+  let worktreePath: string | null = null;
+  let worktreeAdded = false;
+  let createdBranchTip: string | null = fetchedTip;
+
+  const saveJournal = async (targetPath: string, branchTip: string | null) => {
+    if (!paseoHome || !journalId) return;
+    await writePendingWorktreeCreation(paseoHome, {
+      version: 1,
+      id: journalId,
+      repoRoot: cwd,
+      worktreePath: targetPath,
+      branchName: createdBranchName,
+      createdBranch: createdBranchName !== null,
+      branchTip,
+      createdAt: new Date().toISOString(),
+    });
+  };
+  const clearJournal = async () => {
+    if (paseoHome && journalId) {
+      await removePendingWorktreeCreation(paseoHome, journalId);
+    }
+  };
+
   try {
-    let worktreePath =
+    worktreePath =
       explicitWorktreePath ??
       (await resolveDefaultWorktreePath({ cwd, paseoHome, worktreesRoot, worktreeSlug }));
     await mkdir(dirname(worktreePath), { recursive: true });
+    await saveJournal(worktreePath, createdBranchTip);
 
     // Primitive owner for `git worktree add`; callers route through createWorktreeCore.
     await runGitCommand(["worktree", "add", worktreePath, ...sourcePlan.addArguments], {
       cwd,
       timeout: 120_000,
     });
+    worktreeAdded = true;
     worktreePath = await normalizePathForOwnership(worktreePath);
-
-    if (sourcePlan.branchName) {
-      await applyWorktreeRemotePlan(cwd, sourcePlan.branchName, sourcePlan);
+    if (createdBranchName && createdBranchTip === null) {
+      createdBranchTip = await readLocalBranchTip(cwd, createdBranchName);
     }
+    await saveJournal(worktreePath, createdBranchTip);
+    await applyCreatedWorktreePostAdd({ cwd, worktreePath, sourcePlan, untrustedSource });
 
-    await writePaseoWorktreeMetadata(worktreePath, {
-      baseRefName: sourcePlan.metadataBaseRefName,
-      ...(sourcePlan.metadataBaseRef ? { baseRef: sourcePlan.metadataBaseRef } : {}),
-      ...(sourcePlan.changeRequestLookupTarget
-        ? { changeRequestLookupTarget: sourcePlan.changeRequestLookupTarget }
-        : {}),
-    });
-
-    await seedPaseoConfigFile({ sourceCwd: cwd, targetCwd: worktreePath });
+    if (onPendingCreationJournal) {
+      onPendingCreationJournal(clearJournal);
+    } else {
+      await clearJournal();
+    }
 
     return {
       branchName: sourcePlan.branchName,
@@ -2306,14 +2581,14 @@ async function createWorktreeAtRepositoryRoot({
       comparisonBaseRef: sourcePlan.metadataBaseRef ?? sourcePlan.metadataBaseRefName,
     };
   } catch (error) {
-    if (
-      fetchedBranch &&
-      fetchedTip &&
-      (await readLocalBranchTip(cwd, fetchedBranch)) === fetchedTip
-    ) {
-      await runGitCommand(["branch", "-D", fetchedBranch], { cwd }).catch(() => {});
-    }
-    throw error;
+    return rollbackFailedWorktreeCreation({
+      cwd,
+      worktreePath: worktreeAdded ? worktreePath : null,
+      branchName: createdBranchName,
+      branchTip: createdBranchTip,
+      clearJournal,
+      cause: error,
+    });
   }
 }
 

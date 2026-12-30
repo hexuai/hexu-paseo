@@ -88,7 +88,16 @@ async function createPaseoWorktreeWithPriority(
   deps: CreatePaseoWorktreeDeps,
 ): Promise<CreatePaseoWorktreeResult> {
   const workspaceCwdPlan = await planWorkspaceCwdForWorktree(input.cwd, deps.workspaceGitService);
-  const createdWorktree = await createWorktreeCore(input, deps);
+  const pendingJournal: { clear: (() => Promise<void>) | null } = { clear: null };
+  const createdWorktree = await createWorktreeCore(
+    {
+      ...input,
+      onPendingCreationJournal: (clear) => {
+        pendingJournal.clear = clear;
+      },
+    },
+    deps,
+  );
   try {
     if (createdWorktree.created) {
       await deps.lifecycle?.wait(
@@ -138,6 +147,7 @@ async function createPaseoWorktreeWithPriority(
       caller: input.caller,
     });
 
+    await pendingJournal.clear?.();
     deps.github.invalidate({ cwd: createdWorktree.worktree.worktreePath });
 
     return {
@@ -149,23 +159,31 @@ async function createPaseoWorktreeWithPriority(
     };
   } catch (error) {
     if (!createdWorktree.created) {
+      await pendingJournal.clear?.();
       throw error;
     }
-    return rollbackCreatedPaseoWorktree(
-      {
-        cwd: createdWorktree.repoRoot,
-        worktreePath: createdWorktree.worktree.worktreePath,
-        teardownCwds: [],
-        paseoHome: input.paseoHome,
-        worktreesBaseRoot: input.worktreesRoot,
-        worktreeManagers: deps.worktreeManagers,
-        worktreeManagerPluginId: createdWorktree.worktree.worktreeManagerPluginId ?? null,
-        removeReason: "rollback",
-        untrusted: Boolean(createdWorktree.untrustedSource),
-        caller: input.caller,
-      },
-      error,
-    );
+    try {
+      return await rollbackCreatedPaseoWorktree(
+        {
+          cwd: createdWorktree.repoRoot,
+          worktreePath: createdWorktree.worktree.worktreePath,
+          teardownCwds: [],
+          paseoHome: input.paseoHome,
+          worktreesBaseRoot: input.worktreesRoot,
+          worktreeManagers: deps.worktreeManagers,
+          worktreeManagerPluginId: createdWorktree.worktree.worktreeManagerPluginId ?? null,
+          removeReason: "rollback",
+          untrusted: Boolean(createdWorktree.untrustedSource),
+          caller: input.caller,
+        },
+        error,
+      );
+    } catch (rollbackError) {
+      if (!("cleanupError" in (rollbackError as Record<string, unknown>))) {
+        await pendingJournal.clear?.();
+      }
+      throw rollbackError;
+    }
   }
 }
 

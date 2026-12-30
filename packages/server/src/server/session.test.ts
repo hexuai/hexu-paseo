@@ -7444,6 +7444,157 @@ test("reload and resume report the stored row count without reading the whole hi
   }
 });
 
+test("H3: refresh_agent_request with onlyIfIdle rejects with agent_busy without interrupting active turn", async () => {
+  const h = await createRealSessionCommandsHarness();
+  try {
+    const agent = await h.manager.createAgent(
+      { provider: "claude", cwd: h.workdir },
+      h.randomUUID(),
+      { workspaceId: undefined },
+    );
+    const live = h.manager.getAgent(agent.id)!;
+    let finishTurn!: () => void;
+    let interruptCount = 0;
+    const session = live.session;
+    const origStartTurn = session.startTurn.bind(session);
+    let sessionListener: ((event: AgentStreamEvent) => void) | null = null;
+    const origSub = session.subscribe.bind(session);
+    session.subscribe = (cb) => {
+      sessionListener = cb;
+      return origSub(cb);
+    };
+    session.interrupt = async () => {
+      interruptCount += 1;
+    };
+    session.startTurn = async () => {
+      void new Promise<void>((resolve) => {
+        finishTurn = () => {
+          sessionListener?.({ type: "turn_completed", provider: "claude", turnId: "held-1" });
+          resolve();
+        };
+      });
+      return { turnId: "held-1" };
+    };
+    // Trigger subscription capture via a quick reload while idle.
+    await h.manager.reloadAgentSession(agent.id);
+    const reloadedSession = h.manager.getAgent(agent.id)!.session;
+    let activeListener: ((event: AgentStreamEvent) => void) | null = null;
+    const sub2 = reloadedSession.subscribe.bind(reloadedSession);
+    reloadedSession.subscribe = (cb) => {
+      activeListener = cb;
+      return sub2(cb);
+    };
+    reloadedSession.interrupt = async () => {
+      interruptCount += 1;
+    };
+    // Start a real in-flight turn by patching startTurn on the live session.
+    const emitToManager = () => {
+      activeListener?.({ type: "turn_completed", provider: "claude", turnId: "held-2" });
+    };
+    reloadedSession.startTurn = async () => {
+      return { turnId: "held-2" };
+    };
+    void origStartTurn;
+    void finishTurn;
+    void emitToManager;
+
+    const runPromise = h.manager.runAgent(agent.id, "keep running").catch(() => undefined);
+    await expect.poll(() => h.manager.hasInFlightRun(agent.id)).toBe(true);
+    const logCountBefore = h.messages.filter((m) => m.type === "activity_log").length;
+
+    await h.session.handleMessage({
+      type: "refresh_agent_request",
+      agentId: agent.id,
+      requestId: "req-idle-busy",
+      onlyIfIdle: true,
+    });
+
+    const rpcError = h.messages.find(
+      (m) => m.type === "rpc_error" && m.payload.requestId === "req-idle-busy",
+    );
+    expect(rpcError).toMatchObject({
+      type: "rpc_error",
+      payload: {
+        requestId: "req-idle-busy",
+        requestType: "refresh_agent_request",
+        code: "agent_busy",
+      },
+    });
+    expect(interruptCount).toBe(0);
+    expect(h.manager.hasInFlightRun(agent.id)).toBe(true);
+    // Busy refusal on onlyIfIdle should not spam user activity_log with errors.
+    expect(h.messages.filter((m) => m.type === "activity_log").length).toBe(logCountBefore);
+    void runPromise;
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("H16: delete_agent_request abandons delete and keeps record intact when close() rejects", async () => {
+  const h = await createRealSessionCommandsHarness();
+  try {
+    const agent = await h.manager.createAgent(
+      { provider: "claude", cwd: h.workdir, title: "Must Survive Failed Close" },
+      h.randomUUID(),
+      { workspaceId: undefined },
+    );
+    await h.manager.runAgent(agent.id, "Important history", { clientMessageId: "h16-msg" });
+    await h.manager.flush();
+
+    const liveSession = h.manager.getAgent(agent.id)!.session;
+    const origClose = liveSession.close.bind(liveSession);
+    let failCloseOnce = true;
+    liveSession.close = async () => {
+      if (failCloseOnce) {
+        failCloseOnce = false;
+        throw new Error("provider refused close");
+      }
+      return origClose();
+    };
+
+    await h.session.handleMessage({
+      type: "delete_agent_request",
+      agentId: agent.id,
+      requestId: "req-del-fail",
+    });
+
+    // Must emit rpc_error and NOT agent_deleted, and agent + storage record + history stay intact.
+    expect(
+      h.messages.find((m) => m.type === "rpc_error" && m.payload.requestId === "req-del-fail"),
+    ).toMatchObject({
+      type: "rpc_error",
+      payload: {
+        requestId: "req-del-fail",
+        requestType: "delete_agent_request",
+        error: expect.stringContaining("provider refused close"),
+      },
+    });
+    expect(h.messages.some((m) => m.type === "agent_deleted")).toBe(false);
+    expect(h.manager.getAgent(agent.id)).not.toBeNull();
+    expect(await h.storage.get(agent.id)).not.toBeNull();
+    expect((await h.manager.fetchTimeline(agent.id, { limit: 10 })).rows.length).toBeGreaterThan(0);
+
+    // Retry succeeds once close() succeeds.
+    await h.session.handleMessage({
+      type: "delete_agent_request",
+      agentId: agent.id,
+      requestId: "req-del-ok",
+    });
+    expect(
+      h.messages.some(
+        (m) =>
+          m.type === "agent_deleted" &&
+          m.payload.agentId === agent.id &&
+          m.payload.requestId === "req-del-ok",
+      ),
+    ).toBe(true);
+    expect(h.manager.getAgent(agent.id)).toBeNull();
+    expect(await h.storage.get(agent.id)).toBeNull();
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("committed provider switch crash reconciles before trusting stored commands", async () => {
   const h = await createRealSessionCommandsHarness();
   try {

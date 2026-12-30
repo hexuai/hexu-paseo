@@ -4202,4 +4202,207 @@ describe("ScheduleService", () => {
     expect(await service.completeForAgent(agentId)).toBe(1);
     expect(await service.completeForAgent(agentId)).toBe(0);
   });
+
+  test("H14: keeps a surviving scheduled run and its workspace on restart until the agent finishes", async () => {
+    const survivingAgentId = "44444444-4444-4444-8444-444444444444";
+    const workspaceId = "wks_h14_surviving";
+    let finishSurvivingAgent!: (result: {
+      status: "idle" | "error";
+      permission: null;
+      lastMessage: string | null;
+    }) => void;
+    const waitPromise = new Promise<{
+      status: "idle" | "error";
+      permission: null;
+      lastMessage: string | null;
+    }>((resolve) => {
+      finishSurvivingAgent = resolve;
+    });
+
+    const firstService = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner: async () => new Promise(() => {}),
+    });
+    const created = await firstService.create({
+      prompt: "scheduled work",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: {
+        type: "new-agent",
+        config: {
+          provider: "claude",
+          cwd: tempDir,
+          archiveOnFinish: true,
+        },
+      },
+    });
+    const store = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
+    await store.update(created.id, (current) => ({
+      ...current,
+      runs: [
+        {
+          id: "run-surviving-1",
+          scheduledFor: now.toISOString(),
+          startedAt: now.toISOString(),
+          endedAt: null,
+          status: "running",
+          agentId: survivingAgentId,
+          workspaceId,
+          output: null,
+          error: null,
+        },
+      ],
+    }));
+
+    const archiveWorkspace = vi.fn(async () => {});
+    const restartedService = new ScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentStorage,
+      agentManager: {
+        getAgent: (id) => (id === survivingAgentId ? ({ id } as never) : null),
+        waitForAgentEvent: vi.fn(async () => waitPromise),
+        hasInFlightRun: () => true,
+        reloadAgentSession: vi.fn(),
+        reloadStalePluginSession: vi.fn(),
+        tryRunOutOfBand: vi.fn(),
+        replaceAgentRun: vi.fn(),
+        steerOrReplaceActiveTurn: vi.fn(),
+        streamAgent: vi.fn(),
+        loadAgent: vi.fn(),
+        resumeStoredAgent: vi.fn(),
+        runAgent: vi.fn(),
+        setDaemonBackgroundWork: vi.fn(),
+        removeDaemonBackgroundWork: vi.fn(),
+        supersedePendingResume: vi.fn(),
+      } as never,
+      createAgent: vi.fn() as never,
+      createDirectoryWorkspace: vi.fn() as never,
+      createPaseoWorktreeWorkspace: vi.fn() as never,
+      archiveWorkspace,
+      isAgentSurviving: async (id) => id === survivingAgentId,
+      now: () => now,
+    });
+
+    await restartedService.recover();
+
+    // Run must remain running and workspace must NOT be archived while agent survives.
+    const duringRun = await restartedService.inspect(created.id);
+    expect(duringRun?.runs[0]).toMatchObject({
+      id: "run-surviving-1",
+      status: "running",
+      agentId: survivingAgentId,
+      workspaceId,
+    });
+    expect(archiveWorkspace).not.toHaveBeenCalled();
+
+    // Once the surviving agent completes, the run finalizes and archives its workspace.
+    finishSurvivingAgent({ status: "idle", permission: null, lastMessage: "done" });
+    await expect
+      .poll(async () => (await restartedService.inspect(created.id))?.runs[0]?.status, {
+        timeout: 10_000,
+      })
+      .toBe("succeeded");
+    await expect.poll(() => archiveWorkspace.mock.calls.length, { timeout: 10_000 }).toBe(1);
+    expect(archiveWorkspace).toHaveBeenCalledWith(workspaceId);
+    const afterFinish = await restartedService.inspect(created.id);
+    expect(afterFinish?.runs[0]?.cleanupPending).toBeUndefined();
+  });
+
+  test("H14: persists cleanupPending when restart workspace archive fails and retries on next recovery", async () => {
+    const deadAgentId = "55555555-5555-4555-8555-555555555555";
+    const workspaceId = "wks_h14_retry_cleanup";
+
+    const firstService = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner: async () => ({ agentId: null, output: "ok" }),
+    });
+    const created = await firstService.create({
+      prompt: "scheduled work",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: {
+        type: "new-agent",
+        config: {
+          provider: "claude",
+          cwd: tempDir,
+          archiveOnFinish: true,
+        },
+      },
+    });
+    const store = new ScheduleStore(join(tempDir, "schedules"), createTestLogger());
+    await store.update(created.id, (current) => ({
+      ...current,
+      runs: [
+        {
+          id: "run-dead-1",
+          scheduledFor: now.toISOString(),
+          startedAt: now.toISOString(),
+          endedAt: null,
+          status: "running",
+          agentId: deadAgentId,
+          workspaceId,
+          output: null,
+          error: null,
+        },
+      ],
+    }));
+
+    const archiveWorkspace = vi
+      .fn<(_workspaceId: string) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("archive failed once"))
+      .mockResolvedValueOnce(undefined);
+
+    const makeRestarted = () =>
+      new ScheduleService({
+        paseoHome: tempDir,
+        logger: createTestLogger(),
+        agentStorage,
+        agentManager: {
+          getAgent: () => null,
+          waitForAgentEvent: vi.fn(),
+          hasInFlightRun: () => false,
+          reloadAgentSession: vi.fn(),
+          reloadStalePluginSession: vi.fn(),
+          tryRunOutOfBand: vi.fn(),
+          replaceAgentRun: vi.fn(),
+          steerOrReplaceActiveTurn: vi.fn(),
+          streamAgent: vi.fn(),
+          loadAgent: vi.fn(),
+          resumeStoredAgent: vi.fn(),
+          runAgent: vi.fn(),
+          setDaemonBackgroundWork: vi.fn(),
+          removeDaemonBackgroundWork: vi.fn(),
+          supersedePendingResume: vi.fn(),
+        } as never,
+        createAgent: vi.fn() as never,
+        createDirectoryWorkspace: vi.fn() as never,
+        createPaseoWorktreeWorkspace: vi.fn() as never,
+        archiveWorkspace,
+        isAgentSurviving: () => false,
+        now: () => now,
+      });
+
+    const restart1 = makeRestarted();
+    await restart1.recover();
+    expect(archiveWorkspace).toHaveBeenCalledTimes(1);
+    const afterFirstRestart = await restart1.inspect(created.id);
+    expect(afterFirstRestart?.runs[0]).toMatchObject({
+      id: "run-dead-1",
+      status: "failed",
+      cleanupPending: true,
+    });
+
+    const restart2 = makeRestarted();
+    await restart2.recover();
+    expect(archiveWorkspace).toHaveBeenCalledTimes(2);
+    const afterSecondRestart = await restart2.inspect(created.id);
+    expect(afterSecondRestart?.runs[0]?.cleanupPending).toBeUndefined();
+  });
 });
