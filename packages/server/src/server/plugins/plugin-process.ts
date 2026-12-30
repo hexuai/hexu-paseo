@@ -5,7 +5,7 @@ import { evaluateBundle } from "./bundle-evaluator.js";
 import { safeParseSkippingUnknownVariants } from "@getpaseo/protocol/validation/unknown-variants";
 import {
   buildContractPermissionsCatalog,
-  PluginProcessRequestSchema,
+  parsePluginProcessRequest,
   TunnelEventSchema,
   TunnelProviderStatusSchema,
   type PluginProcessMessage,
@@ -63,15 +63,35 @@ import {
   ProviderUpdateReportSchema,
   ProviderUpdateResultSchema,
 } from "@getpaseo/plugin/server/provider";
-import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "@getpaseo/client";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
-import { DaemonClient, SDK_CLIENT_CAPABILITIES } from "@getpaseo/client/internal/daemon-client";
 import { createPluginDaemonTransportFactory } from "./daemon-transport.js";
 import { createPluginClientId } from "./plugin-session-identity.js";
 
 import { PluginSettingsStore } from "./settings/index.js";
 import { readPluginProviderIcon } from "./provider-icon.js";
-import { initializeEnvironmentProxy } from "../network/index.js";
+import { isProviderProcessRequest, TunneledProviderProcesses } from "./provider-process-tunnel.js";
+
+interface PluginClientRuntime {
+  createPaseoApi: typeof import("@getpaseo/client").createPaseoApi;
+  DaemonClient: typeof import("@getpaseo/client/internal/daemon-client").DaemonClient;
+  SDK_CLIENT_CAPABILITIES: typeof import("@getpaseo/client/internal/daemon-client").SDK_CLIENT_CAPABILITIES;
+}
+
+let pluginClientRuntimePromise: Promise<PluginClientRuntime> | null = null;
+
+function loadPluginClientRuntime(): Promise<PluginClientRuntime> {
+  pluginClientRuntimePromise ??= Promise.all([
+    import("@getpaseo/client"),
+    import("@getpaseo/client/internal/daemon-client"),
+  ]).then(([clientMod, daemonClientMod]) => ({
+    createPaseoApi: clientMod.createPaseoApi,
+    DaemonClient: daemonClientMod.DaemonClient,
+    SDK_CLIENT_CAPABILITIES: daemonClientMod.SDK_CLIENT_CAPABILITIES,
+  }));
+  return pluginClientRuntimePromise;
+}
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -216,6 +236,7 @@ export function createPluginWorker(options: {
     { connection: ProviderConnection; unsubscribe: () => void; closing?: Promise<void> }
   >();
   const pendingProviderConnections = new Map<string, { tombstoned: boolean }>();
+  const providerProcesses = new TunneledProviderProcesses((message) => send(message));
   const installationRequests = new Map<string, AbortController>();
   const notificationRequests = new Map<
     string,
@@ -629,7 +650,12 @@ export function createPluginWorker(options: {
     pendingProviderConnections.set(message.connectionId, pending);
     let connection: ProviderConnection;
     try {
-      connection = await provider.connect(message.request);
+      connection = await provider.connect({
+        ...message.request,
+        ...(message.request.capabilities.includes("session.host_process")
+          ? { openProcess: providerProcesses.opener(message.connectionId) }
+          : {}),
+      });
     } catch (error) {
       pendingProviderConnections.delete(message.connectionId);
       if (pending.tombstoned || stopping) return;
@@ -710,15 +736,18 @@ export function createPluginWorker(options: {
     },
   });
 
-  function createPluginDaemonClient(clientOptions: {
-    url: string;
-    clientId: string;
-    appVersion: string;
-    reconnect: boolean;
-    transportFactory: typeof transportFactory;
-    closedMessage?: string;
-  }): DaemonClient {
-    return new DaemonClient({
+  function createPluginDaemonClient(
+    runtime: PluginClientRuntime,
+    clientOptions: {
+      url: string;
+      clientId: string;
+      appVersion: string;
+      reconnect: boolean;
+      transportFactory: typeof transportFactory;
+      closedMessage?: string;
+    },
+  ): DaemonClient {
+    return new runtime.DaemonClient({
       url: clientOptions.url,
       clientId: clientOptions.clientId,
       clientType: "cli",
@@ -726,7 +755,7 @@ export function createPluginWorker(options: {
       reconnect: { enabled: clientOptions.reconnect },
       transportFactory: clientOptions.transportFactory,
       closedMessage: clientOptions.closedMessage,
-      capabilities: { ...SDK_CLIENT_CAPABILITIES, [CLIENT_CAPS.projectlessWorkspaces]: true },
+      capabilities: { ...runtime.SDK_CLIENT_CAPABILITIES, [CLIENT_CAPS.projectlessWorkspaces]: true },
       // The channel is a pipe to the daemon (or an in-process queue for built-in plugins); its
       // loss is reported directly, so a 10 s ping would only wake both sides.
       livenessHeartbeat: false,
@@ -737,8 +766,9 @@ export function createPluginWorker(options: {
     paseo: PaseoApi;
     dispose(): Promise<void>;
   }> {
+    const clientRuntime = await loadPluginClientRuntime();
     let closePromise: Promise<void> | null = null;
-    const client = createPluginDaemonClient({
+    const client = createPluginDaemonClient(clientRuntime, {
       url: `ipc://plugin/${encodeURIComponent(initializedPluginId)}/scope/${encodeURIComponent(callScopeId)}`,
       clientId: `${createPluginClientId(initializedPluginId)}:scope:${callScopeId}`,
       appVersion: initializedAppVersion,
@@ -763,7 +793,7 @@ export function createPluginWorker(options: {
         daemonClient?.getLastServerInfoMessage(),
       ),
     });
-    const api = createPaseoApi(client);
+    const api = clientRuntime.createPaseoApi(client);
     let disposed = false;
     const scope = {
       paseo: api,
@@ -792,9 +822,10 @@ export function createPluginWorker(options: {
   }
 
   async function initialize(message: Extract<PluginProcessRequest, { type: "initialize" }>) {
+    const clientRuntime = await loadPluginClientRuntime();
     initializedPluginId = message.pluginId;
     initializedAppVersion = message.appVersion;
-    daemonClient = createPluginDaemonClient({
+    daemonClient = createPluginDaemonClient(clientRuntime, {
       url: `ipc://plugin/${encodeURIComponent(message.pluginId)}`,
       clientId: createPluginClientId(message.pluginId),
       appVersion: message.appVersion,
@@ -802,7 +833,7 @@ export function createPluginWorker(options: {
       reconnect: true,
       transportFactory,
     });
-    paseo = createPaseoApi(daemonClient);
+    paseo = clientRuntime.createPaseoApi(daemonClient);
     await daemonClient.connect();
     settingsStore = message.settingsDirectory
       ? new PluginSettingsStore(message.settingsDirectory, (settingsId) =>
@@ -1156,7 +1187,7 @@ export function createPluginWorker(options: {
     message: PluginProcessRequest,
   ): message is Extract<
     PluginProcessRequest,
-    { type: "provider.connect" | "provider.send" | "provider.close" }
+    { type: "provider.connect" | "provider.send" | "provider.close" | `provider.process.${string}` }
   > {
     if (message.type === "provider.connect") {
       void connectProvider(message).catch((error) => {
@@ -1185,6 +1216,10 @@ export function createPluginWorker(options: {
       void closeProviderConnection(message.connectionId);
       return true;
     }
+    if (isProviderProcessRequest(message)) {
+      providerProcesses.handle(message);
+      return true;
+    }
     return false;
   }
 
@@ -1205,7 +1240,7 @@ export function createPluginWorker(options: {
   }
 
   function handleMessage(rawMessage: unknown): void {
-    const parsed = PluginProcessRequestSchema.safeParse(rawMessage);
+    const parsed = parsePluginProcessRequest(rawMessage);
     if (!parsed.success) {
       rejectInvalidProcessRequest(rawMessage, parsed.error.message);
       return;
@@ -1642,7 +1677,8 @@ export function createPluginWorker(options: {
   return { shutdown };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+/** Serves the daemon over this process's IPC channel. `load` turns the received bundle into the plugin. */
+export function runPluginProcess(load: (bundle: string) => PluginServerContribution): void {
   let worker: ReturnType<typeof createPluginWorker> | null = null;
   let closedByShutdown = false;
   const handlers = new Set<(message: PluginProcessRequest) => void>();
@@ -1669,17 +1705,39 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   process.once("disconnect", () => {
     if (!closedByShutdown) process.exit(0);
   });
+  let initializing: Promise<void> | null = null;
+  const queuedMessages: unknown[] = [];
+  const deliverMessage = (raw: unknown) => {
+    if (worker) for (const handler of handlers) handler(raw as PluginProcessRequest);
+  };
   process.on("message", (raw) => {
-    const parsed = PluginProcessRequestSchema.safeParse(raw);
-    if (!worker && parsed.success && parsed.data.type === "initialize") {
-      try {
-        initializeEnvironmentProxy();
-        worker = createPluginWorker({ channel, contribute: evaluateBundle(parsed.data.bundle) });
-      } catch (error) {
-        channel.send({ type: "fatal", error: describeError(error) });
+    if (initializing) {
+      queuedMessages.push(raw);
+      return;
+    }
+    if (!worker) {
+      const parsed = parsePluginProcessRequest(raw);
+      if (parsed.success && parsed.data.type === "initialize") {
+        const bundle = parsed.data.bundle;
+        initializing = (async () => {
+          try {
+            const { initializeEnvironmentProxy } = await import("../network/index.js");
+            initializeEnvironmentProxy();
+            worker = createPluginWorker({ channel, contribute: load(bundle) });
+            deliverMessage(raw);
+            for (const queued of queuedMessages.splice(0)) deliverMessage(queued);
+          } catch (error) {
+            queuedMessages.length = 0;
+            channel.send({ type: "fatal", error: describeError(error) });
+          } finally {
+            initializing = null;
+          }
+        })();
         return;
       }
     }
-    if (worker) for (const handler of handlers) handler(raw as PluginProcessRequest);
+    deliverMessage(raw);
   });
 }
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) runPluginProcess(evaluateBundle);

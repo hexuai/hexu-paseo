@@ -4,6 +4,9 @@ import {
   deriveWorktreeProjectHash,
   deletePaseoWorktree as deletePaseoWorktreePrimitive,
   readWorktreeHead,
+  readWorktreeRegistration,
+  readGitWorktreeEntries,
+  isBranchCheckedOut,
   isPaseoOwnedWorktreeCwd,
   listPaseoWorktrees,
   mapWorkspaceCwdToWorktree,
@@ -29,6 +32,7 @@ import {
 import { join } from "path";
 import { createServer, type AddressInfo, type Socket } from "net";
 import { createRealpathAwarePathMatcher } from "./path";
+import { CheckoutReadSession } from "./checkout-read-session";
 import { createTempDirSync, removeTempDir, removeTempDirSync } from "../test-utils/temp-dir.js";
 
 function runWorktreeSetupCommands(
@@ -114,6 +118,51 @@ async function startSilentRemote(): Promise<{
   };
 }
 
+it("reads chunked worktree porcelain across UTF-8 and record boundaries", async () => {
+  const listedPath = "/repo/新\nname ";
+  const result = await readGitWorktreeEntries("/repo", async (_args, options) => {
+    const output = Buffer.from(
+      `worktree ${listedPath}\0HEAD aabb\0branch refs/heads/feature\0\0worktree /bare\0bare`,
+    );
+    for (const byte of output) options.onStdout!(Buffer.from([byte]));
+    return { stdout: "", stderr: "", exitCode: 0, signal: null, truncated: false };
+  });
+  expect(result).toEqual({
+    exact: true,
+    entries: [
+      { path: listedPath, head: "aabb", branchName: "feature" },
+      { path: "/bare", isBare: true, unusable: true },
+    ],
+  });
+});
+
+it("falls back to buffered line porcelain only when Git rejects NUL mode", async () => {
+  const result = await readGitWorktreeEntries("/repo", async (args) => {
+    const exact = args.includes("-z");
+    return {
+      stdout: exact ? "ignored" : "worktree /repo/checkout \r\nHEAD aabb\r\n",
+      stderr: "",
+      exitCode: exact ? 129 : 0,
+      signal: null,
+      truncated: false,
+    };
+  });
+  expect(result).toEqual({ exact: false, entries: [{ path: "/repo/checkout ", head: "aabb" }] });
+});
+
+it("finds checked-out branches only in a successful worktree listing", async () => {
+  const run: NonNullable<Parameters<typeof isBranchCheckedOut>[2]> = async (args, options) => {
+    const exact = args.includes("-z");
+    const output = exact
+      ? "worktree /ignored\0branch refs/heads/ignored\0\0"
+      : "worktree /repo\r\nbranch refs/heads/main\r\n\r\nworktree /other\r\nbranch refs/heads/feature";
+    options.onStdout!(Buffer.from(output));
+    return { stdout: "", stderr: "", exitCode: exact ? 129 : 0, signal: null, truncated: false };
+  };
+  await expect(isBranchCheckedOut("/repo", "feature", run)).resolves.toBe(true);
+  await expect(isBranchCheckedOut("/repo", "ignored", run)).resolves.toBe(false);
+});
+
 describe("paseo worktree manager", () => {
   let tempDir: string;
   let repoDir: string;
@@ -156,6 +205,24 @@ describe("paseo worktree manager", () => {
     cpSync(getTemplateRepoDir(), repoDir, { recursive: true });
   });
 
+  it.skipIf(process.platform === "win32")(
+    "recognizes registered worktree paths and their symlink aliases",
+    async () => {
+      const checkout = join(tempDir, "checkout");
+      const alias = join(tempDir, "alias");
+      execFileSync("git", ["worktree", "add", "--detach", checkout], { cwd: repoDir });
+      symlinkSync(checkout, alias, "dir");
+      const registration = await readWorktreeRegistration(
+        checkout,
+        join(repoDir, ".git"),
+        new CheckoutReadSession(),
+      );
+
+      expect(await registration.contains(checkout)).toBe(true);
+      expect(await registration.contains(alias)).toBe(true);
+      expect(await registration.contains(join(alias, "unregistered"))).toBe(false);
+    },
+  );
   function cloneBareRepository(): string {
     const bareRepo = join(tempDir, "bare.git");
     execFileSync("git", ["clone", "--bare", "-q", repoDir, bareRepo]);

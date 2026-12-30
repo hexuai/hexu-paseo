@@ -387,6 +387,8 @@ export const fr: TranslationResources = {
   agentStream: {
     empty: "Commencez à discuter avec cet agent…",
     scrollToBottom: "Faire défiler vers le bas",
+    outlineOlder: "Messages plus anciens",
+    outlineNewer: "Messages plus récents",
     historyLoadFailed: "Impossible de charger l’historique de l’agent",
     messageCapped: "Ce message a été tronqué ({{bytes}} octets).",
     permission: {
@@ -780,6 +782,8 @@ export const fr: TranslationResources = {
         subtitle: "Ouvrez cet espace de travail dans Electron pour utiliser le navigateur intégré.",
       },
       session: "Session de navigateur {{browserId}}",
+      localOnly:
+        "Saisissez une URL localhost pour l’afficher ici. Les autres sites s’ouvrent dans votre navigateur.",
       profiles: {
         default: "Par défaut",
         label: "Profil de navigateur : {{profile}}",
@@ -1500,6 +1504,7 @@ export const fr: TranslationResources = {
       heading: "Affichage",
       sort: {
         label: "Tri",
+        name: "Nom",
         created: "Création",
         manual: "Manuel",
         lastPrompt: "Dernier prompt",

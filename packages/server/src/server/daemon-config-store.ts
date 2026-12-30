@@ -53,6 +53,11 @@ interface SupportedMutableConfigPatch {
   usage?: { enabled: boolean };
   // COMPAT(legacyToolsConfig): added in v0.18.2, remove after 2027-06-01.
   browserTools?: { enabled?: boolean };
+  git?: {
+    maxProcessesPerSecond?: number;
+    maxProcessConcurrency?: number;
+    useUgit?: boolean;
+  };
   providers?: MutableDaemonConfig["providers"];
   removeProviders?: string[];
   metadataGeneration?: Partial<MutableDaemonConfig["metadataGeneration"]>;
@@ -326,6 +331,7 @@ const RELOADABLE_PATHS = [
   "daemon.trustedProxies",
   "daemon.git.maxProcessesPerSecond",
   "daemon.git.maxProcessConcurrency",
+  "daemon.git.useUgit",
   "daemon.autoArchiveAfterMerge",
   "daemon.enableTerminalAgentHooks",
   "daemon.appendSystemPrompt",
@@ -364,6 +370,7 @@ const PERSISTED_TO_MUTABLE_PATH = new Map<string, string>([
   ["daemon.trustedProxies", "trustedProxies"],
   ["daemon.git.maxProcessesPerSecond", "git.maxProcessesPerSecond"],
   ["daemon.git.maxProcessConcurrency", "git.maxProcessConcurrency"],
+  ["daemon.git.useUgit", "git.useUgit"],
   ["daemon.autoArchiveAfterMerge", "autoArchiveAfterMerge"],
   ["daemon.enableTerminalAgentHooks", "enableTerminalAgentHooks"],
   ["daemon.appendSystemPrompt", "appendSystemPrompt"],
@@ -555,6 +562,19 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
       : {}),
     ...(patch.browserTools?.enabled !== undefined
       ? { browserTools: { enabled: patch.browserTools.enabled } }
+      : {}),
+    ...(patch.git !== undefined
+      ? {
+          git: {
+            ...(patch.git.maxProcessesPerSecond !== undefined
+              ? { maxProcessesPerSecond: patch.git.maxProcessesPerSecond }
+              : {}),
+            ...(patch.git.maxProcessConcurrency !== undefined
+              ? { maxProcessConcurrency: patch.git.maxProcessConcurrency }
+              : {}),
+            ...(patch.git.useUgit !== undefined ? { useUgit: patch.git.useUgit } : {}),
+          },
+        }
       : {}),
     ...(patch.providers !== undefined ? { providers: patch.providers } : {}),
     ...(patch.removeProviders !== undefined ? { removeProviders: patch.removeProviders } : {}),
@@ -1325,6 +1345,9 @@ function mergeMutableDaemonPatch(
   }
   mergeToolsDaemonPatch(next, patch);
   if (patch.usage) next.usage = patch.usage;
+  if (patch.git) {
+    next.git = { ...next.git, ...patch.git };
+  }
   if (patch.autoArchiveAfterMerge !== undefined) {
     next.autoArchiveAfterMerge = patch.autoArchiveAfterMerge;
   }

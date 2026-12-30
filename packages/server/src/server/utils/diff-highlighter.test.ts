@@ -5,8 +5,16 @@ import { describe, expect, it } from "vitest";
 import { setImmediate } from "node:timers/promises";
 import { measureMainThreadWork } from "../../test-utils/main-thread-work.js";
 import { SessionDelivery } from "../session/owned-subscriptions/index.js";
-import { highlightCode, highlightCodeWithBudget } from "@getpaseo/highlight";
 import {
+  highlightCode,
+  highlightCodeWithBudget,
+  HIGHLIGHT_MAX_SOURCE_BYTES,
+} from "@getpaseo/highlight";
+import {
+  buildFileContent,
+  exceedsSourceBudget,
+  hasOversizedLine,
+  HIGHLIGHT_MAX_SOURCE_BYTES as DIFF_HIGHLIGHT_MAX_SOURCE_BYTES,
   parseDiff,
   reconstructNewFile,
   reconstructOldFile,
@@ -419,6 +427,230 @@ ${SIMPLE_DIFF.replaceAll("example.ts", "other.ts")
     expect(parseDiff("")).toEqual([]);
     expect(parseDiff("   ")).toEqual([]);
   });
+
+  it("parses binary diffs for modified, new, and deleted files", () => {
+    const diff = [
+      "diff --git a/assets/logo.png b/assets/logo.png",
+      "index 1111111..2222222 100644",
+      "Binary files a/assets/logo.png and b/assets/logo.png differ",
+      "diff --git a/assets/added.png b/assets/added.png",
+      "new file mode 100644",
+      "index 0000000..3333333",
+      "Binary files /dev/null and b/assets/added.png differ",
+      "diff --git a/assets/removed.png b/assets/removed.png",
+      "deleted file mode 100644",
+      "index 4444444..0000000",
+      "Binary files a/assets/removed.png and /dev/null differ",
+      "",
+    ].join("\n");
+
+    expect(parseDiff(diff)).toEqual([
+      {
+        path: "assets/logo.png",
+        isNew: false,
+        isDeleted: false,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+      {
+        path: "assets/added.png",
+        isNew: true,
+        isDeleted: false,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+      {
+        path: "assets/removed.png",
+        isNew: false,
+        isDeleted: true,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+    ]);
+  });
+
+  it("parses renamed files both with and without hunk edits", () => {
+    const diff = [
+      "diff --git a/old-pure.ts b/new-pure.ts",
+      "similarity index 100%",
+      "rename from old-pure.ts",
+      "rename to new-pure.ts",
+      "diff --git a/old-edited.ts b/new-edited.ts",
+      "similarity index 80%",
+      "rename from old-edited.ts",
+      "rename to new-edited.ts",
+      "index 1234567..abcdefg 100644",
+      "--- a/old-edited.ts",
+      "+++ b/new-edited.ts",
+      "@@ -1,2 +1,2 @@ export function renamed() {",
+      "-const a = 1;",
+      "+const a = 2;",
+      " export { a };",
+      "",
+    ].join("\n");
+
+    expect(parseDiff(diff)).toEqual([
+      {
+        path: "new-pure.ts",
+        isNew: false,
+        isDeleted: false,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+      {
+        path: "new-edited.ts",
+        isNew: false,
+        isDeleted: false,
+        additions: 1,
+        deletions: 1,
+        hunks: [
+          {
+            oldStart: 1,
+            oldCount: 2,
+            newStart: 1,
+            newCount: 2,
+            lines: [
+              { type: "header", content: "@@ -1,2 +1,2 @@" },
+              { type: "remove", content: "const a = 1;" },
+              { type: "add", content: "const a = 2;" },
+              { type: "context", content: "export { a };" },
+            ],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("ignores no-newline-at-EOF markers and parses omitted hunk counts", () => {
+    const diff = [
+      "diff --git a/eof.ts b/eof.ts",
+      "index 1234567..abcdefg 100644",
+      "--- a/eof.ts",
+      "+++ b/eof.ts",
+      "@@ -1 +1,2 @@",
+      "-old",
+      "\\ No newline at end of file",
+      "+new",
+      "+second",
+      "\\ No newline at end of file",
+      "@@ -20,2 +21 @@ function tail() {",
+      "-x",
+      "-y",
+      "+z",
+      "",
+    ].join("\n");
+
+    expect(parseDiff(diff)).toEqual([
+      {
+        path: "eof.ts",
+        isNew: false,
+        isDeleted: false,
+        additions: 3,
+        deletions: 3,
+        hunks: [
+          {
+            oldStart: 1,
+            oldCount: 1,
+            newStart: 1,
+            newCount: 2,
+            lines: [
+              { type: "header", content: "@@ -1 +1,2 @@" },
+              { type: "remove", content: "old" },
+              { type: "add", content: "new" },
+              { type: "add", content: "second" },
+            ],
+          },
+          {
+            oldStart: 20,
+            oldCount: 2,
+            newStart: 21,
+            newCount: 1,
+            lines: [
+              { type: "header", content: "@@ -20,2 +21 @@" },
+              { type: "remove", content: "x" },
+              { type: "remove", content: "y" },
+              { type: "add", content: "z" },
+            ],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps prefixed diff --git lines inside hunk bodies and does not trigger header flags from body text", () => {
+    const diff = [
+      "diff --git a/docs.md b/docs.md",
+      "index 1234567..abcdefg 100644",
+      "--- a/docs.md",
+      "+++ b/docs.md",
+      "@@ -1,4 +1,6 @@",
+      " diff --git a/example.ts b/example.ts",
+      "-diff --git a/old.ts b/old.ts",
+      "+diff --git a/new.ts b/new.ts",
+      "+new file mode 100644",
+      "+deleted file mode 100644",
+      "+--- /dev/null",
+      "++++ /dev/null",
+      " end",
+      "",
+    ].join("\n");
+
+    const files = parseDiff(diff);
+    expect(files).toHaveLength(1);
+    expect(files[0]).toEqual({
+      path: "docs.md",
+      isNew: false,
+      isDeleted: false,
+      additions: 5,
+      deletions: 1,
+      hunks: [
+        {
+          oldStart: 1,
+          oldCount: 4,
+          newStart: 1,
+          newCount: 6,
+          lines: [
+            { type: "header", content: "@@ -1,4 +1,6 @@" },
+            { type: "context", content: "diff --git a/example.ts b/example.ts" },
+            { type: "remove", content: "diff --git a/old.ts b/old.ts" },
+            { type: "add", content: "diff --git a/new.ts b/new.ts" },
+            { type: "add", content: "new file mode 100644" },
+            { type: "add", content: "deleted file mode 100644" },
+            { type: "add", content: "--- /dev/null" },
+            { type: "add", content: "+++ /dev/null" },
+            { type: "context", content: "end" },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("splits on unprefixed column-0 diff --git lines matching original behavior", () => {
+    const diff = [
+      "diff --git a/first.ts b/first.ts",
+      "--- a/first.ts",
+      "+++ b/first.ts",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/second.ts b/second.ts",
+      "--- a/second.ts",
+      "+++ b/second.ts",
+      "@@ -1 +1 @@",
+      "-c",
+      "+d",
+      "",
+    ].join("\n");
+
+    const files = parseDiff(diff);
+    expect(files.map((file) => file.path)).toEqual(["first.ts", "second.ts"]);
+    expect(files[0].additions).toBe(1);
+    expect(files[1].additions).toBe(1);
+  });
 });
 
 describe("reconstructNewFile", () => {
@@ -471,7 +703,7 @@ describe("reconstructOldFile", () => {
 });
 
 describe("highlightDiffFromHunks", () => {
-  it("continues highlighting large diffs whose lines stay bounded", () => {
+  it("continues highlighting large diffs whose lines stay bounded", async () => {
     const sourceLines = Array.from(
       { length: 101 },
       (_, index) => `const value${index} = "${"x".repeat(990)}";`,
@@ -486,16 +718,16 @@ describe("highlightDiffFromHunks", () => {
       ].join("\n"),
     );
 
-    const highlighted = highlightDiffFromHunks(file);
+    const highlighted = await highlightDiffFromHunks(file);
     const contentLines = highlighted.hunks[0].lines.slice(1);
 
     expect(contentLines[0].tokens).toContainEqual({ text: "const", style: "keyword" });
     expect(contentLines[100].tokens).toContainEqual({ text: "const", style: "keyword" });
   });
 
-  it("adds syntax highlighting tokens to TypeScript code", () => {
+  it("adds syntax highlighting tokens to TypeScript code", async () => {
     const files = parseDiff(SIMPLE_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
 
     // Check that tokens are added
     const hunk = highlighted.hunks[0];
@@ -516,9 +748,9 @@ describe("highlightDiffFromHunks", () => {
     expect(numberToken!.style).toBe("number");
   });
 
-  it("highlights both added and removed lines correctly", () => {
+  it("highlights both added and removed lines correctly", async () => {
     const files = parseDiff(SIMPLE_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const hunk = highlighted.hunks[0];
 
     // Removed line: "const bar = 2;"
@@ -534,7 +766,7 @@ describe("highlightDiffFromHunks", () => {
     expect(addedNumber?.style).toBe("number");
   });
 
-  it("does not modify unsupported file types", () => {
+  it("does not modify unsupported file types", async () => {
     const file: ParsedDiffFile = {
       path: "README.txt",
       isNew: false,
@@ -556,16 +788,16 @@ describe("highlightDiffFromHunks", () => {
       ],
     };
 
-    const highlighted = highlightDiffFromHunks(file);
+    const highlighted = await highlightDiffFromHunks(file);
 
     // Lines should not have tokens
     expect(highlighted.hunks[0].lines[1].tokens).toBeUndefined();
     expect(highlighted.hunks[0].lines[2].tokens).toBeUndefined();
   });
 
-  it("adds syntax highlighting tokens to Rust code", () => {
+  it("adds syntax highlighting tokens to Rust code", async () => {
     const files = parseDiff(RUST_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const hunk = highlighted.hunks[0];
 
     const fnLine = hunk.lines[1];
@@ -579,9 +811,9 @@ describe("highlightDiffFromHunks", () => {
     expect(addedLine!.tokens!.some((t) => t.text === "2" && t.style === "number")).toBe(true);
   });
 
-  it("adds syntax highlighting tokens to C code", () => {
+  it("adds syntax highlighting tokens to C code", async () => {
     const files = parseDiff(C_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const hunk = highlighted.hunks[0];
 
     const mainLine = hunk.lines[1];
@@ -595,9 +827,9 @@ describe("highlightDiffFromHunks", () => {
     expect(addedLine!.tokens!.some((t) => t.text === "2" && t.style === "number")).toBe(true);
   });
 
-  it("adds syntax highlighting tokens to Java code", () => {
+  it("adds syntax highlighting tokens to Java code", async () => {
     const files = parseDiff(JAVA_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const hunk = highlighted.hunks[0];
 
     const classLine = hunk.lines[1];
@@ -614,9 +846,9 @@ describe("highlightDiffFromHunks", () => {
     expect(addedLine!.tokens!.some((t) => t.text === "2" && t.style === "number")).toBe(true);
   });
 
-  it("adds syntax highlighting tokens to Svelte components", () => {
+  it("adds syntax highlighting tokens to Svelte components", async () => {
     const files = parseDiff(SVELTE_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const hunk = highlighted.hunks[0];
 
     const scriptLine = hunk.lines[1];
@@ -643,9 +875,9 @@ describe("highlightDiffFromHunks", () => {
     expect(markupLine!.tokens!.some((t) => t.text === "span" && t.style === "tag")).toBe(true);
   });
 
-  it("adds syntax highlighting tokens to Astro components", () => {
+  it("adds syntax highlighting tokens to Astro components", async () => {
     const [file] = parseDiff(ASTRO_DIFF);
-    const highlighted = highlightDiffFromHunks(file);
+    const highlighted = await highlightDiffFromHunks(file);
     const addedLine = highlighted.hunks[0].lines.find((line) => line.type === "add");
     const markupLine = highlighted.hunks[0].lines.find((line) => line.content.includes("<main"));
 
@@ -655,9 +887,9 @@ describe("highlightDiffFromHunks", () => {
     expect(markupLine?.tokens).toContainEqual({ text: "class", style: "attribute" });
   });
 
-  it("adds syntax highlighting tokens to Objective-C file extensions", () => {
+  it("adds syntax highlighting tokens to Objective-C file extensions", async () => {
     const files = parseDiff(OBJECTIVE_C_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const hunk = highlighted.hunks[0];
 
     const addedLine = hunk.lines.find(
@@ -667,9 +899,9 @@ describe("highlightDiffFromHunks", () => {
     expect(addedLine!.tokens!.some((t) => t.text === "2" && t.style === "number")).toBe(true);
   });
 
-  it("adds syntax highlighting tokens to Go code", () => {
+  it("adds syntax highlighting tokens to Go code", async () => {
     const files = parseDiff(GO_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const addedLine = highlighted.hunks[0].lines.find(
       (line) => line.type === "add" && line.content.includes("version"),
     );
@@ -678,9 +910,9 @@ describe("highlightDiffFromHunks", () => {
     expect(addedLine!.tokens!.some((t) => t.text === "2" && t.style === "number")).toBe(true);
   });
 
-  it("adds syntax highlighting tokens to PHP code", () => {
+  it("adds syntax highlighting tokens to PHP code", async () => {
     const files = parseDiff(PHP_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const addedLine = highlighted.hunks[0].lines.find(
       (line) => line.type === "add" && line.content.includes("$version"),
     );
@@ -689,9 +921,9 @@ describe("highlightDiffFromHunks", () => {
     expect(addedLine!.tokens!.some((t) => t.text === "2" && t.style === "number")).toBe(true);
   });
 
-  it("adds syntax highlighting tokens to YAML code", () => {
+  it("adds syntax highlighting tokens to YAML code", async () => {
     const files = parseDiff(YAML_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const addedLine = highlighted.hunks[0].lines.find(
       (line) => line.type === "add" && line.content.includes("count"),
     );
@@ -700,9 +932,9 @@ describe("highlightDiffFromHunks", () => {
     expect(addedLine!.tokens!.length).toBeGreaterThan(0);
   });
 
-  it("adds syntax highlighting tokens to XML code", () => {
+  it("adds syntax highlighting tokens to XML code", async () => {
     const files = parseDiff(XML_DIFF);
-    const highlighted = highlightDiffFromHunks(files[0]);
+    const highlighted = await highlightDiffFromHunks(files[0]);
     const addedLine = highlighted.hunks[0].lines.find(
       (line) => line.type === "add" && line.content.includes("<count>"),
     );
@@ -713,6 +945,30 @@ describe("highlightDiffFromHunks", () => {
 });
 
 describe("highlightDiffWithFileContent", () => {
+  it("does not load Git source context for unsupported filenames", async () => {
+    const file = parseDiff(ASTRO_DIFF)[0];
+    const unsupported = { ...file, path: "notes.txt" };
+    const result = await highlightDiffWithFileContent(unsupported, ".", {
+      loadSource: async () => {
+        throw new Error("Unsupported files do not need source context");
+      },
+    });
+    expect(result).toBe(unsupported);
+  });
+
+  it("requests source sizes for late wide hunks and preserves hunk highlighting", async () => {
+    const file = parseDiff(
+      `diff --git a/example.ts b/example.ts\n--- a/example.ts\n+++ b/example.ts\n@@ -8192 +8192 @@\n-const value = "${"x".repeat(2000)}";\n+const value = "${"y".repeat(2000)}";\n`,
+    )[0]!;
+    const highlighted = await highlightDiffWithFileContent(file, ".", {
+      loadSource: async (checkSizes) => {
+        expect(checkSizes).toBe(true);
+        return { oldFileContent: null, newFileContent: null };
+      },
+    });
+    expect(highlighted.hunks[0]?.lines.find((line) => line.type === "add")?.tokens).toBeDefined();
+  });
+
   it("renders an Astro diff with an empty expression and keeps surrounding highlighting", async () => {
     const diff = ASTRO_DIFF.replace("{title}", "{title} {}");
     const file = parseDiff(diff)[0];
@@ -731,7 +987,8 @@ describe("highlightDiffWithFileContent", () => {
       file.hunks[0].lines.map(({ content }) => content),
     );
     expect(
-      highlightDiffFromHunks(file).hunks[0].lines.find((line) => line.type === "add")?.tokens,
+      (await highlightDiffFromHunks(file)).hunks[0].lines.find((line) => line.type === "add")
+        ?.tokens,
     ).toContainEqual({ text: '"Hello, Astro"', style: "string" });
   });
 
@@ -856,7 +1113,7 @@ describe("diff highlighting budget", () => {
             ),
         );
         expect(blockingMs).toBeLessThan(50);
-        expect(highlighted).toEqual(highlightDiffFromHunks(file));
+        expect(highlighted).toEqual(await highlightDiffFromHunks(file));
       } finally {
         rmSync(cwd, { recursive: true, force: true });
       }
@@ -966,4 +1223,147 @@ it("highlights a one-line hunk from an over-budget JSON source without blocking 
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+describe("diff-highlighter budget and reconstruction helpers", () => {
+  it("exceedsSourceBudget matches Buffer.byteLength across ASCII, multibyte, and surrogate boundaries", () => {
+    expect(DIFF_HIGHLIGHT_MAX_SOURCE_BYTES).toBe(HIGHLIGHT_MAX_SOURCE_BYTES);
+    const exactAscii = "a".repeat(HIGHLIGHT_MAX_SOURCE_BYTES);
+    expect(exceedsSourceBudget(exactAscii)).toBe(false);
+    expect(exceedsSourceBudget(`${exactAscii}a`)).toBe(true);
+
+    // Within length * 3 <= budget fast path
+    const smallMultibyte = "é".repeat(Math.floor(HIGHLIGHT_MAX_SOURCE_BYTES / 3));
+    expect(exceedsSourceBudget(smallMultibyte)).toBe(false);
+
+    // Above length * 3 > budget: 3-byte UTF-8 chars right at and just over the byte budget
+    const maxThreeByteChars = Math.floor(HIGHLIGHT_MAX_SOURCE_BYTES / 3);
+    const threeByteAtLimit = "漢".repeat(maxThreeByteChars);
+    expect(exceedsSourceBudget(threeByteAtLimit)).toBe(
+      Buffer.byteLength(threeByteAtLimit, "utf8") > HIGHLIGHT_MAX_SOURCE_BYTES,
+    );
+    const threeByteOverLimit = "漢".repeat(maxThreeByteChars + 1);
+    expect(exceedsSourceBudget(threeByteOverLimit)).toBe(true);
+
+    // Surrogate pairs: 2 UTF-16 code units -> 4 UTF-8 bytes
+    const emojiOver = "😀".repeat(Math.floor(HIGHLIGHT_MAX_SOURCE_BYTES / 4) + 1);
+    expect(exceedsSourceBudget(emojiOver)).toBe(true);
+    const emojiUnder = "😀".repeat(Math.floor(HIGHLIGHT_MAX_SOURCE_BYTES / 4));
+    expect(exceedsSourceBudget(emojiUnder)).toBe(false);
+  });
+
+  it("hasOversizedLine detects lines strictly longer than 10,000 chars including last line and trailing newline", () => {
+    expect(hasOversizedLine("")).toBe(false);
+    expect(hasOversizedLine("a".repeat(10_000))).toBe(false);
+    expect(hasOversizedLine("a".repeat(10_001))).toBe(true);
+    expect(hasOversizedLine(`${"a".repeat(10_000)}\n${"b".repeat(10_000)}\n`)).toBe(false);
+    expect(hasOversizedLine(`${"a".repeat(10_000)}\n${"b".repeat(10_001)}`)).toBe(true);
+    expect(hasOversizedLine(`short\n${"x".repeat(10_001)}\nshort`)).toBe(true);
+  });
+
+  it("buildFileContent reconstructs unsorted and sparse line maps with blank gap lines", () => {
+    expect(buildFileContent(new Map())).toBe("");
+    const sparse = new Map<number, string>([
+      [10, "line10"],
+      [7, "line7"],
+      [9, "line9"],
+    ]);
+    expect(buildFileContent(sparse)).toBe("line7\n\nline9\nline10");
+  });
+
+  it("skips unneeded source side on addition-only and deletion-only hunks with byte-identical tokens", async () => {
+    const addOnlyDiff = `diff --git a/example.ts b/example.ts
+--- a/example.ts
++++ b/example.ts
+@@ -1,2 +1,3 @@
+ const a = 1;
+ const b = 2;
++const c = 3;
+`;
+    const delOnlyDiff = `diff --git a/example.ts b/example.ts
+--- a/example.ts
++++ b/example.ts
+@@ -1,2 +0,0 @@
+-const legacy = true;
+-export { legacy };
+`;
+    const newContent = "const a = 1;\nconst b = 2;\nconst c = 3;\n";
+    const oldContent = "const legacy = true;\nexport { legacy };\n";
+
+    const addFile = parseDiff(addOnlyDiff)[0]!;
+    let addNeed: { needOld: boolean; needNew: boolean } | undefined;
+    const addHighlighted = await highlightDiffWithFileContent(addFile, ".", {
+      loadSource: async (_checkSizes, need) => {
+        addNeed = need;
+        return { oldFileContent: null, newFileContent: newContent };
+      },
+    });
+    expect(addNeed).toEqual({ needOld: false, needNew: true });
+    const addBaseline = await highlightDiffWithFileContent(addFile, ".", {
+      oldFileContent: "const a = 1;\nconst b = 2;\n",
+      newFileContent: newContent,
+    });
+    expect(JSON.stringify(addHighlighted)).toBe(JSON.stringify(addBaseline));
+
+    const delFile = parseDiff(delOnlyDiff)[0]!;
+    let delNeed: { needOld: boolean; needNew: boolean } | undefined;
+    const delHighlighted = await highlightDiffWithFileContent(delFile, ".", {
+      loadSource: async (_checkSizes, need) => {
+        delNeed = need;
+        return { oldFileContent: oldContent, newFileContent: null };
+      },
+    });
+    expect(delNeed).toEqual({ needOld: true, needNew: false });
+    const delBaseline = await highlightDiffWithFileContent(delFile, ".", {
+      oldFileContent: oldContent,
+      newFileContent: "",
+    });
+    expect(JSON.stringify(delHighlighted)).toBe(JSON.stringify(delBaseline));
+  });
+
+  it("caches highlighted tokens per parser without cross-language collision and preserves CRLF stripping", async () => {
+    const sharedContent = "const x = 1;\n";
+    const tsFile = parseDiff(`diff --git a/sample.ts b/sample.ts
+--- a/sample.ts
++++ b/sample.ts
+@@ -1 +1 @@
+-const x = 0;
++const x = 1;
+`)[0]!;
+    const pyFile = parseDiff(`diff --git a/sample.py b/sample.py
+--- a/sample.py
++++ b/sample.py
+@@ -1 +1 @@
+-const x = 0;
++const x = 1;
+`)[0]!;
+
+    const tsFirst = await highlightDiffWithFileContent(tsFile, ".", {
+      oldFileContent: "const x = 0;\n",
+      newFileContent: sharedContent,
+    });
+    const tsSecond = await highlightDiffWithFileContent(tsFile, ".", {
+      oldFileContent: "const x = 0;\n",
+      newFileContent: sharedContent,
+    });
+    expect(JSON.stringify(tsSecond)).toBe(JSON.stringify(tsFirst));
+
+    const pyHighlighted = await highlightDiffWithFileContent(pyFile, ".", {
+      oldFileContent: "const x = 0;\n",
+      newFileContent: sharedContent,
+    });
+    const tsAddTokens = tsFirst.hunks[0]!.lines.find((l) => l.type === "add")!.tokens;
+    const pyAddTokens = pyHighlighted.hunks[0]!.lines.find((l) => l.type === "add")!.tokens;
+    expect(tsAddTokens).toEqual(highlightCode(sharedContent, "sample.ts")[0]);
+    expect(pyAddTokens).toEqual(highlightCode(sharedContent, "sample.py")[0]);
+    expect(pyAddTokens).not.toEqual(tsAddTokens);
+
+    const crlfHighlighted = await highlightDiffWithFileContent(tsFile, ".", {
+      oldFileContent: "const x = 0;\r\n",
+      newFileContent: "const x = 1;\r\n",
+    });
+    const crlfAdd = crlfHighlighted.hunks[0]!.lines.find((l) => l.type === "add")!;
+    expect(crlfAdd.tokens?.map((t) => t.text).join("")).toBe("const x = 1;");
+    expect(crlfAdd.tokens).toEqual(tsAddTokens);
+  });
 });

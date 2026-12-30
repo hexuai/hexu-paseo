@@ -20,7 +20,9 @@ interface ResponseSnapshot {
 async function readResponseBody(res: http.IncomingMessage): Promise<string> {
   let body = "";
   res.on("data", (chunk: Buffer) => {
-    body += chunk.toString("utf-8");
+    // Byte-preserving decode so compressed bodies survive the round trip;
+    // ASCII fixtures are unaffected.
+    body += chunk.toString("binary");
   });
   await once(res, "end");
   return body;
@@ -65,6 +67,7 @@ async function request(
       body,
     };
   } finally {
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -167,6 +170,16 @@ describe("daemon web UI route module", () => {
     expect(res.body).toContain("evil.test\\u003C/script\\u003E");
     expect(res.body).not.toContain("evil.test</script>");
   });
+
+  test.each(["/_expo/static/js/web/index-stale0000000000.js", "/missing-icon.png"])(
+    "returns 404 instead of index.html for missing file %s",
+    async (requestPath) => {
+      const app = createApp({ enabled: true, distDir });
+      const res = await request(app, "GET", requestPath);
+      expect(res.status).toBe(404);
+      expect(res.body).toBe("");
+    },
+  );
 
   test("falls back to index.html for SPA deep links", async () => {
     const app = createApp({ enabled: true, distDir });
@@ -292,6 +305,26 @@ describe("daemon web UI route module", () => {
     expect(res.body).toBe("console.log('uncompressed');");
   });
 
+  test("serves index.html compressed when brotli is accepted", async () => {
+    const { brotliDecompressSync } = await import("node:zlib");
+    const app = createApp({ enabled: true, distDir });
+    const res = await request(app, "GET", "/", { "accept-encoding": "br, gzip" });
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe("br");
+    expect(res.headers["vary"]).toBe("Accept-Encoding");
+    expect(brotliDecompressSync(Buffer.from(res.body, "binary")).toString("utf-8")).toContain(
+      "window.__PASEO_INITIAL_DAEMON_CONNECTION__",
+    );
+  });
+
+  test("serves index.html uncompressed when no encoding accepted", async () => {
+    const app = createApp({ enabled: true, distDir });
+    const res = await request(app, "GET", "/");
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBeUndefined();
+    expect(res.body).toContain("window.__PASEO_INITIAL_DAEMON_CONNECTION__");
+  });
+
   test("does not catch /api/* paths", async () => {
     const app = createApp({ enabled: true, distDir });
 
@@ -336,12 +369,83 @@ describe("daemon web UI route module", () => {
     expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
   });
 
+  test("sets immutable caching for dot-hash assets at end of stem", async () => {
+    await writeFile(path.join(distDir, "main.abc123def456.css"), "body{}");
+    const app = createApp({ enabled: true, distDir });
+
+    const res = await request(app, "GET", "/main.abc123def456.css");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+  });
+
   test("sets no-cache for unhashed static assets", async () => {
     const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/styles.css");
 
     expect(res.headers["cache-control"]).toBe("no-cache");
+  });
+
+  test("sets immutable caching for the hashed mermaid runtime", async () => {
+    await writeFile(
+      path.join(distDir, "mermaid-runtime-df62ba4d40af467a.html"),
+      "<html>runtime</html>",
+    );
+    const app = createApp({ enabled: true, distDir });
+
+    const res = await request(app, "GET", "/mermaid-runtime-df62ba4d40af467a.html");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+    expect(res.headers["vary"]).toContain("Accept-Encoding");
+  });
+
+  test("answers 304 for If-None-Match on static assets", async () => {
+    const app = createApp({ enabled: true, distDir });
+
+    const first = await request(app, "GET", "/styles.css");
+    expect(first.status).toBe(200);
+    expect(first.headers["content-length"]).toBe(String(first.body.length));
+    expect(first.headers["etag"]).toBeTruthy();
+    expect(first.headers["last-modified"]).toBeTruthy();
+
+    const res = await request(app, "GET", "/styles.css", {
+      "if-none-match": first.headers["etag"] as string,
+    });
+    expect(res.status).toBe(304);
+    expect(res.body).toBe("");
+  });
+
+  test("answers 304 for If-Modified-Since on static assets", async () => {
+    const app = createApp({ enabled: true, distDir });
+    const first = await request(app, "GET", "/styles.css");
+
+    const res = await request(app, "GET", "/styles.css", {
+      "if-modified-since": first.headers["last-modified"] as string,
+    });
+    expect(res.status).toBe(304);
+    expect(res.body).toBe("");
+  });
+
+  test("re-sends the body for a stale ETag on static assets", async () => {
+    const app = createApp({ enabled: true, distDir });
+
+    const res = await request(app, "GET", "/styles.css", {
+      "if-none-match": '"stale"',
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toBe("body { color: red; }");
+  });
+
+  test("sets Content-Length on HEAD for static assets", async () => {
+    const app = createApp({ enabled: true, distDir });
+
+    const res = await request(app, "HEAD", "/styles.css");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-length"]).toBe(String("body { color: red; }".length));
+    expect(res.headers["etag"]).toBeTruthy();
   });
 
   test("only handles GET and HEAD requests", async () => {
@@ -361,5 +465,102 @@ describe("daemon web UI route module", () => {
 
     expect(res.status).toBe(200);
     expect(res.body).toBe("");
+  });
+
+  test("sets Content-Length on index.html and invalidates cache when index.html changes", async () => {
+    const { brotliDecompressSync } = await import("node:zlib");
+    const app = createApp({ enabled: true, distDir });
+
+    const first = await request(app, "GET", "/", { host: "a.example.test:8080" });
+    expect(first.status).toBe(200);
+    expect(first.headers["content-length"]).toBe(String(Buffer.byteLength(first.body, "utf-8")));
+    expect(first.headers["transfer-encoding"]).toBeUndefined();
+    expect(first.body).toContain('"listen":"a.example.test:8080"');
+
+    const secondHost = await request(app, "GET", "/", { host: "b.example.test:9090" });
+    expect(secondHost.status).toBe(200);
+    expect(secondHost.body).toContain('"listen":"b.example.test:9090"');
+    expect(secondHost.body).not.toContain("a.example.test");
+
+    const brFirst = await request(app, "GET", "/", {
+      host: "a.example.test:8080",
+      "accept-encoding": "br",
+    });
+    expect(brFirst.status).toBe(200);
+    expect(brFirst.headers["content-encoding"]).toBe("br");
+    expect(brFirst.headers["content-length"]).toBe(String(brFirst.body.length));
+
+    await writeFile(
+      path.join(distDir, "index.html"),
+      "<!DOCTYPE html><html><HEAD></HEAD><body>updated-app-v2</body></html>",
+    );
+
+    const updated = await request(app, "GET", "/", { host: "a.example.test:8080" });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toContain("updated-app-v2");
+    expect(updated.body).toMatch(/window\.__PASEO_INITIAL_DAEMON_CONNECTION__.*<\/head>/);
+
+    const brUpdated = await request(app, "GET", "/", {
+      host: "a.example.test:8080",
+      "accept-encoding": "br",
+    });
+    expect(brUpdated.headers["content-encoding"]).toBe("br");
+    expect(brotliDecompressSync(Buffer.from(brUpdated.body, "binary")).toString("utf-8")).toContain(
+      "updated-app-v2",
+    );
+  });
+
+  test("prepends connection hint when index.html has no closing head tag", async () => {
+    await writeFile(path.join(distDir, "index.html"), "<html><body>no-head</body></html>");
+    const app = createApp({ enabled: true, distDir });
+
+    const res = await request(app, "GET", "/");
+
+    expect(res.status).toBe(200);
+    expect(res.body.startsWith("<script>window.__PASEO_INITIAL_DAEMON_CONNECTION__=")).toBe(true);
+    expect(res.body).toContain("no-head");
+  });
+
+  test("caches hashed static assets with Content-Length and invalidates on file change", async () => {
+    const assetPath = path.join(
+      distDir,
+      "_expo",
+      "static",
+      "js",
+      "web",
+      "index-abc123def4567890.js",
+    );
+    const app = createApp({ enabled: true, distDir });
+
+    const first = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js");
+    expect(first.status).toBe(200);
+    expect(first.headers["content-length"]).toBe(String("console.log('uncompressed');".length));
+    expect(first.headers["transfer-encoding"]).toBeUndefined();
+    expect(first.body).toBe("console.log('uncompressed');");
+
+    const hit = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js");
+    expect(hit.status).toBe(200);
+    expect(hit.body).toBe("console.log('uncompressed');");
+
+    await writeFile(assetPath, "console.log('updated-uncompressed-payload');");
+    const refreshed = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js");
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.body).toBe("console.log('updated-uncompressed-payload');");
+  });
+
+  test("streams hashed static assets larger than the in-memory entry cap with Content-Length", async () => {
+    const largePayload = Buffer.alloc(4 * 1024 * 1024 + 128, 0x61);
+    await writeFile(
+      path.join(distDir, "_expo", "static", "js", "web", "chunk-fedcba9876543210.js"),
+      largePayload,
+    );
+    const app = createApp({ enabled: true, distDir });
+
+    const res = await request(app, "GET", "/_expo/static/js/web/chunk-fedcba9876543210.js");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-length"]).toBe(String(largePayload.byteLength));
+    expect(res.headers["transfer-encoding"]).toBeUndefined();
+    expect(res.body.length).toBe(largePayload.byteLength);
   });
 });

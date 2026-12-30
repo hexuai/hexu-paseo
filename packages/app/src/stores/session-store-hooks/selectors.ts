@@ -5,6 +5,7 @@ import {
   type WorkspaceStructure,
   type WorkspaceStructureProject,
 } from "@/projects/workspace-structure";
+import type { WorkspaceTitleSource } from "@/hooks/use-settings";
 import { resolveWorkspaceMapKeyByIdentity } from "@/utils/workspace-identity";
 import type { ProjectDescriptor, WorkspaceDescriptor } from "../session-store";
 
@@ -168,6 +169,7 @@ export function selectWorkspaceStructure(
   state: SessionsSnapshot,
   serverIds: readonly string[],
   workspaceSort?: WorkspaceSort,
+  workspaceTitleSource?: WorkspaceTitleSource,
 ): WorkspaceStructure {
   const sessions: Array<{
     serverId: string;
@@ -194,12 +196,47 @@ export function selectWorkspaceStructure(
     return EMPTY_WORKSPACE_STRUCTURE;
   }
 
-  return buildWorkspaceStructure({ sessions, workspaceSort });
+  return buildWorkspaceStructure({ sessions, workspaceSort, workspaceTitleSource });
+}
+
+function shallowEqualStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isWorkspaceStructureProjectEqual(
+  previous: WorkspaceStructureProject,
+  next: WorkspaceStructureProject,
+): boolean {
+  if (previous === next) return true;
+  const previousKeys = Object.keys(previous) as Array<keyof WorkspaceStructureProject>;
+  const nextKeys = Object.keys(next) as Array<keyof WorkspaceStructureProject>;
+  if (previousKeys.length !== nextKeys.length) return false;
+  for (let i = 0; i < previousKeys.length; i += 1) {
+    const key = previousKeys[i]!;
+    if (!Object.prototype.hasOwnProperty.call(next, key)) return false;
+    const prevVal = previous[key];
+    const nextVal = next[key];
+    if (prevVal === nextVal) continue;
+    if (
+      key === "workspaceKeys" &&
+      shallowEqualStringArray(previous.workspaceKeys, next.workspaceKeys)
+    ) {
+      continue;
+    }
+    return equal(previous, next);
+  }
+  return true;
 }
 
 export function createWorkspaceStructureSelector(
   serverIds: readonly string[],
   workspaceSort?: WorkspaceSort,
+  workspaceTitleSource?: WorkspaceTitleSource,
 ): (state: SessionsSnapshot) => WorkspaceStructure {
   let previousInputs: Array<{
     workspaces: Map<string, WorkspaceDescriptor> | undefined;
@@ -225,21 +262,60 @@ export function createWorkspaceStructureSelector(
     }
 
     previousInputs = inputs;
-    const next = selectWorkspaceStructure(state, serverIds, workspaceSort);
-    const previousByKey = new Map(
-      previousStructure?.projects.map((project) => [project.viewKey, project]),
-    );
-    const projects = next.projects.map((project) => {
-      const previous = previousByKey.get(project.viewKey);
-      return previous && equal(previous, project) ? previous : project;
+    const next = selectWorkspaceStructure(state, serverIds, workspaceSort, workspaceTitleSource);
+    const previousProjects = previousStructure?.projects;
+    const previousByKey =
+      previousProjects && previousProjects.length > 0
+        ? new Map(previousProjects.map((project) => [project.viewKey, project]))
+        : null;
+    let projectsChanged = !previousProjects || previousProjects.length !== next.projects.length;
+    const projects = next.projects.map((project, index) => {
+      const previous = previousByKey?.get(project.viewKey);
+      const kept =
+        previous && isWorkspaceStructureProjectEqual(previous, project) ? previous : project;
+      if (!projectsChanged && previousProjects && kept !== previousProjects[index]) {
+        projectsChanged = true;
+      }
+      return kept;
     });
     const unownedWorkspaceKeys =
-      previousStructure && equal(previousStructure.unownedWorkspaceKeys, next.unownedWorkspaceKeys)
+      previousStructure &&
+      shallowEqualStringArray(previousStructure.unownedWorkspaceKeys, next.unownedWorkspaceKeys)
         ? previousStructure.unownedWorkspaceKeys
         : next.unownedWorkspaceKeys;
+    if (
+      previousStructure &&
+      !projectsChanged &&
+      unownedWorkspaceKeys === previousStructure.unownedWorkspaceKeys
+    ) {
+      return previousStructure;
+    }
     previousStructure = { projects, unownedWorkspaceKeys };
     return previousStructure;
   };
+}
+
+let lastHostCatalog:
+  | {
+      serverIds: readonly string[];
+      select: ReturnType<typeof createWorkspaceStructureSelector>;
+    }
+  | undefined;
+
+export function getHostCatalogSelector(serverIds: readonly string[]) {
+  const last = lastHostCatalog;
+  if (
+    last &&
+    last.serverIds.length === serverIds.length &&
+    serverIds.every((serverId, index) => serverId === last.serverIds[index])
+  ) {
+    return last.select;
+  }
+
+  const ids = [...serverIds];
+  const select = createWorkspaceStructureSelector(ids);
+  lastHostCatalog = { serverIds: ids, select };
+  return select;
 }
 
 export function selectProject(

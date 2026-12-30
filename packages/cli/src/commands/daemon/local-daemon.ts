@@ -22,6 +22,14 @@ function resolveServerRunnerFromDir(currentDir: string): string | null {
 }
 
 function resolveDaemonRunnerEntry(): string {
+  if ("paseoAot" in globalThis || import.meta.url.startsWith("file:///$bunfs/")) {
+    const entry = resolveServerRunnerFromDir(
+      path.join(path.dirname(process.execPath), "packages/server"),
+    );
+    if (!entry || !existsSync(entry))
+      throw new Error("Missing paseo-bun runtime; install the entire distribution directory.");
+    return entry;
+  }
   const serverExportPath = require.resolve("@getpaseo/server");
   let currentDir = path.dirname(serverExportPath);
 
@@ -51,11 +59,17 @@ export async function launchLocalDaemon(options: {
   process.once("SIGINT", cancel);
   process.once("SIGTERM", cancel);
   try {
-    const entry = resolveDaemonRunnerEntry();
+    const native = process.versions.v8 === "0.0.0";
+    const entry = native ? "" : resolveDaemonRunnerEntry();
     return await startDaemonInstance({
       home: resolvePaseoHome({ PASEO_HOME: options.home }),
-      command: process.execPath,
-      args: [...sourceLoaderExecArgv(entry), entry],
+      command: native
+        ? path.join(
+            path.dirname(process.execPath),
+            process.platform === "win32" ? "paseo-daemon.exe" : "paseo-daemon",
+          )
+        : process.execPath,
+      args: native ? [] : [...sourceLoaderExecArgv(entry), entry],
       env: process.env,
       mode: options.foreground ? "deployment" : "managed",
       foreground: options.foreground,

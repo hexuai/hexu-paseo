@@ -50,7 +50,6 @@ export function parseAgentSelection(
 export function compareAgentsByUpdate(a: AgentSnapshotPayload, b: AgentSnapshotPayload): number {
   return Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id);
 }
-
 /** Read the complete directory without agents moving between pages as they update. */
 export async function fetchAllAgents(
   client: AgentDirectoryClient,

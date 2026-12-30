@@ -9,30 +9,34 @@ export function DomOverlayScrollbar({
   onUserScrollUp: () => void;
 }) {
   const [metrics, reportMetrics] = useOverlayScrollbarMetrics();
-  const syncMetrics = useCallback(() => {
-    const scrollContainer = scrollContainerRef.current;
-    if (!scrollContainer) return;
-    reportMetrics({
-      offset: Math.max(0, scrollContainer.scrollTop),
-      viewportSize: Math.max(0, scrollContainer.clientHeight),
-      contentSize: Math.max(0, scrollContainer.scrollHeight),
-    });
-  }, [scrollContainerRef, reportMetrics]);
 
   useLayoutEffect(() => {
     const scrollContainer = scrollContainerRef.current;
     if (!scrollContainer) return;
-    syncMetrics();
-    scrollContainer.addEventListener("scroll", syncMetrics, { passive: true });
-    const observer = new ResizeObserver(syncMetrics);
+    let frame: number | null = null;
+    const scheduleMetrics = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        reportMetrics({
+          offset: Math.max(0, scrollContainer.scrollTop),
+          viewportSize: Math.max(0, scrollContainer.clientHeight),
+          contentSize: Math.max(0, scrollContainer.scrollHeight),
+        });
+      });
+    };
+    scheduleMetrics();
+    scrollContainer.addEventListener("scroll", scheduleMetrics, { passive: true });
+    const observer = new ResizeObserver(scheduleMetrics);
     observer.observe(scrollContainer);
     const content = scrollContainer.firstElementChild;
     if (content) observer.observe(content);
     return () => {
-      scrollContainer.removeEventListener("scroll", syncMetrics);
+      scrollContainer.removeEventListener("scroll", scheduleMetrics);
       observer.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [scrollContainerRef, syncMetrics]);
+  }, [scrollContainerRef, reportMetrics]);
 
   const scrollToOffset = useCallback(
     (offset: number) => {

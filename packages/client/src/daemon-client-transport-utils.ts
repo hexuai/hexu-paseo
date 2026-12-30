@@ -1,4 +1,7 @@
 export function copyArrayBufferViewToBuffer(data: ArrayBufferView): ArrayBuffer {
+  if (data.buffer instanceof ArrayBuffer) {
+    return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+  }
   const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   const out = new Uint8Array(view.byteLength);
   out.set(view);
@@ -90,6 +93,29 @@ export function safeRandomId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+let sharedTextDecoder: TextDecoder | null = null;
+let sharedTextEncoder: TextEncoder | null = null;
+
+function getSharedTextDecoder(): TextDecoder | null {
+  if (typeof TextDecoder === "undefined") {
+    return null;
+  }
+  if (sharedTextDecoder === null) {
+    sharedTextDecoder = new TextDecoder();
+  }
+  return sharedTextDecoder;
+}
+
+function getSharedTextEncoder(): TextEncoder | null {
+  if (typeof TextEncoder === "undefined") {
+    return null;
+  }
+  if (sharedTextEncoder === null) {
+    sharedTextEncoder = new TextEncoder();
+  }
+  return sharedTextEncoder;
+}
+
 export function decodeMessageData(data: unknown): string | null {
   if (data === null || data === undefined) {
     return null;
@@ -97,21 +123,29 @@ export function decodeMessageData(data: unknown): string | null {
   if (typeof data === "string") {
     return data;
   }
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
   if (typeof ArrayBuffer !== "undefined" && data instanceof ArrayBuffer) {
     if (typeof Buffer !== "undefined") {
       return Buffer.from(data).toString("utf8");
     }
-    if (typeof TextDecoder !== "undefined") {
-      return new TextDecoder().decode(data);
+    const decoder = getSharedTextDecoder();
+    if (decoder !== null) {
+      return decoder.decode(data);
     }
   }
   if (ArrayBuffer.isView(data)) {
-    const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     if (typeof Buffer !== "undefined") {
-      return Buffer.from(view).toString("utf8");
+      return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("utf8");
     }
-    if (typeof TextDecoder !== "undefined") {
-      return new TextDecoder().decode(view);
+    const decoder = getSharedTextDecoder();
+    if (decoder !== null) {
+      return decoder.decode(
+        data instanceof Uint8Array
+          ? data
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+      );
     }
   }
   if (typeof (data as { toString?: () => string }).toString === "function") {
@@ -121,8 +155,9 @@ export function decodeMessageData(data: unknown): string | null {
 }
 
 export function encodeUtf8String(value: string): Uint8Array {
-  if (typeof TextEncoder !== "undefined") {
-    return new TextEncoder().encode(value);
+  const encoder = getSharedTextEncoder();
+  if (encoder !== null) {
+    return encoder.encode(value);
   }
   if (typeof Buffer !== "undefined") {
     return new Uint8Array(Buffer.from(value, "utf8"));

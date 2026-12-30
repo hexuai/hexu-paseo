@@ -277,7 +277,6 @@ test.each([undefined, false, true])(
       client = new DaemonClient({ url: `ws://127.0.0.1:${second.port}/ws`, appVersion: "0.13.0" });
       await client.connect();
       // Resume runs in the background; it is done once the saved intent is consumed.
-      // Construct a fresh AgentStorage per poll so the in-memory cache does not hide disk updates.
       await expect
         .poll(
           async () =>

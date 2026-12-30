@@ -110,6 +110,7 @@ const mistralVibe: AcpTransformer = {
 
 export interface MistralVibeProviderOptions {
   initialCommandsTimeoutMs?: number;
+  authProbeTimeoutMs?: number;
 }
 
 // Every ProviderEvent that carries a ProviderError, so no failure path shows Vibe's raw -32000.
@@ -154,7 +155,8 @@ export function createMistralVibeProvider(
       installUrl: VIBE_INSTALL_URL,
       inspect: inspectVibeInstallation,
     },
-    status: checkVibeStatus,
+    status: (request) =>
+      checkVibeStatus(request, { authProbeTimeoutMs: options?.authProbeTimeoutMs }),
     async connect(request) {
       const connection = await provider.connect(request);
       return {

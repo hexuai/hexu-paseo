@@ -456,7 +456,11 @@ test("a Stable tag still starts every production release workflow", () => {
   ]);
   assert.ok(
     runningJobs(".github/workflows/deploy-website.yml", {
-      github: { event_name: "release", event: { action: "published", release } },
+      github: {
+        repository: "getpaseo/paseo",
+        event_name: "release",
+        event: { action: "published", release },
+      },
     }).length > 0,
   );
 });

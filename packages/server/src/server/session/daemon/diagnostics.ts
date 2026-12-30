@@ -7,6 +7,7 @@ import type pino from "pino";
 import type { ManagedAgent, ProviderAvailability } from "../../agent/agent-manager.js";
 import type { WebSocketRuntimeDiagnosticSnapshot } from "../../websocket/runtime-metrics.js";
 import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "../../workspace-registry.js";
+import { getConfiguredGitExecutable } from "../../../utils/run-git-command.js";
 import { execCommand } from "../../../utils/spawn.js";
 import type { DaemonRuntimeConfig } from "./daemon-session.js";
 
@@ -238,12 +239,13 @@ async function collectProviderEntries(
 }
 
 async function collectToolEntries(): Promise<DiagnosticEntry[]> {
+  const gitExe = getConfiguredGitExecutable();
   const [git, gh] = await Promise.all([
-    checkTool("git", ["-c", "core.fsmonitor=false", "--version"]),
+    checkTool(gitExe, ["-c", "core.fsmonitor=false", "--version"]),
     checkTool("gh", ["--version"]),
   ]);
   return [
-    { label: "git", value: git },
+    { label: gitExe, value: git },
     { label: "gh", value: gh },
   ];
 }
@@ -495,16 +497,23 @@ function formatDurationMs(ms: number): string {
   return `${remainingSeconds}s`;
 }
 
-function formatBytes(bytes: number): string {
+function formatBytes(bytes: number | null): string {
+  if (bytes === null) return "unavailable (no samples)";
   if (!Number.isFinite(bytes) || bytes < 0) return "unknown";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  if (Math.round(bytes) < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
   let value = bytes;
   let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
+  // Advance while the one-decimal display would reach 1024.0 of the current unit.
+  while (unitIndex < units.length - 1 && Math.round((value / 1024) * 10) / 10 >= 1024) {
     value /= 1024;
     unitIndex += 1;
   }
-  return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+  value /= 1024;
+  unitIndex += 1;
+  return `${value.toFixed(1)} ${units[unitIndex]}`;
 }
 
 function truncateForDiagnostic(value: string, maxLength: number): string {

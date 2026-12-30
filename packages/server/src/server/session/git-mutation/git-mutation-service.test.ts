@@ -255,7 +255,6 @@ describe("checkoutExistingBranch", () => {
       await git.dispose();
     }
   });
-
   test("a cached branch cannot validate a padded name", async () => {
     const dir = initRepo("feature");
     const git = new WorkspaceGitServiceImpl({ logger });

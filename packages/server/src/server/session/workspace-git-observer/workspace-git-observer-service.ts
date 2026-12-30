@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type pino from "pino";
 import type { ProjectConfigStore } from "../../../utils/paseo-config-file.js";
 import type { WorkspaceDescriptorPayload } from "../../messages.js";
@@ -6,6 +7,8 @@ import type {
   WorkspaceGitRuntimeSnapshot,
   WorkspaceGitService,
 } from "../../workspace-git-service.js";
+
+const RECONCILE_BATCH_SIZE = 256;
 
 interface WorkspaceCwdTarget {
   workspaceIds: Set<string>;
@@ -50,8 +53,8 @@ export interface WorkspaceGitObserverService {
   syncObservers(workspaces: Iterable<WorkspaceDescriptorPayload>): void;
   reconcileObservers(
     workspaces: Iterable<ObservedWorkspaceInput>,
-    options?: { forgePoll?: Iterable<ObservedWorkspaceInput> },
-  ): void;
+    options?: { forgePoll?: Iterable<ObservedWorkspaceInput>; signal?: AbortSignal },
+  ): Promise<void>;
   recordDescriptorState(workspaceId: string, workspace: WorkspaceDescriptorPayload | null): void;
   handleBranchSnapshot(cwd: string, branchName: string | null): void;
   isObservingCwd(cwd: string): boolean;
@@ -88,6 +91,7 @@ export function createWorkspaceGitObserverService(deps: {
   const cwdTargets = new Map<string, WorkspaceCwdTarget>();
   const workspaces = new Map<string, WorkspaceWatchState>();
   const forgeSubscriptions = new Map<string, () => void>();
+  let activeReconcile: { touched: Set<string> } | undefined;
 
   function rememberDescriptorState(
     workspaceId: string,
@@ -249,6 +253,7 @@ export function createWorkspaceGitObserverService(deps: {
 
   function syncObservers(descriptors: Iterable<WorkspaceDescriptorPayload>): void {
     for (const workspace of descriptors) {
+      activeReconcile?.touched.add(workspace.id);
       syncObserver(workspace.workspaceDirectory, {
         isGit: workspace.workspaceKind !== "directory",
         workspaceId: workspace.id,
@@ -262,49 +267,90 @@ export function createWorkspaceGitObserverService(deps: {
     return Boolean(target?.unsubscribeGit);
   }
 
-  return {
-    reconcileObservers(nextWorkspaces, options) {
-      const retainedLive = new Map<string, ObservedWorkspaceInput>();
-      const liveGitCwds = new Set<string>();
-      for (const workspace of nextWorkspaces) {
-        retainedLive.set(workspace.id, workspace);
-        if (workspace.workspaceKind !== "directory") {
-          liveGitCwds.add(resolve(workspace.workspaceDirectory));
-        }
+  function collectForgeCwds(
+    forgePoll: Iterable<ObservedWorkspaceInput>,
+    liveGitCwds: ReadonlySet<string>,
+  ): Set<string> {
+    const desiredForgeCwds = new Set<string>();
+    for (const workspace of forgePoll) {
+      if (workspace.workspaceKind === "directory") {
+        continue;
       }
-      const desiredForgeCwds = new Set<string>();
-      for (const workspace of options?.forgePoll ?? []) {
-        if (workspace.workspaceKind === "directory") {
-          continue;
-        }
-        const normalizedCwd = resolve(workspace.workspaceDirectory);
-        if (!liveGitCwds.has(normalizedCwd)) {
-          desiredForgeCwds.add(normalizedCwd);
-        }
+      const normalizedCwd = resolve(workspace.workspaceDirectory);
+      if (!liveGitCwds.has(normalizedCwd)) {
+        desiredForgeCwds.add(normalizedCwd);
       }
+    }
+    return desiredForgeCwds;
+  }
 
-      // Attach new live watches and Forge-only polls before releasing old ones so upgrades
-      // (Forge-only -> full watch) and downgrades (full watch -> Forge-only) overlap briefly
-      // and keep the underlying batched Forge PR poll uninterrupted.
-      for (const workspace of retainedLive.values()) {
-        syncObserver(workspace.workspaceDirectory, {
-          isGit: workspace.workspaceKind !== "directory",
-          workspaceId: workspace.id,
-        });
+  function pruneForgeObservers(desired: ReadonlySet<string>): void {
+    for (const [cwd, unsubscribe] of forgeSubscriptions) {
+      if (!desired.has(cwd)) {
+        forgeSubscriptions.delete(cwd);
+        unsubscribe();
       }
-      for (const cwd of desiredForgeCwds) {
-        ensureForgeObserver(cwd);
-      }
-      for (const workspaceId of Array.from(workspaces.keys())) {
-        if (!retainedLive.has(workspaceId)) {
-          removeForWorkspaceId(workspaceId);
+    }
+  }
+
+  function syncReconcileTarget(
+    workspace: ObservedWorkspaceInput,
+    touched: ReadonlySet<string>,
+  ): void {
+    if (touched.has(workspace.id)) return;
+    syncObserver(workspace.workspaceDirectory, {
+      isGit: workspace.workspaceKind !== "directory",
+      workspaceId: workspace.id,
+    });
+  }
+
+  return {
+    async reconcileObservers(nextWorkspaces, options) {
+      const signal = options?.signal;
+      if (signal?.aborted) return;
+      const run = { touched: new Set<string>() };
+      activeReconcile = run;
+      const isCurrent = () => activeReconcile === run && !signal?.aborted;
+      let processed = 0;
+      let deadline = 0;
+      const shouldYield = () =>
+        ++processed % RECONCILE_BATCH_SIZE === 0 && performance.now() >= deadline;
+      const yieldAndCheck = async () => {
+        await setImmediate();
+        deadline = performance.now() + 8;
+        return isCurrent();
+      };
+      try {
+        const retainedLive = new Map<string, ObservedWorkspaceInput>();
+        const liveGitCwds = new Set<string>();
+        for (const workspace of nextWorkspaces) {
+          retainedLive.set(workspace.id, workspace);
+          if (workspace.workspaceKind !== "directory") {
+            liveGitCwds.add(resolve(workspace.workspaceDirectory));
+          }
+          if (shouldYield() && !(await yieldAndCheck())) return;
         }
-      }
-      for (const [cwd, unsubscribe] of Array.from(forgeSubscriptions.entries())) {
-        if (!desiredForgeCwds.has(cwd)) {
-          forgeSubscriptions.delete(cwd);
-          unsubscribe();
+        const desiredForgeCwds = collectForgeCwds(options?.forgePoll ?? [], liveGitCwds);
+
+        // Attach new live watches and Forge-only polls before releasing old ones so upgrades
+        // (Forge-only -> full watch) and downgrades (full watch -> Forge-only) overlap briefly
+        // and keep the underlying batched Forge PR poll uninterrupted.
+        for (const workspace of retainedLive.values()) {
+          syncReconcileTarget(workspace, run.touched);
+          if (shouldYield() && !(await yieldAndCheck())) return;
         }
+        for (const cwd of desiredForgeCwds) {
+          ensureForgeObserver(cwd);
+        }
+        for (const workspaceId of workspaces.keys()) {
+          if (!retainedLive.has(workspaceId) && !run.touched.has(workspaceId)) {
+            removeForWorkspaceId(workspaceId);
+          }
+          if (shouldYield() && !(await yieldAndCheck())) return;
+        }
+        pruneForgeObservers(desiredForgeCwds);
+      } finally {
+        if (activeReconcile === run) activeReconcile = undefined;
       }
     },
     syncObservers,
@@ -351,9 +397,13 @@ export function createWorkspaceGitObserverService(deps: {
       };
     },
 
-    removeForWorkspaceId,
+    removeForWorkspaceId(workspaceId) {
+      activeReconcile?.touched.add(workspaceId);
+      removeForWorkspaceId(workspaceId);
+    },
 
     dispose() {
+      activeReconcile = undefined;
       for (const unsubscribe of forgeSubscriptions.values()) {
         unsubscribe();
       }

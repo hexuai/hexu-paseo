@@ -1430,4 +1430,31 @@ describe("AgentStorage bounded SQLite queries & SCHEMA_V3", () => {
       expect(await idsBy({ kind: "activity" })).toEqual(["v1-row", "older-inserted"]);
     }
   });
+
+  test("replaces the old TurboPaseo list indexes when upgrading to V3", () => {
+    const dbFile = path.join(tmpDir, "paseo.db");
+    const schemaV2 = { name: "agents", migrations: agentStorageSchema.migrations.slice(0, 2) };
+    const dbV2 = openDaemonDatabase({ path: dbFile, modules: [schemaV2], logger });
+    dbV2.write((sql) => {
+      sql.exec(`
+        CREATE INDEX idx_agents_created ON agents (
+          CAST(ROUND(unixepoch(created_at, 'subsec') * 1000) AS INTEGER)
+        ) WHERE internal = 0;
+        CREATE INDEX idx_agents_listed
+          ON agents (workspace_id, provider, background, archived_at, last_status, id, internal)
+          WHERE internal = 0 AND workspace_id IS NOT NULL;
+      `);
+    });
+    dbV2.close();
+
+    const db = openDatabase(dbFile);
+    const indexes = db.read((sql) =>
+      sql.all<{ name: string; sql: string }>(
+        "SELECT name, sql FROM sqlite_master WHERE name IN ('idx_agents_created', 'idx_agents_listed')",
+      ),
+    );
+    expect(indexes).toEqual([
+      { name: "idx_agents_created", sql: expect.stringContaining("id ASC") },
+    ]);
+  });
 });

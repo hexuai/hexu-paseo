@@ -15,6 +15,8 @@ export function runLocalPaseo(
   cwd = process.cwd(),
 ): ProcessPromise {
   $.verbose = false;
+  const nativeCli = process.env.PASEO_TEST_CLI;
+  const command = nativeCli ? [nativeCli] : [process.execPath, CLI_ENTRY];
   return $({
     cwd,
     env: {
@@ -23,5 +25,5 @@ export function runLocalPaseo(
       HOME: cliHome,
       USERPROFILE: cliHome,
     },
-  })`${process.execPath} ${CLI_ENTRY} ${args}`.nothrow();
+  })`${command} ${args}`.nothrow();
 }

@@ -6,6 +6,7 @@ import {
   workspaceTabSwitcherPopoverLayout,
   selectWorkspaceChrome,
   computeWorkspaceTabLayout,
+  resolveWorkspaceTabLayoutViewportWidth,
   shouldUseCompactWorkspaceHeader,
 } from "@/screens/workspace/workspace-tab-layout";
 
@@ -17,6 +18,21 @@ const metrics = {
   minTabWidth: 64,
   maxTabWidth: 160,
 };
+
+it("reuses overflowing pointer tab widths until reaching the fit breakpoint", () => {
+  const input = { tabCount: 3, metrics, compact: false };
+  const overflow = computeWorkspaceTabLayout({ ...input, viewportWidth: 0 });
+  // 120 (actions) + 16 (row padding) + 3*4 (tab gaps) + 3*64 (min widths) = 340
+  for (const viewportWidth of [200, 300, 339]) {
+    expect(resolveWorkspaceTabLayoutViewportWidth(viewportWidth, 3, metrics, false)).toBe(0);
+    expect(computeWorkspaceTabLayout({ ...input, viewportWidth })).toEqual(overflow);
+  }
+  expect(resolveWorkspaceTabLayoutViewportWidth(340, 3, metrics, false)).toBe(340);
+  expect(
+    computeWorkspaceTabLayout({ ...input, viewportWidth: 340 }).requiresHorizontalScrollFallback,
+  ).toBe(false);
+  expect(resolveWorkspaceTabLayoutViewportWidth(200, 3, metrics, true)).toBe(200);
+});
 
 describe("computeWorkspaceTabLayout", () => {
   it.each([

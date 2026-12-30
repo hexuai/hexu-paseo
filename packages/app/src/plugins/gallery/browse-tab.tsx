@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Image, ScrollView, Text, View, type PressableStateCallbackType } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -15,6 +15,7 @@ import { ListingInstallControl, useListingActivity } from "./install-control";
 import {
   ALL_CATEGORIES,
   categoryLabel,
+  createDirectorySearchPreparation,
   featuredListings,
   filterDirectory,
   formatInstallCount,
@@ -243,7 +244,7 @@ function ListingList({
   directory,
 }: {
   gallery: PluginGallery;
-  listings: PluginListing[];
+  listings: readonly PluginListing[];
   onInstall(listing: PluginListing, hosts?: readonly PluginHost[]): void;
   directory: MergedPluginDirectory;
 }) {
@@ -298,9 +299,21 @@ function Directory({
   const { t, i18n } = useTranslation();
   const [category, setCategory] = useState<string>(ALL_CATEGORIES);
   const [sort, setSort] = useState<DirectorySort>("popular");
-  const listings = filterDirectory(index, { query, category, sort }, i18n.language);
+  const language = i18n.language;
+  const listings = useMemo(
+    () => filterDirectory(index, { query, category, sort }, language),
+    [index, query, category, sort, language],
+  );
   const browsing = !query.trim() && category === ALL_CATEGORIES;
-  const featured = browsing ? featuredListings(index) : [];
+  useEffect(() => {
+    const prepare = createDirectorySearchPreparation(index, sort, language);
+    if (!prepare) return;
+    let timer = setTimeout(function step() {
+      if (!prepare()) timer = setTimeout(step, 16);
+    }, 16);
+    return () => clearTimeout(timer);
+  }, [index, sort, language]);
+  const featured = useMemo(() => (browsing ? featuredListings(index) : []), [browsing, index]);
   const categoryOptions = useMemo(
     () => [
       { value: ALL_CATEGORIES, label: t("settings.plugins.gallery.filters.allCategories") },

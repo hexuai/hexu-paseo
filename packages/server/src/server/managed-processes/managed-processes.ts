@@ -106,7 +106,8 @@ export interface ManagedProcessRegistry {
   record(input: ManagedProcessRecordInput): Promise<ManagedProcessRecord>;
   remove(id: string): Promise<void>;
   list(): Promise<ManagedProcessRecord[]>;
-  reapStale(): Promise<ManagedProcessReapResult>;
+  /** Ends the processes earlier daemons left, except those with a pid in `inUse`. */
+  reapStale(inUse?: ReadonlySet<number>): Promise<ManagedProcessReapResult>;
 }
 
 interface ManagedProcessRegistryOptions {
@@ -229,6 +230,20 @@ class FileBackedManagedProcessRegistry implements ManagedProcessRegistry {
   private readonly processTable: ManagedProcessTable;
   private readonly terminateProcess: ProcessTerminator;
   private readonly logger: Logger;
+  // Serializes record/remove/reapStale: reapStale awaits inspection and
+  // termination, so without a lane a helper recorded (or already removed)
+  // during startup reconcile can be terminated by a stale snapshot.
+  private mutationLane: Promise<void> = Promise.resolve();
+  private readonly removedWhileReaping = new Set<string>();
+
+  private runSerialized<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.mutationLane.then(operation);
+    this.mutationLane = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
 
   constructor(options: ManagedProcessRegistryOptions) {
     this.directory = path.join(options.paseoHome, "runtime", "managed-processes");
@@ -238,6 +253,10 @@ class FileBackedManagedProcessRegistry implements ManagedProcessRegistry {
   }
 
   async record(input: ManagedProcessRecordInput): Promise<ManagedProcessRecord> {
+    return this.runSerialized(() => this.recordUnlocked(input));
+  }
+
+  private async recordUnlocked(input: ManagedProcessRecordInput): Promise<ManagedProcessRecord> {
     const inspection = await this.processTable.inspect(input.pid);
     const snapshot = inspection.status === "alive" ? inspection.snapshot : null;
     const record: ManagedProcessRecord = {
@@ -259,7 +278,16 @@ class FileBackedManagedProcessRegistry implements ManagedProcessRegistry {
   }
 
   async remove(id: string): Promise<void> {
-    await fs.rm(this.recordPath(id), { force: true });
+    // Tombstone first, synchronously: a reap already holding this record's
+    // snapshot must skip it even if its queued removal runs after the reap.
+    this.removedWhileReaping.add(id);
+    return this.runSerialized(async () => {
+      await fs.rm(this.recordPath(id), { force: true });
+    });
+  }
+
+  private recordRemovedDuringReap(id: string): boolean {
+    return this.removedWhileReaping.has(id);
   }
 
   async list(): Promise<ManagedProcessRecord[]> {
@@ -267,7 +295,11 @@ class FileBackedManagedProcessRegistry implements ManagedProcessRegistry {
     return entries.map((entry) => entry.record);
   }
 
-  async reapStale(): Promise<ManagedProcessReapResult> {
+  async reapStale(inUse: ReadonlySet<number> = new Set()): Promise<ManagedProcessReapResult> {
+    return this.runSerialized(() => this.reapStaleUnlocked(inUse));
+  }
+
+  private async reapStaleUnlocked(inUse: ReadonlySet<number>): Promise<ManagedProcessReapResult> {
     const result: ManagedProcessReapResult = {
       checked: 0,
       dead: 0,
@@ -278,6 +310,7 @@ class FileBackedManagedProcessRegistry implements ManagedProcessRegistry {
     };
 
     for (const entry of await this.readEntries()) {
+      if (this.recordRemovedDuringReap(entry.record.id) || inUse.has(entry.record.pid)) continue;
       result.checked += 1;
       try {
         const inspection = await this.processTable.inspect(entry.record.pid);
@@ -342,6 +375,7 @@ class FileBackedManagedProcessRegistry implements ManagedProcessRegistry {
       }
     }
 
+    this.removedWhileReaping.clear();
     return result;
   }
 

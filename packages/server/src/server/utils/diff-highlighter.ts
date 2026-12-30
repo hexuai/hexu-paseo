@@ -2,16 +2,20 @@ import { open } from "node:fs/promises";
 import { constants } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { resolve } from "node:path";
-import {
-  highlightCode,
-  highlightCodeWithBudget,
-  HIGHLIGHT_MAX_SOURCE_BYTES,
-  isLanguageSupported,
-  type HighlightToken,
-} from "@getpaseo/highlight";
+import type { HighlightToken } from "@getpaseo/highlight";
 import { unquoteGitPath } from "../../utils/git-quoted-path.js";
 
+// Mirrors @getpaseo/highlight HIGHLIGHT_MAX_SOURCE_BYTES without eagerly loading grammars at boot.
+export const HIGHLIGHT_MAX_SOURCE_BYTES = 768 * 1024;
 const MAX_DIFF_HIGHLIGHT_LINE_CHARS = 10_000;
+
+type HighlightModule = typeof import("@getpaseo/highlight");
+let highlightModulePromise: Promise<HighlightModule> | null = null;
+
+export function loadHighlightModule(): Promise<HighlightModule> {
+  highlightModulePromise ??= import("@getpaseo/highlight");
+  return highlightModulePromise;
+}
 
 export interface DiffLine {
   type: "add" | "remove" | "context" | "header";
@@ -37,10 +41,22 @@ export interface ParsedDiffFile {
   status?: "ok" | "too_large" | "binary";
 }
 
+export interface HighlightSourceNeed {
+  needOld: boolean;
+  needNew: boolean;
+}
+
 interface HighlightDiffWithFileContentOptions {
   signal?: AbortSignal;
   oldFileContent?: string | null;
   newFileContent?: string | null;
+  loadSource?: (
+    checkSizes: boolean,
+    need: HighlightSourceNeed,
+  ) => Promise<{
+    oldFileContent: string | null;
+    newFileContent: string | null | undefined;
+  }>;
 }
 
 interface ParseAndHighlightDiffOptions {
@@ -58,32 +74,70 @@ function usesDiffPathPrefixes(oldPath: string, newPath: string): boolean {
   return oldPath.startsWith("a/") && newPath.startsWith("b/");
 }
 
-function extractPathFromMetadata(lines: string[], prefix: "--- " | "+++ "): string | null {
-  const line = lines.find((candidate) => candidate.startsWith(prefix));
+const DIFF_GIT_PREFIX = "diff --git ";
+const NL_DIFF_GIT_PREFIX = "\ndiff --git ";
+const QUOTED_FIRST_PATH_RE = /^("(?:\\.|[^"\\])*") (.+)$/;
+const QUOTED_SECOND_PATH_RE = /^(.+) ("(?:\\.|[^"\\])*")$/;
+const PREFIXED_PATH_RE = /^a\/(.+) b\/(.+)$/;
+const PLAIN_PATH_RE = /^(\S+)\s+(\S+)$/;
+
+const CHAR_SPACE = 32; // ' '
+const CHAR_PLUS = 43; // '+'
+const CHAR_COMMA = 44; // ','
+const CHAR_MINUS = 45; // '-'
+const CHAR_ZERO = 48; // '0'
+const CHAR_NINE = 57; // '9'
+const CHAR_AT = 64; // '@'
+const CHAR_BACKSLASH = 92; // '\\'
+const CHAR_D = 100; // 'd'
+const CHAR_N = 110; // 'n'
+
+function isBlank(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code > CHAR_SPACE && code !== 0xfeff && code !== 0xa0) {
+      return false;
+    }
+    if (code === CHAR_SPACE || (code >= 9 && code <= 13)) {
+      continue;
+    }
+    return text.trim().length === 0;
+  }
+  return true;
+}
+
+function extractPathFromMetadataLine(line: string | null, prefixLength: number): string | null {
   if (!line) {
     return null;
   }
 
-  const path = unquoteGitPath(line.slice(prefix.length).replace(/\t.*$/, ""));
+  const tabIndex = line.indexOf("\t", prefixLength);
+  const raw = tabIndex === -1 ? line.slice(prefixLength) : line.slice(prefixLength, tabIndex);
+  const path = unquoteGitPath(raw);
   return path === "/dev/null" ? null : path;
 }
 
-function extractPathFromDiffHeader(lines: string[]): string {
-  const firstLine = lines[0] ?? "";
-  const quotedPathMatch =
-    firstLine.match(/^("(?:\\.|[^"\\])*") (.+)$/) ?? firstLine.match(/^(.+) ("(?:\\.|[^"\\])*")$/);
-  if (quotedPathMatch) {
-    const oldPath = unquoteGitPath(quotedPathMatch[1]);
-    const newPath = unquoteGitPath(quotedPathMatch[2]);
-    if (usesDiffPathPrefixes(oldPath, newPath)) {
-      return newPath.slice(2);
+function extractPathFromDiffHeader(
+  firstLine: string,
+  oldMetadataLine: string | null,
+  newMetadataLine: string | null,
+): string {
+  if (firstLine.includes('"')) {
+    const quotedPathMatch =
+      QUOTED_FIRST_PATH_RE.exec(firstLine) ?? QUOTED_SECOND_PATH_RE.exec(firstLine);
+    if (quotedPathMatch) {
+      const oldPath = unquoteGitPath(quotedPathMatch[1]);
+      const newPath = unquoteGitPath(quotedPathMatch[2]);
+      if (usesDiffPathPrefixes(oldPath, newPath)) {
+        return newPath.slice(2);
+      }
+      return newPath;
     }
-    return newPath;
   }
 
   // The ---/+++ records are unambiguous even when a path contains " b/".
-  const oldMetadata = extractPathFromMetadata(lines, "--- ");
-  const newMetadata = extractPathFromMetadata(lines, "+++ ");
+  const oldMetadata = extractPathFromMetadataLine(oldMetadataLine, 4);
+  const newMetadata = extractPathFromMetadataLine(newMetadataLine, 4);
   const metadata = newMetadata ?? oldMetadata;
   if (metadata) {
     const prefixed =
@@ -93,12 +147,12 @@ function extractPathFromDiffHeader(lines: string[]): string {
       firstLine === `a/${metadata.slice(2)} b/${metadata.slice(2)}`;
     return prefixed ? metadata.slice(2) : metadata;
   }
-  const prefixedPathMatch = firstLine.match(/^a\/(.+) b\/(.+)$/);
+  const prefixedPathMatch = PREFIXED_PATH_RE.exec(firstLine);
   if (prefixedPathMatch) {
     return prefixedPathMatch[2];
   }
 
-  const pathMatch = firstLine.match(/^(\S+)\s+(\S+)$/);
+  const pathMatch = PLAIN_PATH_RE.exec(firstLine);
   if (pathMatch) {
     const [, oldPath, newPath] = pathMatch;
     const path = newPath === "/dev/null" ? oldPath : newPath;
@@ -107,15 +161,90 @@ function extractPathFromDiffHeader(lines: string[]): string {
   return "unknown";
 }
 
-function parseHunkHeader(line: string): DiffHunk | null {
-  const hunkMatch = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-  if (!hunkMatch) return null;
+function scanDigitsEnd(text: string, start: number, end: number): number {
+  let i = start;
+  while (i < end) {
+    const code = text.charCodeAt(i);
+    if (code < CHAR_ZERO || code > CHAR_NINE) break;
+    i++;
+  }
+  return i;
+}
+
+function parseAsciiInt(text: string, start: number, end: number): number {
+  let value = 0;
+  for (let i = start; i < end; i++) {
+    value = value * 10 + (text.charCodeAt(i) - CHAR_ZERO);
+  }
+  return value;
+}
+
+function hasHunkPrefix(text: string, start: number, end: number): boolean {
+  return (
+    end - start >= 11 &&
+    text.charCodeAt(start) === CHAR_AT &&
+    text.charCodeAt(start + 1) === CHAR_AT &&
+    text.charCodeAt(start + 2) === CHAR_SPACE &&
+    text.charCodeAt(start + 3) === CHAR_MINUS
+  );
+}
+
+function hasHunkSuffix(text: string, pos: number, end: number): boolean {
+  return (
+    pos + 3 <= end &&
+    text.charCodeAt(pos) === CHAR_SPACE &&
+    text.charCodeAt(pos + 1) === CHAR_AT &&
+    text.charCodeAt(pos + 2) === CHAR_AT
+  );
+}
+
+function parseHunkHeader(text: string, start: number, end: number): DiffHunk | null {
+  if (!hasHunkPrefix(text, start, end)) {
+    return null;
+  }
+
+  let i = start + 4;
+  const oldStartEnd = scanDigitsEnd(text, i, end);
+  if (oldStartEnd === i) return null;
+  const oldStart = parseAsciiInt(text, i, oldStartEnd);
+  i = oldStartEnd;
+
+  let oldCount = 1;
+  if (i < end && text.charCodeAt(i) === CHAR_COMMA) {
+    const countEnd = scanDigitsEnd(text, i + 1, end);
+    if (countEnd === i + 1) return null;
+    oldCount = parseAsciiInt(text, i + 1, countEnd);
+    i = countEnd;
+  }
+
+  if (i + 2 >= end || text.charCodeAt(i) !== CHAR_SPACE || text.charCodeAt(i + 1) !== CHAR_PLUS) {
+    return null;
+  }
+  i += 2;
+
+  const newStartEnd = scanDigitsEnd(text, i, end);
+  if (newStartEnd === i) return null;
+  const newStart = parseAsciiInt(text, i, newStartEnd);
+  i = newStartEnd;
+
+  let newCount = 1;
+  if (i < end && text.charCodeAt(i) === CHAR_COMMA) {
+    const countEnd = scanDigitsEnd(text, i + 1, end);
+    if (countEnd === i + 1) return null;
+    newCount = parseAsciiInt(text, i + 1, countEnd);
+    i = countEnd;
+  }
+
+  if (!hasHunkSuffix(text, i, end)) {
+    return null;
+  }
+
   return {
-    oldStart: parseInt(hunkMatch[1], 10),
-    oldCount: parseInt(hunkMatch[2] ?? "1", 10),
-    newStart: parseInt(hunkMatch[3], 10),
-    newCount: parseInt(hunkMatch[4] ?? "1", 10),
-    lines: [{ type: "header", content: line.match(/^(@@ .+? @@)/)?.[1] ?? line }],
+    oldStart,
+    oldCount,
+    newStart,
+    newCount,
+    lines: [{ type: "header", content: text.slice(start, i + 3) }],
   };
 }
 
@@ -125,63 +254,240 @@ interface ParsedSectionBody {
   deletions: number;
 }
 
-function parseSectionBody(lines: string[]): ParsedSectionBody {
+function parseSectionBody(
+  diffText: string,
+  startPos: number,
+  sectionEnd: number,
+  initialHunk: DiffHunk,
+): ParsedSectionBody {
   const hunks: DiffHunk[] = [];
-  let currentHunk: DiffHunk | null = null;
+  let currentHunk: DiffHunk = initialHunk;
   let additions = 0;
   let deletions = 0;
+  let pos = startPos;
 
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i];
-
-    const newHunk = parseHunkHeader(line);
-    if (newHunk) {
-      if (currentHunk) hunks.push(currentHunk);
-      currentHunk = newHunk;
-      continue;
+  while (pos < sectionEnd) {
+    const nl = diffText.indexOf("\n", pos);
+    const lineEnd = nl === -1 || nl >= sectionEnd ? sectionEnd : nl;
+    if (lineEnd > pos) {
+      const firstCode = diffText.charCodeAt(pos);
+      if (firstCode === CHAR_SPACE) {
+        currentHunk.lines.push({ type: "context", content: diffText.slice(pos + 1, lineEnd) });
+      } else if (firstCode === CHAR_PLUS) {
+        currentHunk.lines.push({ type: "add", content: diffText.slice(pos + 1, lineEnd) });
+        additions++;
+      } else if (firstCode === CHAR_MINUS) {
+        currentHunk.lines.push({ type: "remove", content: diffText.slice(pos + 1, lineEnd) });
+        deletions++;
+      } else if (firstCode === CHAR_AT) {
+        const newHunk = parseHunkHeader(diffText, pos, lineEnd);
+        if (newHunk) {
+          hunks.push(currentHunk);
+          currentHunk = newHunk;
+        } else {
+          currentHunk.lines.push({ type: "context", content: diffText.slice(pos, lineEnd) });
+        }
+      } else if (firstCode !== CHAR_BACKSLASH) {
+        currentHunk.lines.push({ type: "context", content: diffText.slice(pos, lineEnd) });
+      }
     }
-
-    if (!currentHunk) continue;
-
-    if (line.startsWith("+")) {
-      currentHunk.lines.push({ type: "add", content: line.slice(1) });
-      additions++;
-    } else if (line.startsWith("-")) {
-      currentHunk.lines.push({ type: "remove", content: line.slice(1) });
-      deletions++;
-    } else if (line.startsWith(" ")) {
-      currentHunk.lines.push({ type: "context", content: line.slice(1) });
-    } else if (line.length > 0 && !line.startsWith("\\")) {
-      currentHunk.lines.push({ type: "context", content: line });
-    }
+    pos = lineEnd + 1;
   }
 
-  if (currentHunk) hunks.push(currentHunk);
+  hunks.push(currentHunk);
 
   return { hunks, additions, deletions };
 }
 
+interface SectionHeaderState {
+  isNew: boolean;
+  isDeleted: boolean;
+  oldMetadataLine: string | null;
+  newMetadataLine: string | null;
+}
+
+function inspectHeaderLine(
+  diffText: string,
+  pos: number,
+  lineEnd: number,
+  state: SectionHeaderState,
+): void {
+  if (lineEnd - pos < 4) return;
+  const code = diffText.charCodeAt(pos);
+
+  if (code === CHAR_MINUS) {
+    if (state.oldMetadataLine === null && diffText.startsWith("--- ", pos)) {
+      state.oldMetadataLine = diffText.slice(pos, lineEnd);
+      if (diffText.startsWith("--- /dev/null", pos)) state.isNew = true;
+    }
+    return;
+  }
+
+  if (code === CHAR_PLUS) {
+    if (state.newMetadataLine === null && diffText.startsWith("+++ ", pos)) {
+      state.newMetadataLine = diffText.slice(pos, lineEnd);
+      if (diffText.startsWith("+++ /dev/null", pos)) state.isDeleted = true;
+    }
+    return;
+  }
+
+  if (code === CHAR_N && diffText.startsWith("new file mode", pos)) {
+    state.isNew = true;
+  } else if (code === CHAR_D && diffText.startsWith("deleted file mode", pos)) {
+    state.isDeleted = true;
+  }
+}
+
+function parseDiffSection(
+  diffText: string,
+  sectionStart: number,
+  sectionEnd: number,
+): ParsedDiffFile {
+  const firstNl = diffText.indexOf("\n", sectionStart);
+  const firstLineEnd = firstNl === -1 || firstNl >= sectionEnd ? sectionEnd : firstNl;
+  const firstLine = diffText.slice(sectionStart, firstLineEnd);
+
+  const header: SectionHeaderState = {
+    isNew: false,
+    isDeleted: false,
+    oldMetadataLine: null,
+    newMetadataLine: null,
+  };
+  inspectHeaderLine(diffText, sectionStart, firstLineEnd, header);
+
+  let firstHunk: DiffHunk | null = null;
+  let pos = firstLineEnd + 1;
+  while (pos < sectionEnd) {
+    const nl = diffText.indexOf("\n", pos);
+    const lineEnd = nl === -1 || nl >= sectionEnd ? sectionEnd : nl;
+    if (lineEnd - pos >= 11 && diffText.charCodeAt(pos) === CHAR_AT) {
+      const hunk = parseHunkHeader(diffText, pos, lineEnd);
+      if (hunk) {
+        firstHunk = hunk;
+        pos = lineEnd + 1;
+        break;
+      }
+    }
+    inspectHeaderLine(diffText, pos, lineEnd, header);
+    pos = lineEnd + 1;
+  }
+
+  const path = extractPathFromDiffHeader(firstLine, header.oldMetadataLine, header.newMetadataLine);
+  if (!firstHunk) {
+    return {
+      path,
+      isNew: header.isNew,
+      isDeleted: header.isDeleted,
+      additions: 0,
+      deletions: 0,
+      hunks: [],
+    };
+  }
+
+  const { hunks, additions, deletions } = parseSectionBody(diffText, pos, sectionEnd, firstHunk);
+  return {
+    path,
+    isNew: header.isNew,
+    isDeleted: header.isDeleted,
+    additions,
+    deletions,
+    hunks,
+  };
+}
+
 export function parseDiff(diffText: string): ParsedDiffFile[] {
-  if (!diffText || diffText.trim().length === 0) {
+  if (!diffText || isBlank(diffText)) {
     return [];
   }
 
   const files: ParsedDiffFile[] = [];
-  const fileSections = diffText.split(/^diff --git /m).filter(Boolean);
+  const len = diffText.length;
+  let sectionStart = diffText.startsWith(DIFF_GIT_PREFIX) ? DIFF_GIT_PREFIX.length : 0;
 
-  for (const section of fileSections) {
-    const lines = section.split("\n");
+  while (sectionStart < len) {
+    const nextSep = diffText.indexOf(NL_DIFF_GIT_PREFIX, sectionStart);
+    const sectionEnd = nextSep === -1 ? len : nextSep + 1;
 
-    const isNew = section.includes("new file mode") || section.includes("--- /dev/null");
-    const isDeleted = section.includes("deleted file mode") || section.includes("+++ /dev/null");
-    const path = extractPathFromDiffHeader(lines);
+    if (sectionEnd > sectionStart) {
+      files.push(parseDiffSection(diffText, sectionStart, sectionEnd));
+    }
 
-    const { hunks, additions, deletions } = parseSectionBody(lines);
-
-    files.push({ path, isNew, isDeleted, additions, deletions, hunks });
+    if (nextSep === -1) break;
+    sectionStart = nextSep + NL_DIFF_GIT_PREFIX.length;
   }
 
   return files;
+}
+
+function isBlankSlice(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const code = text.charCodeAt(i);
+    if (code > CHAR_SPACE && code !== 0xfeff && code !== 0xa0) {
+      return false;
+    }
+    if (code === CHAR_SPACE || (code >= 9 && code <= 13)) {
+      continue;
+    }
+    return text.slice(start, end).trim().length === 0;
+  }
+  return true;
+}
+
+function isHunkMarkerStart(diffText: string, pos: number, lineEnd: number): boolean {
+  return (
+    lineEnd - pos >= 3 &&
+    diffText.charCodeAt(pos) === CHAR_AT &&
+    diffText.charCodeAt(pos + 1) === CHAR_AT &&
+    diffText.charCodeAt(pos + 2) === CHAR_SPACE
+  );
+}
+
+/**
+ * Extract the target file path from a single unified diff section header
+ * without parsing hunk bodies or allocating ParsedDiffFile structures.
+ * Returns null if the section header is blank or invalid.
+ */
+export function parseDiffHeaderPath(
+  diffText: string,
+  sectionStart: number,
+  sectionEnd: number,
+): string | null {
+  if (sectionStart >= sectionEnd || isBlankSlice(diffText, sectionStart, sectionEnd)) {
+    return null;
+  }
+
+  let start = sectionStart;
+  if (sectionEnd - start >= DIFF_GIT_PREFIX.length && diffText.startsWith(DIFF_GIT_PREFIX, start)) {
+    start += DIFF_GIT_PREFIX.length;
+    if (start >= sectionEnd) {
+      return null;
+    }
+  }
+
+  const firstNl = diffText.indexOf("\n", start);
+  const firstLineEnd = firstNl === -1 || firstNl >= sectionEnd ? sectionEnd : firstNl;
+  const firstLine = diffText.slice(start, firstLineEnd);
+
+  const header: SectionHeaderState = {
+    isNew: false,
+    isDeleted: false,
+    oldMetadataLine: null,
+    newMetadataLine: null,
+  };
+  inspectHeaderLine(diffText, start, firstLineEnd, header);
+
+  let pos = firstLineEnd + 1;
+  while (pos < sectionEnd) {
+    const nl = diffText.indexOf("\n", pos);
+    const lineEnd = nl === -1 || nl >= sectionEnd ? sectionEnd : nl;
+    if (isHunkMarkerStart(diffText, pos, lineEnd)) {
+      break;
+    }
+    inspectHeaderLine(diffText, pos, lineEnd, header);
+    pos = lineEnd + 1;
+  }
+
+  return extractPathFromDiffHeader(firstLine, header.oldMetadataLine, header.newMetadataLine);
 }
 
 /**
@@ -230,12 +536,15 @@ export function reconstructOldFile(hunks: DiffHunk[]): Map<number, string> {
   return lines;
 }
 
-function buildFileContent(lineMap: Map<number, string>): string {
+export function buildFileContent(lineMap: Map<number, string>): string {
   if (lineMap.size === 0) return "";
 
-  const lineNumbers = Array.from(lineMap.keys()).sort((a, b) => a - b);
-  const minLine = lineNumbers[0];
-  const maxLine = lineNumbers[lineNumbers.length - 1];
+  let minLine = Infinity;
+  let maxLine = -Infinity;
+  for (const lineNumber of lineMap.keys()) {
+    if (lineNumber < minLine) minLine = lineNumber;
+    if (lineNumber > maxLine) maxLine = lineNumber;
+  }
 
   const lines: string[] = [];
   for (let i = minLine; i <= maxLine; i++) {
@@ -245,12 +554,16 @@ function buildFileContent(lineMap: Map<number, string>): string {
   return lines.join("\n");
 }
 
-function hasOversizedLine(content: string): boolean {
+export function hasOversizedLine(content: string): boolean {
+  const len = content.length;
+  if (len <= MAX_DIFF_HIGHLIGHT_LINE_CHARS) return false;
   let lineStart = 0;
-  for (let index = 0; index <= content.length; index++) {
-    if (index !== content.length && content.charCodeAt(index) !== 10) continue;
-    if (index - lineStart > MAX_DIFF_HIGHLIGHT_LINE_CHARS) return true;
-    lineStart = index + 1;
+  while (lineStart <= len) {
+    const newlineIndex = content.indexOf("\n", lineStart);
+    const lineEnd = newlineIndex === -1 ? len : newlineIndex;
+    if (lineEnd - lineStart > MAX_DIFF_HIGHLIGHT_LINE_CHARS) return true;
+    if (newlineIndex === -1) return false;
+    lineStart = newlineIndex + 1;
   }
   return false;
 }
@@ -264,38 +577,15 @@ function hasOversizedDiffLine(file: ParsedDiffFile): boolean {
   return false;
 }
 
+type TokenLookup = (line: number) => HighlightToken[] | undefined;
+
 function buildTokenLookup(
   lineMap: Map<number, string>,
   highlighted: HighlightToken[][],
-): Map<number, HighlightToken[]> {
-  const lookup = new Map<number, HighlightToken[]>();
-
-  if (lineMap.size === 0) return lookup;
-
-  const lineNumbers = Array.from(lineMap.keys()).sort((a, b) => a - b);
-  const minLine = lineNumbers[0];
-
-  for (let i = 0; i < highlighted.length; i++) {
-    const lineNum = minLine + i;
-    if (lineMap.has(lineNum)) {
-      lookup.set(lineNum, highlighted[i]);
-    }
-  }
-
-  return lookup;
-}
-
-async function buildFullFileTokenLookup(
-  fileContent: string,
-  path: string,
-  signal?: AbortSignal,
-): Promise<Map<number, HighlightToken[]> | null> {
-  const highlighted = await highlightCodeWithBudget(fileContent, path, {
-    yieldToEventLoop: setImmediate,
-    signal,
-  });
-  if (!highlighted) return null;
-  return new Map(highlighted.map((tokens, index) => [index + 1, tokens]));
+): TokenLookup {
+  let firstLine = Infinity;
+  for (const line of lineMap.keys()) firstLine = Math.min(firstLine, line);
+  return (line) => (lineMap.has(line) ? highlighted[line - firstLine] : undefined);
 }
 
 async function readHighlightSource(path: string): Promise<string | null> {
@@ -304,7 +594,7 @@ async function readHighlightSource(path: string): Promise<string | null> {
     handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > HIGHLIGHT_MAX_SOURCE_BYTES) return null;
-    const buffer = Buffer.alloc(Math.min(stat.size, HIGHLIGHT_MAX_SOURCE_BYTES) + 1);
+    const buffer = Buffer.allocUnsafe(Math.min(stat.size, HIGHLIGHT_MAX_SOURCE_BYTES) + 1);
     let offset = 0;
     while (offset < buffer.length) {
       const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, null);
@@ -320,16 +610,35 @@ async function readHighlightSource(path: string): Promise<string | null> {
   }
 }
 
-function exceedsSourceBudget(content: string): boolean {
-  return (
-    content.length > HIGHLIGHT_MAX_SOURCE_BYTES ||
-    Buffer.byteLength(content) > HIGHLIGHT_MAX_SOURCE_BYTES
-  );
+export function exceedsSourceBudget(content: string): boolean {
+  if (content.length > HIGHLIGHT_MAX_SOURCE_BYTES) return true;
+  // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes (a surrogate pair is 2 code units -> 4 bytes).
+  if (content.length * 3 <= HIGHLIGHT_MAX_SOURCE_BYTES) return false;
+  return Buffer.byteLength(content, "utf8") > HIGHLIGHT_MAX_SOURCE_BYTES;
 }
 
-async function buildBudgetedReconstructedTokens(file: ParsedDiffFile, signal?: AbortSignal) {
-  const newLines = reconstructNewFile(file.hunks);
-  const oldLines = reconstructOldFile(file.hunks);
+const EMPTY_TOKEN_LOOKUP: TokenLookup = () => undefined;
+
+function getDiffHighlightSides(file: ParsedDiffFile): HighlightSourceNeed {
+  let needOld = false;
+  let needNew = false;
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.type === "remove") needOld = true;
+      else if (line.type === "add" || line.type === "context") needNew = true;
+      if (needOld && needNew) return { needOld, needNew };
+    }
+  }
+  return { needOld, needNew };
+}
+
+async function buildBudgetedReconstructedTokens(
+  highlight: HighlightModule,
+  file: ParsedDiffFile,
+  signal: AbortSignal | undefined,
+  needNew: boolean,
+  needOld: boolean,
+) {
   const build = async (lines: Map<number, string>) => {
     // Sparse hunks can be far apart. Admit the span before filling its gaps.
     const numbers = Array.from(lines.keys());
@@ -340,50 +649,131 @@ async function buildBudgetedReconstructedTokens(file: ParsedDiffFile, signal?: A
       bytes += Buffer.byteLength(line) + 1;
       if (bytes > HIGHLIGHT_MAX_SOURCE_BYTES) return null;
     }
-    const highlighted = await highlightCodeWithBudget(buildFileContent(lines), file.path, {
-      yieldToEventLoop: setImmediate,
-      signal,
-    });
+    const highlighted = await highlight.highlightCodeWithBudget(
+      buildFileContent(lines),
+      file.path,
+      {
+        yieldToEventLoop: setImmediate,
+        signal,
+      },
+    );
     return highlighted ? buildTokenLookup(lines, highlighted) : null;
   };
-  const newTokensByLine = await build(newLines);
+  const newTokensByLine = needNew
+    ? await build(reconstructNewFile(file.hunks))
+    : EMPTY_TOKEN_LOOKUP;
   if (!newTokensByLine) return null;
-  const oldTokensByLine = await build(oldLines);
+  const oldTokensByLine = needOld
+    ? await build(reconstructOldFile(file.hunks))
+    : EMPTY_TOKEN_LOOKUP;
   return oldTokensByLine ? { newTokensByLine, oldTokensByLine } : null;
 }
 
-function buildReconstructedTokenLookups(file: ParsedDiffFile): {
-  newTokensByLine: Map<number, HighlightToken[]>;
-  oldTokensByLine: Map<number, HighlightToken[]>;
+function buildReconstructedTokenLookups(
+  highlight: HighlightModule,
+  file: ParsedDiffFile,
+  need: HighlightSourceNeed,
+): {
+  newTokensByLine: TokenLookup;
+  oldTokensByLine: TokenLookup;
 } {
-  const newFileLines = reconstructNewFile(file.hunks);
-  const oldFileLines = reconstructOldFile(file.hunks);
-  const newFileContent = buildFileContent(newFileLines);
-  const oldFileContent = buildFileContent(oldFileLines);
-  const newHighlighted = highlightCode(newFileContent, file.path);
-  const oldHighlighted = highlightCode(oldFileContent, file.path);
-
-  return {
-    newTokensByLine: buildTokenLookup(newFileLines, newHighlighted),
-    oldTokensByLine: buildTokenLookup(oldFileLines, oldHighlighted),
-  };
+  let newTokensByLine: TokenLookup = EMPTY_TOKEN_LOOKUP;
+  if (need.needNew) {
+    const newFileLines = reconstructNewFile(file.hunks);
+    const newHighlighted = highlight.highlightCode(buildFileContent(newFileLines), file.path);
+    newTokensByLine = buildTokenLookup(newFileLines, newHighlighted);
+  }
+  let oldTokensByLine: TokenLookup = EMPTY_TOKEN_LOOKUP;
+  if (need.needOld) {
+    const oldFileLines = reconstructOldFile(file.hunks);
+    const oldHighlighted = highlight.highlightCode(buildFileContent(oldFileLines), file.path);
+    oldTokensByLine = buildTokenLookup(oldFileLines, oldHighlighted);
+  }
+  return { newTokensByLine, oldTokensByLine };
 }
 
 /**
  * Apply syntax highlighting to diff hunks using reconstructed file content.
  * This is the fallback when actual file content is not available.
  */
-export function highlightDiffFromHunks(file: ParsedDiffFile): ParsedDiffFile {
-  if (!isLanguageSupported(file.path) || hasOversizedDiffLine(file)) {
+export async function highlightDiffFromHunks(file: ParsedDiffFile): Promise<ParsedDiffFile> {
+  if (hasOversizedDiffLine(file)) {
+    return file;
+  }
+  const need = getDiffHighlightSides(file);
+  if (!need.needOld && !need.needNew) {
+    return file;
+  }
+  const highlight = await loadHighlightModule();
+  if (!highlight.isLanguageSupported(file.path)) {
     return file;
   }
 
-  const reconstructedTokens = buildReconstructedTokenLookups(file);
+  const reconstructedTokens = buildReconstructedTokenLookups(highlight, file, need);
   return applyTokensToHunks(
     file,
     reconstructedTokens.newTokensByLine,
     reconstructedTokens.oldTokensByLine,
   );
+}
+
+async function resolveNewHighlightContent(
+  cwd: string,
+  filePath: string,
+  options: HighlightDiffWithFileContentOptions,
+  source: { newFileContent?: string | null | undefined },
+  needNew: boolean,
+): Promise<string | null> {
+  if (!needNew) return null;
+  if (
+    source.newFileContent === undefined ||
+    (!options.loadSource && source.newFileContent === null)
+  ) {
+    return readHighlightSource(resolve(cwd, filePath));
+  }
+  return source.newFileContent;
+}
+
+async function highlightSideTokens(
+  highlight: HighlightModule,
+  needed: boolean,
+  content: string | null | undefined,
+  path: string,
+  signal?: AbortSignal,
+): Promise<TokenLookup | null> {
+  if (!needed) return EMPTY_TOKEN_LOOKUP;
+  return highlightAvailableSource(highlight, content, path, signal);
+}
+
+async function loadHighlightContents(
+  file: ParsedDiffFile,
+  cwd: string,
+  options: HighlightDiffWithFileContentOptions,
+  need: HighlightSourceNeed,
+): Promise<{ oldContent: string | null | undefined; newContent: string | null }> {
+  const source = options.loadSource
+    ? await options.loadSource(likelyLargeHighlightSource(file), need)
+    : options;
+  const newContent = await resolveNewHighlightContent(
+    cwd,
+    file.path,
+    options,
+    source,
+    need.needNew,
+  );
+  return { oldContent: source.oldFileContent, newContent };
+}
+
+async function resolveDiffHighlightSetup(
+  file: ParsedDiffFile,
+  options: HighlightDiffWithFileContentOptions,
+): Promise<{ highlight: HighlightModule; need: HighlightSourceNeed } | null> {
+  if (options.signal?.aborted || hasOversizedDiffLine(file)) return null;
+  const need = getDiffHighlightSides(file);
+  if (!need.needOld && !need.needNew) return null;
+  const highlight = await loadHighlightModule();
+  if (options.signal?.aborted || !highlight.isLanguageSupported(file.path)) return null;
+  return { highlight, need };
 }
 
 /**
@@ -395,24 +785,37 @@ export async function highlightDiffWithFileContent(
   cwd: string,
   options: HighlightDiffWithFileContentOptions = {},
 ): Promise<ParsedDiffFile> {
-  if (!isDiffHighlightEligible(file, options)) return file;
+  const setup = await resolveDiffHighlightSetup(file, options);
+  if (!setup) return file;
+  const { highlight, need } = setup;
 
-  const newContent =
-    typeof options.newFileContent === "string"
-      ? options.newFileContent
-      : await readHighlightSource(resolve(cwd, file.path));
+  const { oldContent, newContent } = await loadHighlightContents(file, cwd, options, need);
   if (options.signal?.aborted) return file;
 
-  const oldTokens = await highlightAvailableSource(
-    options.oldFileContent,
+  const oldTokens = await highlightSideTokens(
+    highlight,
+    need.needOld,
+    oldContent,
     file.path,
     options.signal,
   );
   if (options.signal?.aborted) return file;
-  const newTokens = await highlightAvailableSource(newContent, file.path, options.signal);
+  const newTokens = await highlightSideTokens(
+    highlight,
+    need.needNew,
+    newContent,
+    file.path,
+    options.signal,
+  );
   if (options.signal?.aborted) return file;
   if (oldTokens && newTokens) return applyTokensToHunks(file, newTokens, oldTokens);
-  const reconstructed = await buildBudgetedReconstructedTokens(file, options.signal);
+  const reconstructed = await buildBudgetedReconstructedTokens(
+    highlight,
+    file,
+    options.signal,
+    need.needNew && !newTokens,
+    need.needOld && !oldTokens,
+  );
   if (!reconstructed || options.signal?.aborted) return file;
   return applyTokensToHunks(
     file,
@@ -421,28 +824,102 @@ export async function highlightDiffWithFileContent(
   );
 }
 
-function isDiffHighlightEligible(
-  file: ParsedDiffFile,
-  options: HighlightDiffWithFileContentOptions,
-): boolean {
-  return !options.signal?.aborted && isLanguageSupported(file.path) && !hasOversizedDiffLine(file);
+function likelyLargeHighlightSource(file: ParsedDiffFile): boolean {
+  // Late hunks with wide lines suggest a large source, but only Git's size
+  // check decides whether we can read it.
+  return file.hunks.some((hunk) => {
+    const lines = Math.max(hunk.oldStart + hunk.oldCount, hunk.newStart + hunk.newCount);
+    if (lines < 1024) return false;
+    const bytes = hunk.lines.reduce(
+      (total, line) => total + (line.type === "header" ? 0 : Buffer.byteLength(line.content) + 1),
+      0,
+    );
+    return (lines * bytes) / Math.max(1, hunk.lines.length - 1) > HIGHLIGHT_MAX_SOURCE_BYTES;
+  });
+}
+
+const HIGHLIGHT_CACHE_MAX_ENTRIES = 256;
+const HIGHLIGHT_CACHE_MAX_CONTENT_CHARS = 65_536;
+const HIGHLIGHT_CACHE_MAX_TOTAL_CHARS = 2 * 1024 * 1024;
+
+interface HighlightCacheEntry {
+  lines: HighlightToken[][];
+  weight: number;
+}
+
+const highlightCache = new Map<string, HighlightCacheEntry>();
+let highlightCacheTotalChars = 0;
+
+function getHighlightCacheKey(
+  highlight: HighlightModule,
+  path: string,
+  content: string,
+): string | null {
+  if (content.length > HIGHLIGHT_CACHE_MAX_CONTENT_CHARS) return null;
+  if (!highlight.isLanguageSupported(path)) return null;
+  const basename = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+  return `${basename}\0${content}`;
+}
+
+function getCachedHighlight(key: string): HighlightToken[][] | null {
+  const entry = highlightCache.get(key);
+  if (!entry) return null;
+  highlightCache.delete(key);
+  highlightCache.set(key, entry);
+  return entry.lines;
+}
+
+function setCachedHighlight(key: string, weight: number, lines: HighlightToken[][]): void {
+  const existing = highlightCache.get(key);
+  if (existing) {
+    highlightCacheTotalChars -= existing.weight;
+    highlightCache.delete(key);
+  }
+  highlightCache.set(key, { lines, weight });
+  highlightCacheTotalChars += weight;
+  while (
+    highlightCache.size > HIGHLIGHT_CACHE_MAX_ENTRIES ||
+    highlightCacheTotalChars > HIGHLIGHT_CACHE_MAX_TOTAL_CHARS
+  ) {
+    const oldest = highlightCache.entries().next().value;
+    if (!oldest) break;
+    highlightCache.delete(oldest[0]);
+    highlightCacheTotalChars -= oldest[1].weight;
+  }
 }
 
 async function highlightAvailableSource(
+  highlight: HighlightModule,
   content: string | null | undefined,
   path: string,
   signal?: AbortSignal,
-): Promise<Map<number, HighlightToken[]> | null> {
+): Promise<TokenLookup | null> {
   // Preserve the existing hunk-context fallback for oversized individual lines.
   if (typeof content !== "string" || exceedsSourceBudget(content) || hasOversizedLine(content))
     return null;
-  return buildFullFileTokenLookup(content, path, signal);
+  if (signal?.aborted) return null;
+  const cacheKey = getHighlightCacheKey(highlight, path, content);
+  if (cacheKey !== null) {
+    const cached = getCachedHighlight(cacheKey);
+    if (cached !== null) {
+      return (line) => cached[line - 1];
+    }
+  }
+  const highlighted = await highlight.highlightCodeWithBudget(content, path, {
+    yieldToEventLoop: setImmediate,
+    signal,
+  });
+  if (!highlighted) return null;
+  if (cacheKey !== null) {
+    setCachedHighlight(cacheKey, content.length, highlighted);
+  }
+  return (line) => highlighted[line - 1];
 }
 
 function applyTokensToHunks(
   file: ParsedDiffFile,
-  newTokensByLine: Map<number, HighlightToken[]>,
-  oldTokensByLine: Map<number, HighlightToken[]>,
+  newTokensByLine: TokenLookup,
+  oldTokensByLine: TokenLookup,
 ): ParsedDiffFile {
   const highlightedHunks = file.hunks.map((hunk) => {
     let oldLineNum = hunk.oldStart;
@@ -456,14 +933,14 @@ function applyTokensToHunks(
       let tokens: HighlightToken[] | undefined;
 
       if (line.type === "add") {
-        tokens = newTokensByLine.get(newLineNum);
+        tokens = newTokensByLine(newLineNum);
         newLineNum++;
       } else if (line.type === "remove") {
-        tokens = oldTokensByLine.get(oldLineNum);
+        tokens = oldTokensByLine(oldLineNum);
         oldLineNum++;
       } else if (line.type === "context") {
         // Context lines exist in both - use new file version
-        tokens = newTokensByLine.get(newLineNum);
+        tokens = newTokensByLine(newLineNum);
         oldLineNum++;
         newLineNum++;
       }
@@ -483,16 +960,44 @@ function tokensForPatchLine(
   content: string,
 ): HighlightToken[] | undefined {
   if (!tokens) return undefined;
-  const source = tokens.map((token) => token.text).join("");
-  if (source === content) return tokens;
+  const contentLen = content.length;
+  let offset = 0;
+  let totalLen = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    totalLen += tokens[i]!.text.length;
+  }
+  if (totalLen === contentLen) {
+    for (let i = 0; i < tokens.length; i++) {
+      const text = tokens[i]!.text;
+      if (text.length > 0 && !content.startsWith(text, offset)) return undefined;
+      offset += text.length;
+    }
+    return tokens;
+  }
   // Git can normalize a CRLF worktree while source highlighting retains its CR.
-  if (source !== `${content}\r`) return undefined;
+  if (totalLen !== contentLen + 1) return undefined;
   const aligned: HighlightToken[] = [];
-  let remaining = content.length;
-  for (const token of tokens) {
-    const text = token.text.slice(0, remaining);
-    if (text) aligned.push({ text, style: token.style });
-    remaining -= text.length;
+  let remaining = contentLen;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    const text = token.text;
+    if (text.length === 0) continue;
+    if (remaining > 0) {
+      const keepLen = Math.min(text.length, remaining);
+      if (keepLen === text.length) {
+        if (!content.startsWith(text, offset)) return undefined;
+        aligned.push({ text, style: token.style });
+      } else {
+        const prefix = text.slice(0, keepLen);
+        if (!content.startsWith(prefix, offset)) return undefined;
+        if (text.charCodeAt(keepLen) !== 13) return undefined;
+        aligned.push({ text: prefix, style: token.style });
+      }
+      offset += keepLen;
+      remaining -= keepLen;
+    } else if (text.length !== 1 || text.charCodeAt(0) !== 13) {
+      return undefined;
+    }
   }
   return aligned;
 }
@@ -513,9 +1018,14 @@ export async function parseAndHighlightDiff(
       highlightedFiles.push(file);
       continue;
     }
+    const need = getDiffHighlightSides(file);
+    if (!need.needOld && !need.needNew) {
+      highlightedFiles.push(file);
+      continue;
+    }
     const [oldFileContent, newFileContent] = await Promise.all([
-      options.getOldFileContent?.(file),
-      options.getNewFileContent?.(file),
+      need.needOld ? options.getOldFileContent?.(file) : undefined,
+      need.needNew ? options.getNewFileContent?.(file) : undefined,
     ]);
     highlightedFiles.push(
       await highlightDiffWithFileContent(file, cwd, {

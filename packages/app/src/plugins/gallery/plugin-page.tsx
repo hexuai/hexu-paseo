@@ -48,6 +48,7 @@ import {
   listingImages,
   listingOverview,
   listingText,
+  installedPluginIcon,
 } from "./listing";
 import { PluginActionsMenu } from "./menus";
 import type { PluginChange } from "./operations";
@@ -358,14 +359,16 @@ function PageBadges({ model }: { model: PluginPageModel }) {
 
 function PluginIdentityHeader({
   listing,
+  plugin,
   model,
 }: {
   listing: PluginListing;
+  plugin?: PluginListItem;
   model: PluginPageModel;
 }) {
   return (
     <View style={styles.identityHeader}>
-      <PluginTile name={model.name} icon={listing.icon} size="lg" />
+      <PluginTile name={model.name} icon={installedPluginIcon(plugin) ?? listing.icon} size="lg" />
       <View style={styles.identity}>
         <View style={styles.nameRow}>
           <Text style={styles.name} numberOfLines={2} testID="plugin-page-name">
@@ -587,7 +590,7 @@ function UnlistedPluginView({
   const header = (
     <>
       <View style={styles.localHeader}>
-        <PluginTile name={model.name} size="lg" />
+        <PluginTile name={model.name} icon={installedPluginIcon(entry?.plugin)} size="lg" />
         <View style={styles.identity}>
           <View style={styles.nameRow}>
             <Text style={styles.name} numberOfLines={1} testID="plugin-page-name">
@@ -740,7 +743,7 @@ function ListedPluginLayout({
     <>
       <View style={styles.heroHeader}>
         <View style={styles.heroIdentity}>
-          <PluginIdentityHeader listing={listing} model={model} />
+          <PluginIdentityHeader listing={listing} plugin={plugin} model={model} />
         </View>
         {controls}
       </View>

@@ -2,22 +2,19 @@ import type { Logger } from "pino";
 
 import type { PaseoOpenAIConfig, PaseoSpeechConfig } from "../bootstrap.js";
 import type { LocalSpeechModelId } from "./providers/local/config.js";
-import {
+import type {
+  LocalSpeechModelEntry,
   LocalSpeechModelLibrary,
-  type LocalSpeechModelEntry,
 } from "./providers/local/model-library.js";
-import { initializeLocalSpeechServices } from "./providers/local/runtime.js";
-import {
-  getOpenAiSpeechAvailability,
-  initializeOpenAiSpeechServices,
-  OPENAI_TTS_DISCONTINUED_MESSAGE,
-  validateOpenAiCredentialRequirements,
-} from "./providers/openai/runtime.js";
+import { classifyOpenAiBaseUrl as classifySharedOpenAiBaseUrl } from "@getpaseo/protocol/speech/openai-endpoint";
+import type { OpenAiSpeechAvailability } from "./providers/openai/runtime.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech-provider.js";
 import type { RequestedSpeechProviders } from "./speech-types.js";
 import type { TurnDetectionProvider } from "./turn-detection-provider.js";
 
 const SPEECH_RUNTIME_MONITOR_INTERVAL_MS = 3000;
+const OPENAI_TTS_DISCONTINUED_MESSAGE =
+  "OpenAI discontinued Text-to-Speech on Jan 6, 2027. Switch to Local or set an OpenAI-compatible server URL.";
 
 export type SpeechReadinessReasonCode =
   | "ready"
@@ -325,6 +322,92 @@ export interface SpeechService {
   ready: Promise<void>;
 }
 
+function isOpenAiEndpointUsable(
+  site: { apiKey?: string; baseUrl?: string } | undefined,
+): boolean {
+  if (!site) {
+    return false;
+  }
+  const baseUrl = site.baseUrl?.trim() || undefined;
+  const apiKey = site.apiKey?.trim() || undefined;
+  return classifySharedOpenAiBaseUrl(baseUrl) !== "official_openai" || apiKey !== undefined;
+}
+
+function isOpenAiTtsEndpointUsable(
+  site: { apiKey?: string; baseUrl?: string } | undefined,
+): boolean {
+  if (!site) {
+    return false;
+  }
+  return classifySharedOpenAiBaseUrl(site.baseUrl) === "custom_compatible";
+}
+
+function getOpenAiSpeechAvailability(
+  openaiConfig: PaseoOpenAIConfig | undefined,
+): OpenAiSpeechAvailability {
+  return {
+    stt: isOpenAiEndpointUsable(openaiConfig?.stt),
+    tts: isOpenAiTtsEndpointUsable(openaiConfig?.tts),
+    dictationStt: isOpenAiEndpointUsable(openaiConfig?.dictationStt),
+  };
+}
+
+function validateOpenAiCredentialRequirements(params: {
+  providers: RequestedSpeechProviders;
+  openaiConfig: PaseoOpenAIConfig | undefined;
+  logger: Logger;
+}): void {
+  const { providers, logger, openaiConfig } = params;
+  const availability = getOpenAiSpeechAvailability(openaiConfig);
+  const missingOpenAiCredentialsFor: string[] = [];
+  if (
+    providers.voiceStt.enabled !== false &&
+    providers.voiceStt.provider === "openai" &&
+    !availability.stt
+  ) {
+    missingOpenAiCredentialsFor.push("voice.stt");
+  }
+  if (
+    providers.dictationStt.enabled !== false &&
+    providers.dictationStt.provider === "openai" &&
+    !availability.dictationStt
+  ) {
+    missingOpenAiCredentialsFor.push("dictation.stt");
+  }
+
+  if (missingOpenAiCredentialsFor.length > 0) {
+    logger.warn(
+      {
+        requestedProviders: {
+          dictationStt: providers.dictationStt.provider,
+          voiceStt: providers.voiceStt.provider,
+          voiceTts: providers.voiceTts.provider,
+        },
+        missingOpenAiCredentialsFor,
+      },
+      "Invalid speech configuration: OpenAI provider selected but credentials are missing — speech features will be unavailable",
+    );
+  }
+
+  if (
+    providers.voiceTts.enabled !== false &&
+    providers.voiceTts.provider === "openai" &&
+    !availability.tts
+  ) {
+    logger.warn(
+      {
+        requestedProviders: {
+          dictationStt: providers.dictationStt.provider,
+          voiceStt: providers.voiceStt.provider,
+          voiceTts: providers.voiceTts.provider,
+        },
+        unavailableFeature: "voice.tts",
+      },
+      `Invalid speech configuration: ${OPENAI_TTS_DISCONTINUED_MESSAGE}`,
+    );
+  }
+}
+
 export function createSpeechService(
   params: SpeechServiceConfig & {
     logger: Logger;
@@ -336,10 +419,26 @@ export function createSpeechService(
   let providers = resolveRequestedSpeechProviders(speechConfig);
   let requestedProviders = describeRequestedProviders(providers);
   // The models directory is fixed for the daemon's lifetime; settings changes only pick
-  // which of its models are used.
-  const modelLibrary = speechConfig
-    ? new LocalSpeechModelLibrary(speechConfig.localModelsDir, logger)
-    : null;
+  // which of its models are used. Loaded lazily so booting without speech avoids importing
+  // local model management modules.
+  const localModelsDir = speechConfig?.localModelsDir ?? null;
+  let modelLibrary: LocalSpeechModelLibrary | null = null;
+  let modelLibraryPromise: Promise<LocalSpeechModelLibrary | null> | null = null;
+  const getModelLibrary = (): Promise<LocalSpeechModelLibrary | null> => {
+    if (!localModelsDir) {
+      return Promise.resolve(null);
+    }
+    if (modelLibrary) {
+      return Promise.resolve(modelLibrary);
+    }
+    modelLibraryPromise ??= import("./providers/local/model-library.js").then(
+      ({ LocalSpeechModelLibrary: ModelLibrary }) => {
+        modelLibrary = new ModelLibrary(localModelsDir, logger);
+        return modelLibrary;
+      },
+    );
+    return modelLibraryPromise;
+  };
 
   const logReconciliationStart = (): void => {
     validateOpenAiCredentialRequirements({
@@ -469,29 +568,60 @@ export function createSpeechService(
   };
 
   const refreshMissingLocalModels = async (): Promise<void> => {
-    missingLocalModelIds =
-      localModelConfig && modelLibrary
-        ? await modelLibrary.listMissing(localModelConfig.defaultModelIds)
-        : [];
+    if (!localModelConfig || !localModelsDir) {
+      missingLocalModelIds = [];
+      return;
+    }
+    const library = await getModelLibrary();
+    missingLocalModelIds = library
+      ? await library.listMissing(localModelConfig.defaultModelIds)
+      : [];
+  };
+
+  const needsOpenAiSpeech = (existing: {
+    sttService: SpeechToTextProvider | null;
+    ttsService: TextToSpeechProvider | null;
+    dictationSttService: SpeechToTextProvider | null;
+  }): boolean => {
+    const availability = getOpenAiSpeechAvailability(openaiConfig);
+    return (
+      (!existing.sttService &&
+        providers.voiceStt.enabled !== false &&
+        providers.voiceStt.provider === "openai" &&
+        availability.stt) ||
+      (!existing.ttsService &&
+        providers.voiceTts.enabled !== false &&
+        providers.voiceTts.provider === "openai" &&
+        availability.tts) ||
+      (!existing.dictationSttService &&
+        providers.dictationStt.enabled !== false &&
+        providers.dictationStt.provider === "openai" &&
+        availability.dictationStt)
+    );
   };
 
   const reconcileServices = async (): Promise<void> => {
+    const { initializeLocalSpeechServices } = await import("./providers/local/runtime.js");
     const nextLocalSpeech = await initializeLocalSpeechServices({
       providers,
       speechConfig,
       logger,
     });
-    const nextOpenAiSpeech = initializeOpenAiSpeechServices({
-      providers,
-      openaiConfig,
-      existing: {
-        turnDetectionService: nextLocalSpeech.turnDetectionService,
-        sttService: nextLocalSpeech.sttService,
-        ttsService: nextLocalSpeech.ttsService,
-        dictationSttService: nextLocalSpeech.dictationSttService,
-      },
-      logger,
-    });
+    let nextOpenAiSpeech = {
+      turnDetectionService: nextLocalSpeech.turnDetectionService,
+      sttService: nextLocalSpeech.sttService,
+      ttsService: nextLocalSpeech.ttsService,
+      dictationSttService: nextLocalSpeech.dictationSttService,
+    };
+    if (needsOpenAiSpeech(nextOpenAiSpeech)) {
+      const { initializeOpenAiSpeechServices } = await import("./providers/openai/runtime.js");
+      nextOpenAiSpeech = initializeOpenAiSpeechServices({
+        providers,
+        openaiConfig,
+        existing: nextOpenAiSpeech,
+        logger,
+      });
+    }
 
     const previousLocalCleanup = localCleanup;
     turnDetectionService = nextOpenAiSpeech.turnDetectionService;
@@ -563,7 +693,8 @@ export function createSpeechService(
     if (stopped || backgroundDownloadInProgress || !modelLibrary) {
       return;
     }
-    const modelsDir = modelLibrary.getModelsDir();
+    const library = modelLibrary;
+    const modelsDir = library.getModelsDir();
     const modelIds = [...missingLocalModelIds];
     if (modelIds.length === 0) {
       return;
@@ -583,7 +714,7 @@ export function createSpeechService(
 
     backgroundDownloadPromise = (async () => {
       try {
-        await Promise.all(modelIds.map((modelId) => modelLibrary.download(modelId)));
+        await Promise.all(modelIds.map((modelId) => library.download(modelId)));
         await runReconcile();
         backgroundDownloadError = null;
       } catch (error) {
@@ -665,22 +796,23 @@ export function createSpeechService(
     });
   };
 
-  const requireModelLibrary = (): LocalSpeechModelLibrary => {
-    if (!modelLibrary) {
+  const requireModelLibrary = async (): Promise<LocalSpeechModelLibrary> => {
+    const library = await getModelLibrary();
+    if (!library) {
       throw new Error("Local speech models are unavailable on this daemon");
     }
-    return modelLibrary;
+    return library;
   };
 
   const listLocalModels = async (): Promise<LocalSpeechModelStatus[]> => {
     const inUse = new Set(localModelConfig?.defaultModelIds ?? []);
-    const entries = await requireModelLibrary().list();
+    const entries = await (await requireModelLibrary()).list();
     return entries.map(({ spec, state }) => ({ spec, state, inUse: inUse.has(spec.id) }));
   };
 
   const downloadLocalModel = (modelId: LocalSpeechModelId): void => {
     void requireModelLibrary()
-      .download(modelId)
+      .then((library) => library.download(modelId))
       .then(() => runMonitorTick())
       .catch((error) => {
         logger.warn({ err: error, modelId }, "Local speech model download failed");
@@ -691,7 +823,7 @@ export function createSpeechService(
     if (localModelConfig?.defaultModelIds.includes(modelId)) {
       throw new LocalSpeechModelInUseError(modelId);
     }
-    await requireModelLibrary().delete(modelId);
+    await (await requireModelLibrary()).delete(modelId);
   };
 
   const start = (): void => {

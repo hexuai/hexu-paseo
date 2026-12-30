@@ -83,6 +83,90 @@ export interface TimelineRewindEvent {
   retireFromSeq: number;
 }
 
+function filterLaneWithSingleRetirement(
+  items: StreamItem[],
+  epoch: string,
+  retireFromSeq: number,
+  seq: number,
+): StreamItem[] {
+  if (items.length === 0 || retireFromSeq >= seq) return items;
+  let next: StreamItem[] | null = null;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    const position = item.timelineCursor;
+    const retired =
+      position !== undefined &&
+      position.epoch === epoch &&
+      position.anchorSeq >= retireFromSeq &&
+      position.anchorSeq < seq;
+    if (retired) {
+      if (next === null) {
+        next = items.slice(0, i);
+      }
+    } else if (next !== null) {
+      next.push(item);
+    }
+  }
+  return next ?? items;
+}
+
+function isAnchorSeqInMergedRetirements(
+  anchorSeq: number,
+  starts: readonly number[],
+  ends: readonly number[],
+): boolean {
+  const count = starts.length;
+  if (anchorSeq < starts[0]! || anchorSeq >= ends[count - 1]!) {
+    return false;
+  }
+  if (count <= 8) {
+    for (let i = 0; i < count; i += 1) {
+      if (anchorSeq < starts[i]!) return false;
+      if (anchorSeq < ends[i]!) return true;
+    }
+    return false;
+  }
+  let low = 0;
+  let high = count - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (anchorSeq < starts[mid]!) {
+      high = mid - 1;
+    } else if (anchorSeq >= ends[mid]!) {
+      low = mid + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+function filterLaneWithMergedRetirements(
+  items: StreamItem[],
+  epoch: string,
+  starts: readonly number[],
+  ends: readonly number[],
+): StreamItem[] {
+  if (items.length === 0) return items;
+  let next: StreamItem[] | null = null;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    const position = item.timelineCursor;
+    const retired =
+      position !== undefined &&
+      position.epoch === epoch &&
+      isAnchorSeqInMergedRetirements(position.anchorSeq, starts, ends);
+    if (retired) {
+      if (next === null) {
+        next = items.slice(0, i);
+      }
+    } else if (next !== null) {
+      next.push(item);
+    }
+  }
+  return next ?? items;
+}
+
 /**
  * Drops the rows a retirement took out of the conversation: those anchored in
  * `[retireFromSeq, seq)`. Anchors do not move on update, so an earlier row updated after the
@@ -96,19 +180,9 @@ function retireRewoundStreamItems(input: {
   retirement: TimelineRetirement;
 }): { tail: StreamItem[]; head: StreamItem[] } {
   const { tail, head, epoch, retirement } = input;
-  const isRetired = (item: StreamItem) => {
-    const position = item.timelineCursor;
-    return (
-      position?.epoch === epoch &&
-      position.anchorSeq >= retirement.retireFromSeq &&
-      position.anchorSeq < retirement.seq
-    );
-  };
-  const nextTail = tail.filter((item) => !isRetired(item));
-  const nextHead = head.filter((item) => !isRetired(item));
   return {
-    tail: nextTail.length === tail.length ? tail : nextTail,
-    head: nextHead.length === head.length ? head : nextHead,
+    tail: filterLaneWithSingleRetirement(tail, epoch, retirement.retireFromSeq, retirement.seq),
+    head: filterLaneWithSingleRetirement(head, epoch, retirement.retireFromSeq, retirement.seq),
   };
 }
 
@@ -116,17 +190,67 @@ function retireRewoundStreamItems(input: {
  * Applies a page's retirements to what this client holds. The page's own entries are already
  * active. Applying a retirement twice changes nothing, since its range is bounded.
  */
-function retireForPage(input: {
-  payload: ProcessTimelineResponseInput["payload"];
+export function retireForPage(input: {
+  payload: Pick<ProcessTimelineResponseInput["payload"], "epoch" | "retirements">;
   tail: StreamItem[];
   head: StreamItem[];
 }): { tail: StreamItem[]; head: StreamItem[] } {
-  const { payload } = input;
-  let held = { tail: input.tail, head: input.head };
-  for (const retirement of payload.retirements ?? []) {
-    held = retireRewoundStreamItems({ ...held, epoch: payload.epoch, retirement });
+  const { payload, tail, head } = input;
+  const retirements = payload.retirements;
+  if (!retirements || retirements.length === 0 || (tail.length === 0 && head.length === 0)) {
+    return { tail, head };
   }
-  return held;
+  if (retirements.length === 1) {
+    const single = retirements[0]!;
+    return {
+      tail: filterLaneWithSingleRetirement(tail, payload.epoch, single.retireFromSeq, single.seq),
+      head: filterLaneWithSingleRetirement(head, payload.epoch, single.retireFromSeq, single.seq),
+    };
+  }
+
+  const active: TimelineRetirement[] = [];
+  for (let i = 0; i < retirements.length; i += 1) {
+    const r = retirements[i]!;
+    if (r.retireFromSeq < r.seq) {
+      active.push(r);
+    }
+  }
+  if (active.length === 0) {
+    return { tail, head };
+  }
+  if (active.length === 1) {
+    const single = active[0]!;
+    return {
+      tail: filterLaneWithSingleRetirement(tail, payload.epoch, single.retireFromSeq, single.seq),
+      head: filterLaneWithSingleRetirement(head, payload.epoch, single.retireFromSeq, single.seq),
+    };
+  }
+
+  active.sort((left, right) => left.retireFromSeq - right.retireFromSeq || left.seq - right.seq);
+  const starts: number[] = [active[0]!.retireFromSeq];
+  const ends: number[] = [active[0]!.seq];
+  for (let i = 1; i < active.length; i += 1) {
+    const r = active[i]!;
+    const lastIdx = ends.length - 1;
+    if (r.retireFromSeq <= ends[lastIdx]!) {
+      if (r.seq > ends[lastIdx]!) {
+        ends[lastIdx] = r.seq;
+      }
+    } else {
+      starts.push(r.retireFromSeq);
+      ends.push(r.seq);
+    }
+  }
+  if (starts.length === 1) {
+    return {
+      tail: filterLaneWithSingleRetirement(tail, payload.epoch, starts[0]!, ends[0]!),
+      head: filterLaneWithSingleRetirement(head, payload.epoch, starts[0]!, ends[0]!),
+    };
+  }
+  return {
+    tail: filterLaneWithMergedRetirements(tail, payload.epoch, starts, ends),
+    head: filterLaneWithMergedRetirements(head, payload.epoch, starts, ends),
+  };
 }
 
 function mergeTimelineCoverage(

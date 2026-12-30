@@ -876,9 +876,13 @@ test("changes file actions open below the right-click without a reserved kebab",
   expect(fileRowBounds).not.toBeNull();
   await fileRow.click({ button: "right", position: { x: 80, y: 10 } });
   await expect(page.getByTestId("diff-file-0-open-file")).toBeVisible();
-  const menuBounds = await page.getByTestId("diff-file-0-context-menu").boundingBox();
-  expect(menuBounds).not.toBeNull();
-  expect(menuBounds!.y).toBeGreaterThan(fileRowBounds!.y + 10);
+  const menu = page.getByTestId("diff-file-0-context-menu");
+  await expect
+    .poll(async () => {
+      const bounds = await menu.boundingBox();
+      return bounds !== null && bounds.y > fileRowBounds!.y + 10;
+    })
+    .toBe(true);
   await page.getByTestId("diff-file-0-open-file").click();
 
   await expect(page.getByTestId("workspace-file-pane")).toBeVisible();
@@ -2650,6 +2654,7 @@ async function selectChangedFileAndExpectFocused(page: Page, filePath: string): 
   });
 
   await tree.getByText(path.basename(filePath), { exact: true }).click();
+  await expect(tree.locator('[aria-selected="true"]')).toContainText(path.basename(filePath));
   const header = diffHeaderForPath(panel, filePath);
   await expect(header).toBeInViewport();
   await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);

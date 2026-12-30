@@ -1,3 +1,5 @@
+import { readDaemonPluginManifest, type PluginManifest } from "./manifest.js";
+import type { PluginServerContribution } from "@getpaseo/plugin/server";
 import type { WorkerInstanceRequest } from "../agent/provider-instances/worker.js";
 import { validateWorktreePath } from "../../utils/worktree-path.js";
 import type { DaemonPermission } from "@getpaseo/protocol/daemon-permissions";
@@ -74,7 +76,7 @@ import {
   validateBeforeRequest,
   validateBeforeResult,
 } from "./lifecycle/index.js";
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
@@ -104,15 +106,17 @@ import type {
 import {
   buildContractPermissionsMap,
   DEFAULT_PLUGIN_RPC_PERMISSIONS,
-  PluginProcessMessageSchema,
+  parsePluginProcessMessage,
   TunnelProviderStatusSchema,
 } from "./plugin-process-protocol.js";
 import {
   BufferedPluginSubscription,
   type PluginRuntimeSubscription,
 } from "./runtime-subscription.js";
+import { isProviderProcessMessage, ServedProviderProcesses } from "./provider-process-tunnel.js";
 import { PluginSessionSocket } from "./session-socket.js";
 import { InternalPluginChild } from "./internal-child.js";
+import { isNativeBuild, spawnNativeSidecar } from "./native-sidecar.js";
 import { evaluateBundle } from "./bundle-evaluator.js";
 import {
   PluginNotificationDispatcher,
@@ -123,6 +127,20 @@ import {
 const REQUEST_TIMEOUT_MS = 30_000;
 const WORKTREE_MANAGER_TIMEOUT_MS = 120_000;
 const TOOL_CALL_TIMEOUT_MS = 10 * 60_000;
+
+interface NativeBuiltinPluginRegistry {
+  builtinPluginContributions: Record<string, PluginServerContribution>;
+}
+
+let nativeBuiltinPluginRegistryPromise: Promise<NativeBuiltinPluginRegistry> | null = null;
+
+function loadNativeBuiltinPluginRegistry(): Promise<NativeBuiltinPluginRegistry> {
+  nativeBuiltinPluginRegistryPromise ??= import("./native-registry-loader.mjs").catch((error) => {
+    nativeBuiltinPluginRegistryPromise = null;
+    throw error;
+  }) as Promise<NativeBuiltinPluginRegistry>;
+  return nativeBuiltinPluginRegistryPromise;
+}
 
 /** Thrown when a caller lacks the permission required by a plugin RPC or subscription contract. */
 export class PluginAccessDeniedError extends Error {
@@ -226,6 +244,7 @@ const MAX_LOG_ENTRIES = 500;
 const MAX_LOG_BYTES = 256 * 1024;
 const MAX_LOG_LINE_BYTES = 16 * 1024;
 const SOFT_SHUTDOWN_TIMEOUT_MS = 2_000;
+const PLUGIN_ID_COLLATOR = new Intl.Collator();
 
 interface PluginOutputStream {
   on(event: "data", listener: (chunk: Buffer | string) => void): this;
@@ -318,6 +337,7 @@ interface PendingProviderSend {
 
 interface RemoteProviderConnection {
   request: ProviderConnectRequest;
+  processes: ServedProviderProcesses | null;
   capabilities: readonly string[];
   listeners: Set<(event: ProviderEvent) => void>;
   pendingSends: Map<string, PendingProviderSend>;
@@ -360,18 +380,37 @@ interface PluginRuntimeDependencies {
 const DEFAULT_LAUNCH_CONCURRENCY = 4;
 
 interface PluginLogTail {
-  entries: PluginLogEntry[];
+  entries: Array<PluginLogEntry | undefined>;
+  entryBytes: Uint32Array;
+  head: number;
+  count: number;
   bytes: number;
   nextSequence: number;
 }
 
+interface PluginOutputStreamState {
+  readonly stream: PluginLogEntry["stream"];
+  chunks: Buffer[];
+  pendingBytes: number;
+  overflowed: boolean;
+  lastActivity: number;
+}
+
 class PluginOutputCapture {
-  private readonly pending = new Map<PluginLogEntry["stream"], Buffer>([
-    ["stdout", Buffer.alloc(0)],
-    ["stderr", Buffer.alloc(0)],
-  ]);
-  private readonly overflowed = new Set<PluginLogEntry["stream"]>();
-  private readonly lastActivity = new Map<PluginLogEntry["stream"], number>();
+  private readonly stdout: PluginOutputStreamState = {
+    stream: "stdout",
+    chunks: [],
+    pendingBytes: 0,
+    overflowed: false,
+    lastActivity: 0,
+  };
+  private readonly stderr: PluginOutputStreamState = {
+    stream: "stderr",
+    chunks: [],
+    pendingBytes: 0,
+    overflowed: false,
+    lastActivity: 0,
+  };
   private activitySequence = 0;
   private flushed = false;
 
@@ -387,47 +426,81 @@ class PluginOutputCapture {
   private write(stream: PluginLogEntry["stream"], chunk: Buffer | string): void {
     if (this.flushed) return;
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const state = stream === "stdout" ? this.stdout : this.stderr;
     let offset = 0;
     while (offset < data.length) {
       const newline = data.indexOf(0x0a, offset);
+      if (newline !== -1 && state.pendingBytes === 0 && !state.overflowed) {
+        const lineLength = newline - offset;
+        const overflowed = lineLength > MAX_LOG_LINE_BYTES;
+        let keptLength = overflowed ? MAX_LOG_LINE_BYTES : lineLength;
+        if (!overflowed && keptLength > 0 && data[offset + keptLength - 1] === 0x0d) {
+          keptLength -= 1;
+        }
+        const message = keptLength === 0 ? "" : data.toString("utf8", offset, offset + keptLength);
+        this.emit(stream, message);
+        offset = newline + 1;
+        continue;
+      }
       const end = newline === -1 ? data.length : newline;
-      this.append(stream, data.subarray(offset, end));
+      this.append(state, data.subarray(offset, end));
       if (newline === -1) return;
-      this.emitLine(stream);
+      this.emitLine(state);
       offset = newline + 1;
     }
   }
 
-  private append(stream: PluginLogEntry["stream"], chunk: Buffer): void {
-    if (chunk.length > 0) this.lastActivity.set(stream, ++this.activitySequence);
-    const current = this.pending.get(stream) ?? Buffer.alloc(0);
-    const remaining = MAX_LOG_LINE_BYTES - current.length;
-    if (chunk.length > remaining) this.overflowed.add(stream);
-    if (remaining <= 0) return;
-    this.pending.set(stream, Buffer.concat([current, chunk.subarray(0, remaining)]));
+  private append(state: PluginOutputStreamState, chunk: Buffer): void {
+    if (chunk.length > 0) state.lastActivity = ++this.activitySequence;
+    const remaining = MAX_LOG_LINE_BYTES - state.pendingBytes;
+    if (chunk.length > remaining) state.overflowed = true;
+    if (remaining <= 0 || chunk.length === 0) return;
+    const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+    state.chunks.push(slice);
+    state.pendingBytes += slice.length;
   }
 
-  private emitLine(stream: PluginLogEntry["stream"]): void {
-    let line = this.pending.get(stream) ?? Buffer.alloc(0);
-    if (!this.overflowed.has(stream) && line.at(-1) === 0x0d) line = line.subarray(0, -1);
-    this.emit(stream, line.toString("utf8"));
-    this.pending.set(stream, Buffer.alloc(0));
-    this.overflowed.delete(stream);
-    this.lastActivity.delete(stream);
+  private emitLine(state: PluginOutputStreamState): void {
+    let message: string;
+    if (state.pendingBytes === 0) {
+      message = "";
+    } else if (state.chunks.length === 1) {
+      const only = state.chunks[0]!;
+      const end =
+        !state.overflowed && only[only.length - 1] === 0x0d ? only.length - 1 : only.length;
+      message = end === 0 ? "" : only.toString("utf8", 0, end);
+    } else {
+      const combined = Buffer.concat(state.chunks, state.pendingBytes);
+      const end =
+        !state.overflowed && combined[combined.length - 1] === 0x0d
+          ? combined.length - 1
+          : combined.length;
+      message = end === 0 ? "" : combined.toString("utf8", 0, end);
+    }
+    state.chunks.length = 0;
+    state.pendingBytes = 0;
+    state.overflowed = false;
+    state.lastActivity = 0;
+    this.emit(state.stream, message);
   }
 
   private flush(): void {
     if (this.flushed) return;
     this.flushed = true;
-    const pendingStreams = (["stdout", "stderr"] as const)
-      .filter(
-        (stream) => (this.pending.get(stream)?.length ?? 0) > 0 || this.overflowed.has(stream),
-      )
-      .sort(
-        (left, right) => (this.lastActivity.get(left) ?? 0) - (this.lastActivity.get(right) ?? 0),
-      );
-    for (const stream of pendingStreams) {
-      this.emitLine(stream);
+    const hasStdout = this.stdout.pendingBytes > 0 || this.stdout.overflowed;
+    const hasStderr = this.stderr.pendingBytes > 0 || this.stderr.overflowed;
+    if (hasStdout && hasStderr) {
+      if (this.stdout.lastActivity <= this.stderr.lastActivity) {
+        this.emitLine(this.stdout);
+        this.emitLine(this.stderr);
+      } else {
+        this.emitLine(this.stderr);
+        this.emitLine(this.stdout);
+      }
+    } else if (hasStdout) {
+      this.emitLine(this.stdout);
+    } else if (hasStderr) {
+      this.emitLine(this.stderr);
     }
   }
 }
@@ -471,7 +544,17 @@ function resolveWorkerExecArgv(): string[] {
 }
 
 export function spawnPluginChild(forkChild: typeof fork = fork): PluginChild {
-  return forkChild(fileURLToPath(resolveWorkerUrl()), [], {
+  const workerPath = fileURLToPath(resolveWorkerUrl());
+  if ("paseoAot" in globalThis) {
+    const aotEnv = { ...process.env };
+    delete aotEnv.BUN_BE_BUN;
+    return spawn(process.execPath, [workerPath], {
+      env: aotEnv,
+      serialization: "advanced",
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    }) as PluginChild;
+  }
+  return forkChild(workerPath, [], {
     execArgv: resolveWorkerExecArgv(),
     serialization: "advanced",
     stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -538,6 +621,10 @@ function send(child: PluginChild, message: PluginProcessRequest): Promise<void> 
 export class PluginRuntime {
   readonly authentication: AuthenticationService;
   private readonly plugins = new Map<string, LoadedPlugin>();
+  private readonly hooksByName = new Map<string, LoadedPlugin[]>();
+  private worktreeManagers: LoadedPlugin[] = [];
+  private worktreeRemoveCount = 0;
+  private worktreeRestoreCount = 0;
   /** Launched plugins waiting for their publish turn. They can be stopped like published ones. */
   private readonly awaitingPublication = new Set<LoadedPlugin>();
   private readonly launchSlots: LimitFunction;
@@ -627,20 +714,40 @@ export class PluginRuntime {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
     this.appendLog(input.id, "stdout", "[paseo] Loading plugin");
     const directory = path.resolve(input.directory);
-    const bundles = await loadBuiltinPlugin({
-      plugin: { id: input.id, directory },
-      version: this.daemonVersion,
-      compileSource: this.dependencies.compileBuiltinSource ?? compileDirectoryPlugin,
-    });
-    const { manifest } = bundles;
+    const native = isNativeBuild();
+    let manifest: PluginManifest;
+    let contribution: PluginServerContribution;
+    let clientBundle = "";
+    if (native) {
+      manifest = await readDaemonPluginManifest({
+        directory,
+        version: this.daemonVersion,
+        builtinId: input.id,
+      });
+      const registry = await loadNativeBuiltinPluginRegistry();
+      const registered = registry.builtinPluginContributions[input.id];
+      if (!registered) {
+        throw new Error(`Built-in plugin ${input.id} is missing from the native registry`);
+      }
+      contribution = registered;
+    } else {
+      const bundles = await loadBuiltinPlugin({
+        plugin: { id: input.id, directory },
+        version: this.daemonVersion,
+        compileSource: this.dependencies.compileBuiltinSource ?? compileDirectoryPlugin,
+      });
+      manifest = bundles.manifest;
+      contribution = evaluateBundle(bundles.serverBundle);
+      clientBundle = bundles.clientBundle ?? "";
+    }
     const loaded = await this.launchPlugin({
       pluginId: input.id,
       name: manifest.name ?? input.id,
       pluginDirectory: directory,
       requirements: manifest.requirements,
-      child: new InternalPluginChild(evaluateBundle(bundles.serverBundle)),
+      child: new InternalPluginChild(contribution),
       bundle: "",
-      clientBundle: bundles.clientBundle ?? "",
+      clientBundle,
     });
     await this.publishPlugin({ loaded, publishTurn, canPublish: () => true });
   }
@@ -667,7 +774,7 @@ export class PluginRuntime {
       await this.stopPlugin(loaded);
       throw error;
     }
-    this.plugins.set(loaded.id, loaded);
+    this.registerPlugin(loaded);
     this.appendLog(loaded.id, "stdout", "[paseo] Plugin ready");
   }
 
@@ -680,7 +787,9 @@ export class PluginRuntime {
       this.plugins.get(pluginId) ??
       [...this.awaitingPublication].find((waiting) => waiting.id === pluginId);
     if (!loaded) return false;
-    this.plugins.delete(pluginId);
+    if (this.plugins.get(pluginId) === loaded) {
+      this.unregisterPlugin(loaded);
+    }
     this.awaitingPublication.delete(loaded);
     this.notifications.clearPlugin(pluginId);
     this.rejectPending(loaded, `Plugin stopped: ${pluginId}`);
@@ -701,7 +810,7 @@ export class PluginRuntime {
         clientBundleHash,
         requirements,
       }))
-      .sort((left, right) => left.id.localeCompare(right.id));
+      .sort((left, right) => PLUGIN_ID_COLLATOR.compare(left.id, right.id));
   }
 
   getProviderRegistrations(pluginId: string): readonly PluginProviderMetadata[] {
@@ -944,8 +1053,19 @@ export class PluginRuntime {
       rejectClosed = reject;
     });
     void closed.catch(() => undefined);
+    const { openProcess, ...rest } = request;
+    const offer = openProcess
+      ? rest
+      : {
+          ...rest,
+          capabilities: rest.capabilities.filter((name) => name !== "session.host_process"),
+        };
+    const { child } = loaded;
     const state: RemoteProviderConnection = {
-      request,
+      request: offer,
+      processes: openProcess
+        ? new ServedProviderProcesses(connectionId, openProcess, (message) => send(child, message))
+        : null,
       capabilities: [],
       listeners: new Set(),
       pendingSends: new Map(),
@@ -972,7 +1092,7 @@ export class PluginRuntime {
       type: "provider.connect",
       providerId,
       connectionId,
-      request,
+      request: offer,
     }).catch((error) => {
       clearTimeout(timeout);
       this.abandonProviderConnect(loaded, connectionId, state, error);
@@ -981,14 +1101,19 @@ export class PluginRuntime {
   }
 
   getLogs(pluginId: string): PluginLogEntry[] {
-    return (
-      this.logTails.get(pluginId)?.entries.map((entry) => ({
+    const tail = this.logTails.get(pluginId);
+    if (!tail || tail.count === 0) return [];
+    const entries = Array.from<PluginLogEntry>({ length: tail.count });
+    for (let index = 0; index < tail.count; index += 1) {
+      const entry = tail.entries[(tail.head + index) % MAX_LOG_ENTRIES]!;
+      entries[index] = {
         sequence: entry.sequence,
         timestamp: entry.timestamp,
         stream: entry.stream,
         message: entry.message,
-      })) ?? []
-    );
+      };
+    }
+    return entries;
   }
 
   clearLogs(pluginId: string): void {
@@ -1231,9 +1356,8 @@ export class PluginRuntime {
     context: PluginLifecycleEmitContext | undefined,
     onRequiredError: () => Exclude<PluginHookChecks[Name]["result"], void>,
   ): Promise<Array<Exclude<PluginHookChecks[Name]["result"], void>>> {
-    const plugins = [...this.plugins.values()]
-      .filter((loaded) => loaded.hooks.includes(name))
-      .sort((left, right) => left.id.localeCompare(right.id));
+    const plugins = this.hooksByName.get(name);
+    if (!plugins) return [];
     const decisions: Array<Exclude<PluginHookChecks[Name]["result"], void>> = [];
     for (const loaded of plugins) {
       try {
@@ -1253,9 +1377,7 @@ export class PluginRuntime {
     request: PluginAccessAdmitRequest,
     context?: PluginLifecycleEmitContext,
   ): Promise<CombinedAdmissionResult | CombinedAdmissionDenied> {
-    const plugins = [...this.plugins.values()]
-      .filter((loaded) => loaded.hooks.includes("access.admit.before"))
-      .sort((left, right) => left.id.localeCompare(right.id));
+    const plugins = this.hooksByName.get("access.admit.before") ?? [];
     let state = toAdmissionState(request);
     for (const loaded of plugins) {
       const currentRequest = applyAdmissionStateToRequest(request, state);
@@ -1344,10 +1466,9 @@ export class PluginRuntime {
     event: PluginHookEvents[Name],
     context?: PluginLifecycleEmitContext,
   ): void {
-    for (const loaded of this.plugins.values()) {
-      if (!loaded.hooks.includes(name)) {
-        continue;
-      }
+    const subscribers = this.hooksByName.get(name);
+    if (!subscribers) return;
+    for (const loaded of subscribers) {
       const request = this.request(loaded, {
         type: "hook",
         requestId: randomUUID(),
@@ -1377,10 +1498,9 @@ export class PluginRuntime {
     payload: PluginHookPayload<"worktree.create.after">,
     context?: PluginLifecycleEmitContext,
   ): Promise<void> {
-    const plugins = [...this.plugins.values()].sort((left, right) =>
-      left.id.localeCompare(right.id),
-    );
-    for (const loaded of plugins) {
+    const subscribers = this.hooksByName.get(name);
+    if (!subscribers) return;
+    for (const loaded of subscribers) {
       if (!loaded.hooks.includes(name)) continue;
       try {
         await this.request(loaded, {
@@ -1404,13 +1524,10 @@ export class PluginRuntime {
     context?: PluginLifecycleEmitContext,
   ): Promise<PluginWireBeforeRequests[Name]> {
     let request = validateBeforeRequest(name, input);
-    const plugins = [...this.plugins.values()].sort((left, right) => {
-      return left.id.localeCompare(right.id);
-    });
-    for (const loaded of plugins) {
-      if (!loaded.hooks.includes(name)) {
-        continue;
-      }
+    const subscribers = this.hooksByName.get(name);
+    if (!subscribers) return request;
+    for (const loaded of subscribers) {
+      if (!loaded.hooks.includes(name)) continue;
       try {
         const output = await this.request(loaded, {
           type: "hook",
@@ -1502,28 +1619,24 @@ export class PluginRuntime {
     preferredPluginId?: string;
   }): boolean {
     const operation = options?.operation ?? "create";
-    const supports = (manager: PluginWorktreeManagerCapabilities | null): boolean => {
+    if (options?.preferredPluginId) {
+      const manager = this.plugins.get(options.preferredPluginId)?.worktreeManager ?? null;
       if (!manager) return false;
       if (operation === "remove") return manager.hasRemove;
       if (operation === "restore") return manager.hasRestore;
       return true;
-    };
-    if (options?.preferredPluginId) {
-      return supports(this.plugins.get(options.preferredPluginId)?.worktreeManager ?? null);
     }
-    for (const loaded of this.plugins.values()) {
-      if (supports(loaded.worktreeManager)) return true;
-    }
-    return false;
+    if (operation === "remove") return this.worktreeRemoveCount > 0;
+    if (operation === "restore") return this.worktreeRestoreCount > 0;
+    return this.worktreeManagers.length > 0;
   }
 
   async createWorktree(
     request: PluginWorktreeCreateInput,
     options?: { signal?: AbortSignal; caller?: DaemonCaller },
   ): Promise<{ pluginId: string; path: string } | null> {
-    const plugins = [...this.plugins.values()]
-      .filter((plugin) => plugin.worktreeManager !== null)
-      .sort((left, right) => left.id.localeCompare(right.id));
+    const plugins = this.worktreeManagers;
+    if (plugins.length === 0) return null;
     // All create callbacks share one timeout budget.
     const deadline = Date.now() + WORKTREE_MANAGER_TIMEOUT_MS;
     for (const loaded of plugins) {
@@ -1646,10 +1759,12 @@ export class PluginRuntime {
   }
 
   private sessionOpenPlugins(): SessionOpenPlugin[] {
-    return [...this.plugins.values()]
-      .filter((loaded) => loaded.child && loaded.hooks.includes("agent.open.before"))
-      .sort((left, right) => left.id.localeCompare(right.id))
-      .map((loaded) => ({
+    const subscribers = this.hooksByName.get("agent.open.before");
+    if (!subscribers) return [];
+    const result: SessionOpenPlugin[] = [];
+    for (const loaded of subscribers) {
+      if (!loaded.child) continue;
+      result.push({
         id: loaded.id,
         instanceId: loaded.instanceId,
         open: async (input, caller) => {
@@ -1666,7 +1781,9 @@ export class PluginRuntime {
           if (loaded.child)
             void send(loaded.child, { type: "tools.detach", agentId }).catch(() => {});
         },
-      }));
+      });
+    }
+    return result;
   }
 
   private detachTools(agentId: string): void {
@@ -1776,6 +1893,10 @@ export class PluginRuntime {
   async stopAll(): Promise<void> {
     const loaded = [...this.plugins.values(), ...this.awaitingPublication];
     this.plugins.clear();
+    this.hooksByName.clear();
+    this.worktreeManagers = [];
+    this.worktreeRemoveCount = 0;
+    this.worktreeRestoreCount = 0;
     this.awaitingPublication.clear();
     this.notifications.clearAll();
     for (const plugin of loaded) {
@@ -1829,13 +1950,17 @@ export class PluginRuntime {
     }
     return this.launchSlots(async () => {
       if (!canPublish()) throw new Error(`Plugin start cancelled: ${pluginId}`);
+      // A native build's compiler returns the plugin's executable instead of its code.
+      const native = isNativeBuild();
       return this.launchPlugin({
         pluginId,
         name: manifest.name ?? pluginId,
         pluginDirectory: directory,
         requirements: manifest.requirements,
-        child: this.spawnChild(),
-        bundle: serverBundle,
+        child: native
+          ? (spawnNativeSidecar(serverBundle, ["ignore", "pipe", "pipe", "ipc"]) as PluginChild)
+          : this.spawnChild(),
+        bundle: native ? "" : serverBundle,
         clientBundle: bundles.clientBundle ?? "",
       });
     });
@@ -1889,7 +2014,7 @@ export class PluginRuntime {
             reject(error);
           };
           child.on("message", (rawMessage) => {
-            const parsed = PluginProcessMessageSchema.safeParse(rawMessage);
+            const parsed = parsePluginProcessMessage(rawMessage);
             if (!parsed.success) {
               const error = new Error(
                 `Plugin ${pluginId} sent an invalid message: ${parsed.error.message}`,
@@ -2122,11 +2247,11 @@ export class PluginRuntime {
 
   private handleChildMessage(loaded: LoadedPlugin, message: PluginProcessMessage): void {
     if (message.type === "hooks.changed") {
-      loaded.hooks = message.hooks;
+      this.setPluginHooks(loaded, message.hooks);
       return;
     }
     if (message.type === "worktree_manager.changed") {
-      loaded.worktreeManager = message.worktreeManager;
+      this.setPluginWorktreeManager(loaded, message.worktreeManager);
       return;
     }
     if (message.type === "access_authenticators.changed") {
@@ -2212,20 +2337,27 @@ export class PluginRuntime {
     }
   }
 
+  private handleProviderTombstone(
+    loaded: LoadedPlugin,
+    message: PluginProcessMessage & { connectionId: string },
+  ): void {
+    if (!loaded.providerConnectionTombstones.has(message.connectionId)) return;
+    if (message.type === "provider.connected" && loaded.child?.connected) {
+      void send(loaded.child, {
+        type: "provider.close",
+        connectionId: message.connectionId,
+      }).catch(() => undefined);
+    }
+    if (message.type === "provider.closed" || message.type === "provider.connect_failed") {
+      loaded.providerConnectionTombstones.delete(message.connectionId);
+    }
+  }
+
   private handleProviderMessage(loaded: LoadedPlugin, message: PluginProcessMessage): void {
     if (!("connectionId" in message)) return;
     const state = loaded.providerConnections.get(message.connectionId);
     if (!state) {
-      if (!loaded.providerConnectionTombstones.has(message.connectionId)) return;
-      if (message.type === "provider.connected" && loaded.child?.connected) {
-        void send(loaded.child, {
-          type: "provider.close",
-          connectionId: message.connectionId,
-        }).catch(() => undefined);
-      }
-      if (message.type === "provider.closed" || message.type === "provider.connect_failed") {
-        loaded.providerConnectionTombstones.delete(message.connectionId);
-      }
+      this.handleProviderTombstone(loaded, message);
       return;
     }
     if (message.type === "provider.connected") {
@@ -2246,6 +2378,10 @@ export class PluginRuntime {
       } else pending.reject(new Error(message.error));
       return;
     }
+    if (isProviderProcessMessage(message)) {
+      state.processes?.handle(message);
+      return;
+    }
     if (message.type === "provider.event") {
       this.publishProviderEvent(loaded, message.connectionId, state, message.event);
       return;
@@ -2257,6 +2393,7 @@ export class PluginRuntime {
         return;
       }
       state.closed = true;
+      state.processes?.end();
       this.rejectProviderSends(state, "Provider connection closed");
       state.resolveClosed();
     }
@@ -2481,6 +2618,7 @@ export class PluginRuntime {
 
   private failRemoteProviderConnection(state: RemoteProviderConnection, error: Error): void {
     if (state.closed) return;
+    state.processes?.end();
     for (const sessionId of state.sessions.keys()) {
       const event: ProviderEvent = {
         type: "session.runtime_failed",
@@ -2505,7 +2643,9 @@ export class PluginRuntime {
     loaded.sessionSocket?.peerClosed();
     const wasPublished = this.plugins.get(loaded.id) === loaded;
     loaded.authenticationBridge?.close();
-    if (wasPublished) this.plugins.delete(loaded.id);
+    if (wasPublished) {
+      this.unregisterPlugin(loaded);
+    }
     this.notifications.clearPlugin(loaded.id);
     this.rejectPending(loaded, `Plugin process exited: ${loaded.id}`);
     for (const state of loaded.providerConnections.values()) {
@@ -2526,6 +2666,110 @@ export class PluginRuntime {
       this.notify(loaded.id, reason);
       this.dependencies.onUnexpectedExit?.(loaded.id, reason);
       for (const listener of this.unexpectedExitListeners) listener(loaded.id, reason);
+    }
+  }
+
+  private registerPlugin(loaded: LoadedPlugin): void {
+    const existing = this.plugins.get(loaded.id);
+    if (existing) {
+      this.unregisterPlugin(existing);
+    }
+    this.plugins.set(loaded.id, loaded);
+    for (const hook of new Set(loaded.hooks)) {
+      this.addHookSubscriber(hook, loaded);
+    }
+    if (loaded.worktreeManager !== null) {
+      this.updatePluginWorktreeManager(loaded, null, loaded.worktreeManager);
+    }
+  }
+
+  private unregisterPlugin(loaded: LoadedPlugin): void {
+    this.plugins.delete(loaded.id);
+    for (const hook of new Set(loaded.hooks)) {
+      this.removeHookSubscriber(hook, loaded);
+    }
+    if (loaded.worktreeManager !== null) {
+      this.updatePluginWorktreeManager(loaded, loaded.worktreeManager, null);
+    }
+  }
+
+  private addHookSubscriber(hook: string, loaded: LoadedPlugin): void {
+    const existing = this.hooksByName.get(hook);
+    if (!existing) {
+      this.hooksByName.set(hook, [loaded]);
+      return;
+    }
+    this.hooksByName.set(hook, insertSortedPlugin(existing, loaded));
+  }
+
+  private removeHookSubscriber(hook: string, loaded: LoadedPlugin): void {
+    const existing = this.hooksByName.get(hook);
+    if (!existing) return;
+    const next = removeSortedPlugin(existing, loaded);
+    if (!next) return;
+    if (next.length === 0) {
+      this.hooksByName.delete(hook);
+    } else {
+      this.hooksByName.set(hook, next);
+    }
+  }
+
+  private setPluginHooks(loaded: LoadedPlugin, nextHooks: string[]): void {
+    const previousHooks = loaded.hooks;
+    loaded.hooks = nextHooks;
+    if (this.plugins.get(loaded.id) === loaded) {
+      this.updatePluginHooks(loaded, previousHooks, nextHooks);
+    }
+  }
+
+  private setPluginWorktreeManager(
+    loaded: LoadedPlugin,
+    next: PluginWorktreeManagerCapabilities | null,
+  ): void {
+    const previous = loaded.worktreeManager;
+    loaded.worktreeManager = next;
+    if (this.plugins.get(loaded.id) === loaded) {
+      this.updatePluginWorktreeManager(loaded, previous, next);
+    }
+  }
+
+  private updatePluginHooks(
+    loaded: LoadedPlugin,
+    previousHooks: readonly string[],
+    nextHooks: readonly string[],
+  ): void {
+    const prevSet = new Set(previousHooks);
+    const nextSet = new Set(nextHooks);
+    for (const hook of prevSet) {
+      if (!nextSet.has(hook)) {
+        this.removeHookSubscriber(hook, loaded);
+      }
+    }
+    for (const hook of nextSet) {
+      if (!prevSet.has(hook)) {
+        this.addHookSubscriber(hook, loaded);
+      }
+    }
+  }
+
+  private updatePluginWorktreeManager(
+    loaded: LoadedPlugin,
+    previous: PluginWorktreeManagerCapabilities | null,
+    next: PluginWorktreeManagerCapabilities | null,
+  ): void {
+    if (previous) {
+      if (previous.hasRemove) this.worktreeRemoveCount -= 1;
+      if (previous.hasRestore) this.worktreeRestoreCount -= 1;
+    }
+    if (next) {
+      if (next.hasRemove) this.worktreeRemoveCount += 1;
+      if (next.hasRestore) this.worktreeRestoreCount += 1;
+    }
+    if (previous === null && next !== null) {
+      this.worktreeManagers = insertSortedPlugin(this.worktreeManagers, loaded);
+    } else if (previous !== null && next === null) {
+      const updated = removeSortedPlugin(this.worktreeManagers, loaded);
+      if (updated) this.worktreeManagers = updated;
     }
   }
 
@@ -2592,10 +2836,22 @@ export class PluginRuntime {
   }
 
   private appendLog(pluginId: string, stream: PluginLogEntry["stream"], message: string): void {
-    const boundedMessage = Buffer.from(message).subarray(0, MAX_LOG_LINE_BYTES).toString("utf8");
+    let boundedMessage = message;
+    let messageBytes = Buffer.byteLength(message);
+    if (messageBytes > MAX_LOG_LINE_BYTES) {
+      boundedMessage = Buffer.from(message).subarray(0, MAX_LOG_LINE_BYTES).toString("utf8");
+      messageBytes = Buffer.byteLength(boundedMessage);
+    }
     let tail = this.logTails.get(pluginId);
     if (!tail) {
-      tail = { entries: [], bytes: 0, nextSequence: 1 };
+      tail = {
+        entries: Array.from<PluginLogEntry | undefined>({ length: MAX_LOG_ENTRIES }),
+        entryBytes: new Uint32Array(MAX_LOG_ENTRIES),
+        head: 0,
+        count: 0,
+        bytes: 0,
+        nextSequence: 1,
+      };
       this.logTails.set(pluginId, tail);
     }
     const entry: PluginLogEntry = {
@@ -2604,12 +2860,24 @@ export class PluginRuntime {
       stream,
       message: boundedMessage,
     };
-    tail.entries.push(entry);
-    tail.bytes += Buffer.byteLength(boundedMessage);
-    while (tail.entries.length > MAX_LOG_ENTRIES || tail.bytes > MAX_LOG_BYTES) {
-      const removed = tail.entries.shift();
-      if (!removed) break;
-      tail.bytes -= Buffer.byteLength(removed.message);
+    if (tail.count === MAX_LOG_ENTRIES) {
+      tail.bytes -= tail.entryBytes[tail.head]!;
+      tail.entries[tail.head] = entry;
+      tail.entryBytes[tail.head] = messageBytes;
+      tail.head = (tail.head + 1) % MAX_LOG_ENTRIES;
+      tail.bytes += messageBytes;
+    } else {
+      const writeIndex = (tail.head + tail.count) % MAX_LOG_ENTRIES;
+      tail.entries[writeIndex] = entry;
+      tail.entryBytes[writeIndex] = messageBytes;
+      tail.count += 1;
+      tail.bytes += messageBytes;
+    }
+    while (tail.count > 0 && tail.bytes > MAX_LOG_BYTES) {
+      tail.bytes -= tail.entryBytes[tail.head]!;
+      tail.entries[tail.head] = undefined;
+      tail.head = (tail.head + 1) % MAX_LOG_ENTRIES;
+      tail.count -= 1;
     }
     this.logger.info({ pluginId, ...entry }, "Plugin output");
   }
@@ -2617,6 +2885,34 @@ export class PluginRuntime {
   private notify(pluginId: string, error?: string): void {
     for (const listener of this.listeners) listener(pluginId, error);
   }
+}
+
+function insertSortedPlugin(list: readonly LoadedPlugin[], plugin: LoadedPlugin): LoadedPlugin[] {
+  let low = 0;
+  let high = list.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (list[mid]!.id.localeCompare(plugin.id) <= 0) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  const next = list.slice();
+  next.splice(low, 0, plugin);
+  return next;
+}
+
+function removeSortedPlugin(
+  list: readonly LoadedPlugin[],
+  plugin: LoadedPlugin,
+): LoadedPlugin[] | null {
+  const index = list.indexOf(plugin);
+  if (index === -1) return null;
+  if (list.length === 1) return [];
+  const next = list.slice();
+  next.splice(index, 1);
+  return next;
 }
 
 function isSessionHelloFrame(input: { frame: string | Uint8Array; isBinary: boolean }): boolean {

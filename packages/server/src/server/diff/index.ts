@@ -20,7 +20,9 @@ import type {
 import type { WorkspaceGitService } from "../workspace-git-service.js";
 import {
   listComparison,
+  listCommitPathComparison,
   isMovingRevision,
+  resolveWorktreeRootAndRev,
   validateCompare,
   worktreeRoot,
   DiffReadError,
@@ -64,7 +66,7 @@ interface Target {
 }
 export interface CommitFileRead extends Pick<
   CheckoutCommitFileDiffRequest,
-  "cwd" | "sha" | "path"
+  "cwd" | "sha" | "path" | "renameHint"
 > {
   signal?: AbortSignal;
 }
@@ -74,6 +76,10 @@ export interface DiffSubscription {
 }
 export class DiffSubscriptions {
   private targets = new Map<string, Target>();
+  private pendingCommitRevisions = new Map<
+    string,
+    Promise<{ cwd: string; head: string; parent: string | undefined }>
+  >();
   private dependencies: DiffDependencyObserver;
   private computations = 0;
   private highlightCalls = 0;
@@ -94,17 +100,34 @@ export class DiffSubscriptions {
       metadataObservers: this.dependencies.getObservationCount(),
     };
   }
+  private resolveCommitRevision(input: CommitFileRead) {
+    const key = JSON.stringify([input.cwd, input.sha]);
+    const existing = this.pendingCommitRevisions.get(key);
+    if (existing) return existing;
+    const pending = (async () => {
+      const cwd = await worktreeRoot(expandTilde(input.cwd));
+      const result = await runGitCommand(
+        ["rev-list", "--parents", "--max-count=1", "--end-of-options", input.sha],
+        { cwd },
+      );
+      const [head, parent] = result.stdout.trim().split(" ");
+      if (!head) throw new DiffReadError("REF_NOT_FOUND", `Revision not found: ${input.sha}`);
+      return { cwd, head, parent };
+    })().finally(() => this.pendingCommitRevisions.delete(key));
+    this.pendingCommitRevisions.set(key, pending);
+    return pending;
+  }
   async readCommitFile(input: CommitFileRead): Promise<ParsedDiffFile | null> {
     input.signal?.throwIfAborted();
-    const cwd = await worktreeRoot(expandTilde(input.cwd));
-    const result = await runGitCommand(
-      ["rev-list", "--parents", "--max-count=1", "--end-of-options", input.sha],
-      { cwd },
+    const { cwd, head, parent } = await this.resolveCommitRevision(input);
+    input.signal?.throwIfAborted();
+    const comparison = await listCommitPathComparison(
+      cwd,
+      head,
+      parent,
+      input.path,
+      input.renameHint,
     );
-    const [head, parent] = result.stdout.trim().split(" ");
-    if (!head) throw new DiffReadError("REF_NOT_FOUND", `Revision not found: ${input.sha}`);
-    const base: DiffEndpoint = parent ? { kind: "rev", rev: parent } : { kind: "empty" };
-    const comparison = await listComparison({ cwd, base, head: { kind: "rev", rev: head } });
     try {
       input.signal?.throwIfAborted();
       const file = comparison.files.find((candidate) => candidate.entry.path === input.path);
@@ -121,6 +144,96 @@ export class DiffSubscriptions {
       await comparison.close();
     }
   }
+  private async resolveOneShotRoot(
+    compare: Compare,
+    preResolvedCheckoutBase: boolean | undefined,
+  ): Promise<{ cwd: string; preResolvedRefs?: Map<string, string> }> {
+    const expandedCwd = expandTilde(compare.cwd);
+    if (compare.base.kind === "rev" && (!compare.checkoutBase || preResolvedCheckoutBase)) {
+      const resolved = await resolveWorktreeRootAndRev(expandedCwd, compare.base.rev);
+      return {
+        cwd: resolved.cwd,
+        preResolvedRefs:
+          resolved.sha !== null ? new Map([[compare.base.rev, resolved.sha]]) : undefined,
+      };
+    }
+    return { cwd: await worktreeRoot(expandedCwd) };
+  }
+  async readOnce(
+    compare: Compare,
+    options?: { preResolvedCheckoutBase?: boolean },
+  ): Promise<
+    | { kind: "active_target" }
+    | { kind: "ready"; files: ParsedDiffFile[] }
+    | { kind: "error"; error: DiffError; diffTooLarge: boolean }
+  > {
+    validateCompare(compare);
+    const { cwd: resolvedCwd, preResolvedRefs } = await this.resolveOneShotRoot(
+      compare,
+      options?.preResolvedCheckoutBase,
+    );
+    const normalized: Compare = {
+      ...compare,
+      cwd: resolvedCwd,
+      mergeBase: compare.mergeBase === true,
+      ignoreWhitespace: compare.ignoreWhitespace === true,
+      highlight: compare.highlight !== false,
+    };
+    const existing = this.targets.get(targetKey(normalized));
+    if (existing && !existing.closed) {
+      return { kind: "active_target" };
+    }
+    let comparison: Comparison | null = null;
+    try {
+      this.computations++;
+      const oneShotCompare: Compare =
+        options?.preResolvedCheckoutBase && normalized.checkoutBase
+          ? { ...normalized, checkoutBase: undefined }
+          : normalized;
+      comparison = await listComparison(oneShotCompare, undefined, {
+        skipIdentities: true,
+        preResolvedRefs,
+      });
+      const files: ParsedDiffFile[] = [];
+      if (comparison.files.length > 10000) {
+        for (const file of comparison.files) {
+          files.push(materializeDiffFile(file.entry, null, file.entry.content === "text"));
+        }
+        return { kind: "ready", files };
+      }
+      comparison.selectBodies(
+        new Set(
+          comparison.files
+            .filter((file) => file.entry.content === "text")
+            .map((file) => file.entry.path),
+        ),
+      );
+      let total = 0;
+      for (let index = 0; index < comparison.files.length; index++) {
+        const file = comparison.files[index]!;
+        const entry = file.entry;
+        if (entry.content === "binary") {
+          files.push(materializeDiffFile(entry, null, false));
+          continue;
+        }
+        const read = await comparison.read(file, {
+          remainingBytes: TOTAL_DIFF_MAX_BYTES - total,
+        });
+        if (read.kind === "too_large" || exceedsBudget(total, read.bytes)) {
+          files.push(materializeDiffFile(entry, null, true));
+          continue;
+        }
+        total += read.bytes;
+        files.push(materializeDiffFile(entry, read.body, false));
+      }
+      return { kind: "ready", files };
+    } catch (error) {
+      return { kind: "error", error: diffError(error), diffTooLarge: false };
+    } finally {
+      if (comparison) this.highlightCalls += comparison.metrics.highlightCalls;
+      await comparison?.close();
+    }
+  }
   async subscribe(compare: Compare, emit: Listener["emit"]): Promise<DiffSubscription> {
     validateCompare(compare);
     compare = {
@@ -130,16 +243,7 @@ export class DiffSubscriptions {
       ignoreWhitespace: compare.ignoreWhitespace === true,
       highlight: compare.highlight !== false,
     };
-    const key = JSON.stringify([
-      compare.cwd,
-      compare.checkoutBase
-        ? ["checkout", JSON.stringify(compare.checkoutBase)]
-        : endpointKey(compare.base),
-      endpointKey(compare.head),
-      compare.mergeBase,
-      compare.ignoreWhitespace,
-      compare.highlight,
-    ]);
+    const key = targetKey(compare);
     let target = this.targets.get(key);
     if (!target) {
       target = {
@@ -277,13 +381,21 @@ export class DiffSubscriptions {
     }, 150);
   }
   private async emit(target: Target, frame: DiffFrame): Promise<void> {
+    // Delivery failure is per-listener: a dead socket must not abort the revision for
+    // healthy listeners, nor drive run()'s catch into re-emitting to the same dead
+    // listener and committing a corrupt error state. Drop the failed listener here.
     await Promise.all(
       [...target.listeners]
         .filter((listener) => listener.active)
-        .map((listener) => {
+        .map(async (listener) => {
           const sent = listener.delivery.then(() => listener.emit(frame));
           listener.delivery = sent.catch(() => {});
-          return sent;
+          try {
+            await sent;
+          } catch {
+            listener.active = false;
+            target.listeners.delete(listener);
+          }
         }),
     );
     await setImmediate();
@@ -490,6 +602,19 @@ function diffError(error: unknown): DiffError {
 
 export { DiffReadError } from "./git.js";
 export { DiffSession } from "./session.js";
+
+function targetKey(compare: Compare): string {
+  return JSON.stringify([
+    compare.cwd,
+    compare.checkoutBase
+      ? ["checkout", JSON.stringify(compare.checkoutBase)]
+      : endpointKey(compare.base),
+    endpointKey(compare.head),
+    compare.mergeBase,
+    compare.ignoreWhitespace,
+    compare.highlight,
+  ]);
+}
 
 function endpointKey(endpoint: DiffEndpoint): string[] {
   if (endpoint.kind === "rev") return [endpoint.kind, endpoint.rev];

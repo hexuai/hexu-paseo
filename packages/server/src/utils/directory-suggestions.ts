@@ -1,6 +1,6 @@
 import path from "node:path";
 import { LRUCache } from "lru-cache";
-import { scorePathMatch, type MatchScore } from "@getpaseo/protocol/search/text-match";
+import { preparePathScorer, type MatchScore } from "@getpaseo/protocol/search/text-match";
 import { isPathInsideRoot } from "./path.js";
 import { runGitCommand } from "./run-git-command.js";
 import {
@@ -69,7 +69,7 @@ interface ChildEntry {
   viaSymlink: boolean;
 }
 
-interface RawChildEntry {
+export interface RawChildEntry {
   name: string;
   kind: DirectorySuggestionKind | "symlink";
 }
@@ -91,12 +91,13 @@ interface TraversedEntry extends ChildEntry {
   depth: number;
 }
 
-interface RankedEntry extends DirectorySuggestionEntry {
+export interface RankedEntry extends DirectorySuggestionEntry {
   matchTier: number;
   segmentIndex: number;
   matchOffset: number;
   fuzzyScore: number;
   depth: number;
+  basename?: string;
 }
 
 interface RankFields {
@@ -136,6 +137,78 @@ const NO_FUZZY_SCORE = Number.MAX_SAFE_INTEGER;
 const NO_MATCH_TIER = 5;
 
 const DEFAULT_SEARCH_DEADLINE_MS = 5_000;
+
+const localeCollator = new Intl.Collator();
+const compareCollated = localeCollator.compare;
+const resolvedLocaleCollation = localeCollator.resolvedOptions();
+const canUseSimpleAsciiSort =
+  (resolvedLocaleCollation.locale === "en" ||
+    resolvedLocaleCollation.locale.startsWith("en-") ||
+    resolvedLocaleCollation.locale === "und") &&
+  resolvedLocaleCollation.usage === "sort" &&
+  resolvedLocaleCollation.sensitivity === "variant" &&
+  !resolvedLocaleCollation.ignorePunctuation &&
+  !resolvedLocaleCollation.numeric &&
+  resolvedLocaleCollation.collation === "default";
+
+const SIMPLE_ASCII_PRIMARY = (() => {
+  const table = new Uint8Array(128);
+  let weight = 1;
+  for (const ch of "_-./0123456789") {
+    table[ch.charCodeAt(0)] = weight++;
+  }
+  for (let code = 97; code <= 122; code += 1) {
+    table[code] = weight;
+    table[code - 32] = weight;
+    weight += 1;
+  }
+  return table;
+})();
+
+const NON_SIMPLE_ASCII = /[^-./0-9a-z]/;
+
+function compareCodeUnitStrings(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function compareLocaleStrings(left: string, right: string): number {
+  if (left === right) return 0;
+  if (canUseSimpleAsciiSort) {
+    const leftCode = left.charCodeAt(0);
+    const rightCode = right.charCodeAt(0);
+    if (leftCode !== rightCode && leftCode < 128 && rightCode < 128) {
+      const leftPrimary = SIMPLE_ASCII_PRIMARY[leftCode]!;
+      const rightPrimary = SIMPLE_ASCII_PRIMARY[rightCode]!;
+      if (leftPrimary !== 0 && rightPrimary !== 0 && leftPrimary !== rightPrimary) {
+        return leftPrimary - rightPrimary;
+      }
+    }
+  }
+  return compareCollated(left, right);
+}
+
+export function compareRawChildEntries(left: RawChildEntry, right: RawChildEntry): number {
+  return compareLocaleStrings(left.name, right.name);
+}
+
+function compareRawChildEntriesSimpleAscii(left: RawChildEntry, right: RawChildEntry): number {
+  return compareCodeUnitStrings(left.name, right.name);
+}
+
+export function sortRawChildEntries(entries: RawChildEntry[]): RawChildEntry[] {
+  let allSimpleAscii = canUseSimpleAsciiSort;
+  if (allSimpleAscii) {
+    for (let index = 0; index < entries.length; index += 1) {
+      if (NON_SIMPLE_ASCII.test(entries[index]!.name)) {
+        allSimpleAscii = false;
+        break;
+      }
+    }
+  }
+  entries.sort(allSimpleAscii ? compareRawChildEntriesSimpleAscii : compareRawChildEntries);
+  return entries;
+}
 
 export const WORKSPACE_SEARCH_HIDDEN_DIRECTORIES = [
   ".agents",
@@ -244,7 +317,7 @@ async function runSearch({
 
 function collectResults({ input, exact }: SearchProgress): DirectorySuggestionEntry[] {
   if (!input) return [];
-  const results = input.found.map((entry) => formatEntry(entry, input.root, input.pathFormat));
+  const results = sortAndFormat(input.found, input.root, input.pathFormat, input.limit);
   return exact
     ? [exact, ...results.filter((entry) => !sameEntry(entry, exact))].slice(0, input.limit)
     : results;
@@ -333,9 +406,13 @@ function buildSearchInput({
   });
   if (!plan) return null;
 
+  const rankQuery = (plan.isPathQuery ? plan.normalizedQuery : plan.searchTerm).toLowerCase();
+
   return {
     root,
     plan,
+    rankQuery,
+    scorePath: rankQuery ? preparePathScorer(rankQuery) : null,
     includeDirectories,
     includeFiles,
     matchMode: options.matchMode ?? "fuzzy",
@@ -377,6 +454,8 @@ async function findExactEntry(input: SearchInput): Promise<DirectorySuggestionEn
 interface SearchInput {
   root: string;
   plan: QueryPlan;
+  rankQuery: string;
+  scorePath: ((path: string) => MatchScore | null) | null;
   includeDirectories: boolean;
   includeFiles: boolean;
   matchMode: DirectorySuggestionMatchMode;
@@ -410,33 +489,54 @@ async function searchChildren(input: SearchInput): Promise<RankedEntry[]> {
   const ranked = input.found;
   for await (const entry of readChildren(parent, input)) {
     if (input.signal.aborted) break;
-    if (!isPathInsideRoot(input.root, entry.resolvedPath) || !shouldDiscover(entry, discoveryInput))
-      continue;
+    if (!staysInsideRoot(entry, input.root) || !shouldDiscover(entry, discoveryInput)) continue;
     const candidate: TraversedEntry = {
       ...entry,
       visiblePath: path.join(visibleParent, entry.name),
       depth: 1,
     };
     const scored = rankSuggestion(candidate, input);
-    if (scored) insertRankedEntry(ranked, scored, input.limit);
+    if (scored) insertRankedEntry(ranked, scored, input.limit, compareBrowseRank);
   }
   return ranked;
 }
 
-function insertRankedEntry(ranked: RankedEntry[], candidate: RankedEntry, limit: number): void {
-  if (ranked.length === limit && compareRank(candidate, ranked[limit - 1]!) >= 0) return;
+function insertRankedEntry(
+  ranked: RankedEntry[],
+  candidate: RankedEntry,
+  limit: number,
+  compare: typeof compareRank,
+): void {
+  if (ranked.length === limit && compare(candidate, ranked[limit - 1]!) >= 0) return;
   if (ranked.some((entry) => sameEntry(entry, candidate))) return;
   let low = 0;
   let high = ranked.length;
   while (low < high) {
     const middle = (low + high) >>> 1;
-    if (compareRank(candidate, ranked[middle]!) < 0) high = middle;
+    if (compare(candidate, ranked[middle]!) < 0) high = middle;
     else low = middle + 1;
   }
   ranked.splice(low, 0, candidate);
   if (ranked.length > limit) ranked.pop();
 }
 
+function getRankedEntryBasename(entry: RankedEntry): string {
+  let basename = entry.basename;
+  if (basename === undefined) {
+    basename = path.basename(entry.path);
+    entry.basename = basename;
+  }
+  return basename;
+}
+
+export function compareBrowseRank(left: RankedEntry, right: RankedEntry): number {
+  if (left === right) return 0;
+  // A stable rank tie previously inherited the input's name ordering.
+  return (
+    compareRank(left, right) ||
+    compareLocaleStrings(getRankedEntryBasename(left), getRankedEntryBasename(right))
+  );
+}
 async function searchTree(
   input: SearchInput,
   start: WalkStart = { visiblePath: input.root, resolvedPath: input.root },
@@ -463,7 +563,7 @@ async function searchTree(
       foundConfidentMatch ||=
         scored.matchTier < 4 ||
         (scored.matchTier === 4 && scored.fuzzyScore <= maxConfidentFuzzyScore);
-      insertRankedEntry(ranked, scored, input.limit);
+      insertRankedEntry(ranked, scored, input.limit, compareRank);
     }
     if (
       input.signal.aborted ||
@@ -573,11 +673,23 @@ function isGitIgnoredPath(absolutePath: string, input: SearchInput): boolean {
   return false;
 }
 
-function rankSuggestion(entry: TraversedEntry, input: SearchInput): RankedEntry | null {
+function rankSuggestion(
+  entry: TraversedEntry,
+  input: SearchInput,
+  blankQueryRank?: (RankFields & { depth: number }) | null,
+): RankedEntry | null {
   if (entry.name.startsWith(".")) return null;
   if (entry.kind === "directory" && !input.includeDirectories) return null;
   if (entry.kind === "file" && !input.includeFiles) return null;
   const query = input.plan.normalizedQuery;
+  if (blankQueryRank) {
+    return {
+      ...blankQueryRank,
+      path: entry.visiblePath,
+      kind: entry.kind,
+      basename: entry.name,
+    };
+  }
   if (
     query &&
     input.matchMode === "suffix" &&
@@ -594,9 +706,9 @@ function rankSuggestion(entry: TraversedEntry, input: SearchInput): RankedEntry 
 function rank(entry: TraversedEntry, input: SearchInput): RankedEntry {
   const relativePath = normalizeRelativePath(input.root, entry.visiblePath);
   const lowerPath = relativePath.toLowerCase();
-  const query = getRankQuery(input);
+  const query = input.rankQuery;
   const segments = lowerPath === "." ? [] : lowerPath.split("/");
-  const pathScore = query ? scorePathMatch(query, relativePath) : null;
+  const pathScore = input.scorePath ? input.scorePath(relativePath) : null;
   const rankFields = input.plan.isPathQuery
     ? rankPathMatch(pathScore)
     : rankTextMatch({ query, lowerPath, pathFormat: input.pathFormat, pathScore, segments });
@@ -605,13 +717,8 @@ function rank(entry: TraversedEntry, input: SearchInput): RankedEntry {
     kind: entry.kind,
     ...rankFields,
     depth: relativePath === "." ? 0 : segments.length,
+    basename: entry.name,
   };
-}
-
-function getRankQuery(input: SearchInput): string {
-  return (
-    input.plan.isPathQuery ? input.plan.normalizedQuery : input.plan.searchTerm
-  ).toLowerCase();
 }
 
 function rankPathMatch(pathScore: MatchScore | null): RankFields {
@@ -705,6 +812,27 @@ function rankSegmentMatch(input: {
   return null;
 }
 
+function sortAndFormat(
+  entries: RankedEntry[],
+  root: string,
+  format: DirectorySuggestionPathFormat,
+  limit: number,
+): DirectorySuggestionEntry[] {
+  const unique = new Map<string, RankedEntry>();
+  let allSimpleAscii = canUseSimpleAsciiSort;
+  for (const entry of entries) {
+    if (allSimpleAscii && NON_SIMPLE_ASCII.test(entry.path)) {
+      allSimpleAscii = false;
+    }
+    const key = `${entry.kind}:${entry.path}`;
+    const existing = unique.get(key);
+    if (!existing || compareRank(entry, existing) < 0) unique.set(key, entry);
+  }
+  return [...unique.values()]
+    .sort(allSimpleAscii ? compareRankSimpleAscii : compareRank)
+    .slice(0, limit)
+    .map((entry) => formatEntry(entry, root, format));
+}
 function formatEntry(
   entry: DirectorySuggestionEntry,
   root: string,
@@ -716,7 +844,8 @@ function formatEntry(
   };
 }
 
-function compareRank(left: RankedEntry, right: RankedEntry): number {
+export function compareRank(left: RankedEntry, right: RankedEntry): number {
+  if (left === right) return 0;
   return (
     left.matchTier - right.matchTier ||
     left.segmentIndex - right.segmentIndex ||
@@ -724,7 +853,20 @@ function compareRank(left: RankedEntry, right: RankedEntry): number {
     left.fuzzyScore - right.fuzzyScore ||
     left.depth - right.depth ||
     compareKinds(left.kind, right.kind) ||
-    left.path.localeCompare(right.path)
+    compareLocaleStrings(left.path, right.path)
+  );
+}
+
+function compareRankSimpleAscii(left: RankedEntry, right: RankedEntry): number {
+  if (left === right) return 0;
+  return (
+    left.matchTier - right.matchTier ||
+    left.segmentIndex - right.segmentIndex ||
+    left.matchOffset - right.matchOffset ||
+    left.fuzzyScore - right.fuzzyScore ||
+    left.depth - right.depth ||
+    compareKinds(left.kind, right.kind) ||
+    compareCodeUnitStrings(left.path, right.path)
   );
 }
 
@@ -847,9 +989,9 @@ function sortSharedListing(listing: Promise<FilesystemEntry[]>): Promise<RawChil
   if (!sorted) {
     sorted = listing.then(
       (entries) =>
-        entries
-          .filter((entry): entry is RawChildEntry => entry.kind !== "other")
-          .sort((left, right) => left.name.localeCompare(right.name)),
+        sortRawChildEntries(
+          entries.filter((entry): entry is RawChildEntry => entry.kind !== "other"),
+        ),
       (error: unknown) =>
         error instanceof StalledFilesystemCallError || error instanceof FilesystemWorkerError
           ? null

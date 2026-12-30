@@ -1,6 +1,7 @@
 import {
   findTimelineTurnFooter,
   continuesMetricTurn,
+  continuesTimelineTurn,
   isTimelineTurnTrigger,
 } from "@getpaseo/protocol/timeline-turn";
 import type {
@@ -11,7 +12,7 @@ import type {
 } from "./agent-sdk-types.js";
 import { timelineItemIdentity } from "@getpaseo/protocol/timeline-identity";
 
-import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
+import type { AgentTimelineRow, TimelinePromptWindow } from "./agent-timeline-store-types.js";
 import {
   STREAMED_TEXT_TRUNCATED,
   appendStreamedTextState,
@@ -22,6 +23,18 @@ import {
 import { continuesAssistantMessage, lastAssistantMessageText } from "./assistant-message.js";
 
 export type TimelineProjectionMode = "canonical" | "projected";
+
+export const SEARCH_SOURCE_PAGE_SIZE = 512;
+
+export interface TimelineSearchRow {
+  seqEnd: number;
+  item: { type: "user_message" | "assistant_message"; text: string };
+}
+
+export interface TimelineSearchPage {
+  rows: TimelineSearchRow[];
+  endSeq: number;
+}
 
 export interface TimelineSeqRange {
   startSeq: number;
@@ -52,6 +65,13 @@ export interface TimelineProjectionEntry {
 
 type WorkingEntry = TimelineProjectionEntry;
 
+interface ProjectedWindowSelection {
+  projectedEntries: TimelineProjectionEntry[];
+  selectedRows: AgentTimelineRow[];
+  minSeq: number | null;
+  maxSeq: number | null;
+}
+
 /**
  * A rewind's record: the rows anchored in `[retireFromSeq, seq)` left the active conversation.
  * `seq` is the retirement's own position in the change sequence.
@@ -61,23 +81,31 @@ export interface TimelineRetirement {
   retireFromSeq: number;
 }
 
-function appendSeqToRanges(ranges: TimelineSeqRange[], seq: number): TimelineSeqRange[] {
+function appendRangeToRanges(
+  ranges: TimelineSeqRange[],
+  startSeq: number,
+  endSeq: number,
+): TimelineSeqRange[] {
+  // An inverted range expands to no seqs, so it appends nothing.
+  if (startSeq > endSeq) {
+    return ranges;
+  }
   if (ranges.length === 0) {
-    return [{ startSeq: seq, endSeq: seq }];
+    return [{ startSeq, endSeq }];
   }
 
   const next = [...ranges];
   const last = next[next.length - 1];
   if (!last) {
-    return [{ startSeq: seq, endSeq: seq }];
+    return [{ startSeq, endSeq }];
   }
 
-  if (seq <= last.endSeq + 1) {
-    next[next.length - 1] = { ...last, endSeq: Math.max(last.endSeq, seq) };
+  if (startSeq <= last.endSeq + 1) {
+    next[next.length - 1] = { startSeq: last.startSeq, endSeq: Math.max(last.endSeq, endSeq) };
     return next;
   }
 
-  next.push({ startSeq: seq, endSeq: seq });
+  next.push({ startSeq, endSeq });
   return next;
 }
 
@@ -87,9 +115,7 @@ function mergeSeqRanges(
 ): TimelineSeqRange[] {
   let merged = [...existing];
   for (const range of incoming) {
-    for (let seq = range.startSeq; seq <= range.endSeq; seq += 1) {
-      merged = appendSeqToRanges(merged, seq);
-    }
+    merged = appendRangeToRanges(merged, range.startSeq, range.endSeq);
   }
   return merged;
 }
@@ -444,10 +470,24 @@ export class TimelineProjection {
 
   constructor(rows: readonly AgentTimelineRow[] = []) {
     for (const row of rows) this.appendProjected(row);
-    for (const [rowIndex, row] of this.rows.entries()) {
-      for (const range of row.sourceSeqRanges) this.sourceRanges.push({ ...range, rowIndex });
+    let prevStartSeq = Number.NEGATIVE_INFINITY;
+    let needsSort = false;
+    for (let rowIndex = 0; rowIndex < this.rows.length; rowIndex++) {
+      const ranges = this.rows[rowIndex].sourceSeqRanges;
+      for (let j = 0; j < ranges.length; j++) {
+        const range = ranges[j];
+        if (range.startSeq < prevStartSeq) needsSort = true;
+        prevStartSeq = range.startSeq;
+        this.sourceRanges.push({
+          startSeq: range.startSeq,
+          endSeq: range.endSeq,
+          rowIndex,
+        });
+      }
     }
-    this.sourceRanges.sort((a, b) => a.startSeq - b.startSeq);
+    if (needsSort) {
+      this.sourceRanges.sort((a, b) => a.startSeq - b.startSeq);
+    }
   }
 
   append(row: AgentTimelineRow): ProjectedTimelineRow {
@@ -569,6 +609,31 @@ export class TimelineProjection {
     return this.rows.map((row) => ({ ...row }));
   }
 
+  getPromptRows(window?: TimelinePromptWindow): ProjectedTimelineRow[] {
+    if (!window) return this.rows.filter((row) => row.item.type === "user_message");
+    const before = window.direction === "before";
+    const cursor = window.cursorSeq ?? (before ? Number.MAX_SAFE_INTEGER : 0);
+    const rows: ProjectedTimelineRow[] = [];
+    if (before) {
+      for (
+        let i = this.firstRowAnchoredAtOrAfter(cursor) - 1;
+        i >= 0 && rows.length < window.limit;
+        i--
+      ) {
+        if (this.rows[i].item.type === "user_message") rows.push(this.rows[i]);
+      }
+      return rows.toReversed();
+    }
+    for (
+      let i = this.firstRowAnchoredAtOrAfter(cursor + 1);
+      i < this.rows.length && rows.length < window.limit;
+      i++
+    ) {
+      if (this.rows[i].item.type === "user_message") rows.push(this.rows[i]);
+    }
+    return rows;
+  }
+
   /**
    * Active projected rows anchored strictly before `beforeSeq` (or from the newest row when
    * omitted), newest first, without copying the full history.
@@ -658,6 +723,36 @@ export class TimelineProjection {
 
   get size(): number {
     return this.rows.length;
+  }
+
+  private firstSourceRangeEndingAtOrAfter(startSeq: number): number {
+    let low = 0;
+    let high = this.sourceRanges.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (this.sourceRanges[middle].endSeq < startSeq) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  }
+
+  searchRows(afterSeq: number, throughSeq: number): TimelineSearchPage {
+    const start = this.firstSourceRangeEndingAtOrAfter(afterSeq + 1);
+    const rows: TimelineSearchRow[] = [];
+    let index = start;
+    for (; index < Math.min(start + SEARCH_SOURCE_PAGE_SIZE, this.sourceRanges.length); index++) {
+      const range = this.sourceRanges[index];
+      if (range.endSeq > throughSeq) break;
+      const row = this.rows[range.rowIndex];
+      if (
+        row?.seqEnd === range.endSeq &&
+        (row.item.type === "user_message" || row.item.type === "assistant_message")
+      )
+        rows.push({ seqEnd: row.seqEnd, item: { type: row.item.type, text: row.item.text } });
+    }
+    const endSeq =
+      index - start === SEARCH_SOURCE_PAGE_SIZE ? this.sourceRanges[index - 1].endSeq : throughSeq;
+    return { rows, endSeq };
   }
 
   /** Lightweight index-walk view over this projection for the shared timeline page selector. */
@@ -894,4 +989,411 @@ export function projectTimelineRows(input: {
   const toolCollapsed = collapseByIdentity(canonical);
   const assistantMerged = mergeAssistantChunks(toolCollapsed);
   return mergeReasoningChunks(assistantMerged);
+}
+/**
+ * Select a timeline window based on projected-entry count, then map it back to
+ * contiguous canonical rows. This avoids cutting through merged assistant
+ * chunks when callers request canonical rows with a bounded limit.
+ */
+export function selectTimelineWindowByProjectedLimit(input: {
+  rows: readonly AgentTimelineRow[];
+  direction: TimelineLimitDirection;
+  limit: number;
+}): ProjectedWindowSelection {
+  const { rows, direction } = input;
+  const limit = Math.max(0, Math.floor(input.limit));
+  const canonical = makeCanonicalEntries(rows);
+  const projectedAll = mergeReasoningChunks(mergeAssistantChunks(collapseByIdentity(canonical)));
+
+  if (projectedAll.length === 0) {
+    return {
+      projectedEntries: [],
+      selectedRows: [],
+      minSeq: null,
+      maxSeq: null,
+    };
+  }
+
+  let projectedEntries: typeof projectedAll;
+  if (limit === 0 || limit >= projectedAll.length) {
+    projectedEntries = projectedAll;
+  } else if (direction === "after") {
+    projectedEntries = projectedAll.slice(0, limit);
+  } else {
+    projectedEntries = projectedAll.slice(projectedAll.length - limit);
+  }
+
+  if (projectedEntries.length === 0) {
+    return {
+      projectedEntries: [],
+      selectedRows: [],
+      minSeq: null,
+      maxSeq: null,
+    };
+  }
+
+  const computeWindowBounds = (entries: readonly TimelineProjectionEntry[]) => {
+    let minSeq = Number.POSITIVE_INFINITY;
+    let maxSeq = Number.NEGATIVE_INFINITY;
+    for (const entry of entries) {
+      if (entry.seqStart < minSeq) {
+        minSeq = entry.seqStart;
+      }
+      if (entry.seqEnd > maxSeq) {
+        maxSeq = entry.seqEnd;
+      }
+    }
+    return { minSeq, maxSeq };
+  };
+
+  let { minSeq, maxSeq } = computeWindowBounds(projectedEntries);
+  let expandedEntries: typeof projectedAll;
+
+  // Expand to include any projected entries that overlap the selected canonical
+  // range. Tool lifecycle collapse can produce non-monotonic seqEnd values,
+  // which would otherwise create cursor gaps.
+  // Because projectedAll is ordered by seqStart, maximal overlapping intervals
+  // form contiguous components that can be merged in a single O(N) pass.
+  let sorted = true;
+  for (let i = 1; i < projectedAll.length; i += 1) {
+    if (projectedAll[i].seqStart < projectedAll[i - 1].seqStart) {
+      sorted = false;
+      break;
+    }
+  }
+
+  if (sorted) {
+    let rangeStart = -1;
+    let rangeEnd = -1;
+    let compStart = 0;
+    let compMin = projectedAll[0].seqStart;
+    let compMax = projectedAll[0].seqEnd;
+
+    const flushComponent = (compEnd: number) => {
+      if (compMin <= maxSeq && compMax >= minSeq) {
+        if (rangeStart === -1) {
+          rangeStart = compStart;
+          minSeq = compMin;
+        }
+        rangeEnd = compEnd;
+        if (compMax > maxSeq) {
+          maxSeq = compMax;
+        }
+      }
+    };
+
+    for (let i = 1; i < projectedAll.length; i += 1) {
+      const entry = projectedAll[i];
+      if (entry.seqStart <= compMax) {
+        if (entry.seqEnd > compMax) {
+          compMax = entry.seqEnd;
+        }
+      } else {
+        flushComponent(i);
+        compStart = i;
+        compMin = entry.seqStart;
+        compMax = entry.seqEnd;
+      }
+    }
+    flushComponent(projectedAll.length);
+    expandedEntries = rangeStart === -1 ? [] : projectedAll.slice(rangeStart, rangeEnd);
+  } else {
+    expandedEntries = projectedEntries;
+    for (let iteration = 0; iteration < projectedAll.length + 1; iteration += 1) {
+      const overlapping = projectedAll.filter(
+        (entry) => entry.seqStart <= maxSeq && entry.seqEnd >= minSeq,
+      );
+      const nextBounds = computeWindowBounds(overlapping);
+      if (
+        overlapping.length === expandedEntries.length &&
+        nextBounds.minSeq === minSeq &&
+        nextBounds.maxSeq === maxSeq
+      ) {
+        expandedEntries = overlapping;
+        break;
+      }
+      expandedEntries = overlapping;
+      minSeq = nextBounds.minSeq;
+      maxSeq = nextBounds.maxSeq;
+    }
+  }
+
+  const selectedRows = rows.filter((row) => row.seq >= minSeq && row.seq <= maxSeq);
+
+  return {
+    projectedEntries: expandedEntries,
+    selectedRows,
+    minSeq: Number.isFinite(minSeq) ? minSeq : null,
+    maxSeq: Number.isFinite(maxSeq) ? maxSeq : null,
+  };
+}
+
+function firstSourceSeqInRange(
+  entry: TimelineProjectionEntry,
+  startSeq: number,
+  endSeq: number,
+): number | null {
+  const ranges = entry.sourceSeqRanges;
+  for (let i = 0; i < ranges.length; i++) {
+    const range = ranges[i];
+    const firstSeq = range.startSeq > startSeq ? range.startSeq : startSeq;
+    const lastSeq = range.endSeq < endSeq ? range.endSeq : endSeq;
+    if (firstSeq <= lastSeq) return firstSeq;
+  }
+  return null;
+}
+
+function siftDownMaxHeap(
+  entries: TimelineProjectionEntry[],
+  indices: number[],
+  seqs: number[],
+  size: number,
+  start: number,
+): void {
+  let pos = start;
+  const entry = entries[pos];
+  const index = indices[pos];
+  const seq = seqs[pos];
+
+  for (;;) {
+    let child = (pos << 1) + 1;
+    if (child >= size) break;
+    const right = child + 1;
+    if (
+      right < size &&
+      (seqs[right] > seqs[child] ||
+        (seqs[right] === seqs[child] && indices[right] > indices[child]))
+    ) {
+      child = right;
+    }
+    const childSeq = seqs[child];
+    const childIdx = indices[child];
+    if (seq > childSeq || (seq === childSeq && index > childIdx)) {
+      break;
+    }
+    entries[pos] = entries[child];
+    indices[pos] = childIdx;
+    seqs[pos] = childSeq;
+    pos = child;
+  }
+
+  entries[pos] = entry;
+  indices[pos] = index;
+  seqs[pos] = seq;
+}
+
+function selectAllEligibleEntries(
+  entries: readonly TimelineProjectionEntry[],
+  startSeq: number,
+  maxSeq: number,
+): TimelineProjectionEntry[] {
+  const selectedEntries: TimelineProjectionEntry[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (firstSourceSeqInRange(entry, startSeq, maxSeq) !== null) {
+      selectedEntries.push(entry);
+    }
+  }
+  return selectedEntries;
+}
+
+function selectTopKEligibleEntries(
+  entries: readonly TimelineProjectionEntry[],
+  startSeq: number,
+  maxSeq: number,
+  limit: number,
+): TimelineProjectionEntry[] {
+  const selectedEntries: TimelineProjectionEntry[] = [];
+  const selectedIndices: number[] = [];
+  const selectedSeqs: number[] = [];
+  let maxFirstSeq = Number.NEGATIVE_INFINITY;
+  let heapBuilt = false;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const firstSourceSeq = firstSourceSeqInRange(entry, startSeq, maxSeq);
+    if (firstSourceSeq === null) continue;
+
+    if (selectedEntries.length < limit) {
+      selectedEntries.push(entry);
+      selectedIndices.push(i);
+      selectedSeqs.push(firstSourceSeq);
+      if (firstSourceSeq > maxFirstSeq) maxFirstSeq = firstSourceSeq;
+      continue;
+    }
+
+    // Since entries are scanned in strictly increasing index order, any entry with
+    // firstSourceSeq >= maxFirstSeq cannot beat the current top-K (even on equal
+    // firstSourceSeq, every held entry has a strictly smaller index).
+    if (!heapBuilt) {
+      if (firstSourceSeq >= maxFirstSeq) continue;
+      for (let k = (limit >>> 1) - 1; k >= 0; k--) {
+        siftDownMaxHeap(selectedEntries, selectedIndices, selectedSeqs, limit, k);
+      }
+      heapBuilt = true;
+    } else if (firstSourceSeq >= selectedSeqs[0]) {
+      continue;
+    }
+
+    selectedEntries[0] = entry;
+    selectedIndices[0] = i;
+    selectedSeqs[0] = firstSourceSeq;
+    siftDownMaxHeap(selectedEntries, selectedIndices, selectedSeqs, limit, 0);
+  }
+
+  if (!heapBuilt) return selectedEntries;
+
+  const order: number[] = [];
+  for (let k = 0; k < limit; k++) order.push(k);
+  order.sort((a, b) => selectedIndices[a] - selectedIndices[b]);
+  const ordered: TimelineProjectionEntry[] = [];
+  for (let k = 0; k < limit; k++) ordered.push(selectedEntries[order[k]]);
+  return ordered;
+}
+
+function computeContiguousEndSeqUnsorted(
+  selectedEntries: readonly TimelineProjectionEntry[],
+  covered: readonly TimelineSeqRange[],
+  startSeq: number,
+  maxSeq: number,
+): number {
+  const selectedRanges: TimelineSeqRange[] = [];
+  for (let i = 0; i < selectedEntries.length; i++) {
+    const ranges = selectedEntries[i].sourceSeqRanges;
+    for (let j = 0; j < ranges.length; j++) {
+      selectedRanges.push(ranges[j]);
+    }
+  }
+  for (let i = 0; i < covered.length; i++) {
+    selectedRanges.push(covered[i]);
+  }
+  selectedRanges.sort(
+    (left, right) => left.startSeq - right.startSeq || left.endSeq - right.endSeq,
+  );
+
+  let endSeq = startSeq - 1;
+  for (let i = 0; i < selectedRanges.length; i++) {
+    const range = selectedRanges[i];
+    if (range.endSeq <= endSeq) continue;
+    if (range.startSeq > endSeq + 1) break;
+    endSeq = range.endSeq < maxSeq ? range.endSeq : maxSeq;
+    if (endSeq === maxSeq) break;
+  }
+  return endSeq;
+}
+
+function computeContiguousEndSeq(
+  selectedEntries: readonly TimelineProjectionEntry[],
+  covered: readonly TimelineSeqRange[],
+  startSeq: number,
+  maxSeq: number,
+): number {
+  let endSeq = startSeq - 1;
+  let prevRangeStart = Number.NEGATIVE_INFINITY;
+  let gapFound = false;
+
+  for (let i = 0; i < selectedEntries.length; i++) {
+    const ranges = selectedEntries[i].sourceSeqRanges;
+    for (let j = 0; j < ranges.length; j++) {
+      const range = ranges[j];
+      if (range.startSeq < prevRangeStart) {
+        return computeContiguousEndSeqUnsorted(selectedEntries, covered, startSeq, maxSeq);
+      }
+      prevRangeStart = range.startSeq;
+      if (gapFound || range.endSeq <= endSeq) continue;
+      if (range.startSeq > endSeq + 1) {
+        gapFound = true;
+        continue;
+      }
+      endSeq = range.endSeq < maxSeq ? range.endSeq : maxSeq;
+      if (endSeq === maxSeq) return maxSeq;
+    }
+  }
+
+  for (let i = 0; i < covered.length; i++) {
+    const range = covered[i];
+    if (range.startSeq < prevRangeStart) {
+      return computeContiguousEndSeqUnsorted(selectedEntries, covered, startSeq, maxSeq);
+    }
+    prevRangeStart = range.startSeq;
+    if (gapFound || range.endSeq <= endSeq) continue;
+    if (range.startSeq > endSeq + 1) {
+      gapFound = true;
+      continue;
+    }
+    endSeq = range.endSeq < maxSeq ? range.endSeq : maxSeq;
+    if (endSeq === maxSeq) return maxSeq;
+  }
+
+  return endSeq;
+}
+
+export function selectProjectedEntriesAfter(input: {
+  entries: readonly TimelineProjectionEntry[];
+  /** Seqs covered without an active row; they advance the cursor but add no entry. */
+  covered?: readonly TimelineSeqRange[];
+  startSeq: number;
+  maxSeq: number;
+  limit: number;
+}): { entries: TimelineProjectionEntry[]; endSeq: number | null } {
+  const { entries, startSeq, maxSeq } = input;
+  if (startSeq > maxSeq) return { entries: [], endSeq: null };
+
+  const limit = input.limit > 0 ? Math.floor(input.limit) : 0;
+  const selectedEntries =
+    limit === 0
+      ? selectAllEligibleEntries(entries, startSeq, maxSeq)
+      : selectTopKEligibleEntries(entries, startSeq, maxSeq, limit);
+
+  const covered = input.covered ?? [];
+  if (selectedEntries.length === 0 && covered.length === 0) return { entries: [], endSeq: null };
+
+  // Wide projected entries can include future, discontiguous source ranges. The
+  // page cursor advances only through source rows covered without a gap.
+  const endSeq = computeContiguousEndSeq(selectedEntries, covered, startSeq, maxSeq);
+  return {
+    entries: selectedEntries,
+    endSeq: endSeq >= startSeq ? endSeq : null,
+  };
+}
+
+export function continuesProjectedTurn(
+  previous: TimelineProjectionEntry,
+  next: TimelineProjectionEntry,
+): boolean {
+  return continuesTimelineTurn(previous.turnId, next.turnId, isTimelineTurnTrigger(next.item));
+}
+
+/**
+ * Apply a projected-count limit to a flat AgentTimelineItem[] without seq metadata.
+ * Used by callers that only have items in hand (e.g. MCP tools reading
+ * `agentManager.getTimeline`). Index position is treated as canonical seq.
+ */
+export interface ProjectedItemSelection {
+  items: AgentTimelineItem[];
+  totalProjected: number;
+  shownProjected: number;
+}
+
+export function selectItemsByProjectedLimit(input: {
+  items: readonly AgentTimelineItem[];
+  direction: TimelineLimitDirection;
+  limit: number;
+}): ProjectedItemSelection {
+  const rows: AgentTimelineRow[] = input.items.map((item, index) => ({
+    seq: index + 1,
+    timestamp: "",
+    item,
+  }));
+  const projectedAll = projectTimelineRows({ rows, mode: "projected" });
+  const window = selectTimelineWindowByProjectedLimit({
+    rows,
+    direction: input.direction,
+    limit: input.limit,
+  });
+  return {
+    items: window.selectedRows.map((row) => row.item),
+    totalProjected: projectedAll.length,
+    shownProjected: window.projectedEntries.length,
+  };
 }

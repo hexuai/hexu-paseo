@@ -215,6 +215,7 @@ export function createSubagentsForParentSelector(
 
 function isVisibleProviderSubagent(
   state: ProviderSubagentStoreSnapshot,
+  hiddenBucket: ReadonlyMap<string, true> | undefined,
   key: string,
   subagent: ProviderSubagentDescriptorPayload,
   params: SelectSubagentsParams,
@@ -223,7 +224,7 @@ function isVisibleProviderSubagent(
   if (
     subagent.archivedAt != null ||
     state.pendingArchivedIds.has(key) ||
-    state.hiddenFromTrack.has(key)
+    hiddenBucket?.has(key)
   ) {
     return false;
   }
@@ -245,10 +246,12 @@ export function selectProviderSubagentsForParent(
   if (!supported) return EMPTY_PROVIDER_SUBAGENT_ROWS;
   if (params.providerParentSubagentId && !nestingSupported) return EMPTY_PROVIDER_SUBAGENT_ROWS;
   const rows: ProviderSubagentRow[] = [];
-  const bucket = state.descriptors.get(parentPrefix(params.serverId, params.parentAgentId));
+  const prefix = parentPrefix(params.serverId, params.parentAgentId);
+  const bucket = state.descriptors.get(prefix);
   if (!bucket) return EMPTY_PROVIDER_SUBAGENT_ROWS;
+  const hidden = state.hiddenFromTrack.get(prefix);
   for (const [key, subagent] of bucket) {
-    if (!isVisibleProviderSubagent(state, key, subagent, params, nestingSupported)) {
+    if (!isVisibleProviderSubagent(state, hidden, key, subagent, params, nestingSupported)) {
       continue;
     }
     rows.push({
@@ -325,10 +328,12 @@ export function useHasSubagentsForParent(params: SelectSubagentsParams): boolean
   const hasProvider = useProviderSubagentStore((state) => {
     if (!supported) return false;
     if (providerParentSubagentId && !nestingSupported) return false;
-    const bucket = state.descriptors.get(parentPrefix(serverId, parentAgentId));
+    const prefix = parentPrefix(serverId, parentAgentId);
+    const bucket = state.descriptors.get(prefix);
     if (!bucket || bucket.size === 0) return false;
+    const hidden = state.hiddenFromTrack.get(prefix);
     for (const [key, subagent] of bucket) {
-      if (isVisibleProviderSubagent(state, key, subagent, params, nestingSupported)) {
+      if (isVisibleProviderSubagent(state, hidden, key, subagent, params, nestingSupported)) {
         return true;
       }
     }

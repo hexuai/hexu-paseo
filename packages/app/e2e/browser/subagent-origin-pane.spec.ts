@@ -6,10 +6,11 @@ import { decodeWsTextFrame } from "../support/helpers/ws-frames";
 import {
   delegateFleetThroughMcp,
   expectManagedSubagentArchived,
+  mockSubagentDaemonConfig,
   openSubagentsTrack,
 } from "../support/helpers/subagents";
 
-test.use({ e2eInjectPaseoTools: true });
+test.use({ e2eInjectPaseoTools: true, e2eDaemonConfig: mockSubagentDaemonConfig });
 
 test("MCP delegates to self and B and opens both qualified children in ordinary conversations", async ({
   page,

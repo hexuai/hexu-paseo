@@ -10,6 +10,7 @@ import {
   DaemonPermissionSchema,
   type DaemonPermission,
 } from "./daemon-permissions.js";
+import { HexColorSchema } from "./primitives.js";
 import {
   HelloClientInfoSchema,
   WSClientTypeSchema,
@@ -271,11 +272,7 @@ export {
 // Mutable daemon config schemas (shared between server store and client)
 // ---------------------------------------------------------------------------
 
-export { DAEMON_PERMISSIONS, DaemonPermissionSchema, type DaemonPermission };
-
-export const HexColorSchema = z
-  .string()
-  .regex(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/, "Must be a hex color");
+export { DAEMON_PERMISSIONS, DaemonPermissionSchema, type DaemonPermission, HexColorSchema };
 
 const MutableDaemonProviderModelSchema = ProviderProfileModelSchema.passthrough();
 
@@ -401,6 +398,7 @@ export const MutableDaemonConfigSchema = z
       .object({
         maxProcessesPerSecond: z.number().int().positive(),
         maxProcessConcurrency: z.number().int().positive(),
+        useUgit: z.boolean().optional(),
       })
       .optional(),
     app: z.object({ baseUrl: z.string() }).optional(),
@@ -443,6 +441,13 @@ export const MutableDaemonConfigPatchSchema = z
     usage: z.object({ enabled: z.boolean() }).optional(),
     // COMPAT(legacyToolsConfig): added in v0.18.2, keep while older clients patch browserTools.enabled.
     browserTools: MutableBrowserToolsConfigSchema.partial().optional(),
+    git: z
+      .object({
+        maxProcessesPerSecond: z.number().int().positive().optional(),
+        maxProcessConcurrency: z.number().int().positive().optional(),
+        useUgit: z.boolean().optional(),
+      })
+      .optional(),
     providers: MutableDaemonProviderPatchMapSchema.optional(),
     removeProviders: z.array(z.string().min(1)).optional(),
     metadataGeneration: MutableMetadataGenerationConfigPatchSchema.optional(),
@@ -1804,6 +1809,8 @@ export const FetchAgentHistoryRequestMessageSchema = z.object({
   // every row (hosts with `server_info.features.archivedAgentsFilter`).
   // Matching rows follow the requested sort and cursor pagination.
   search: z.string().optional(),
+  // New requests replace in-flight requests in this group on the same connection.
+  searchGroup: z.string().min(1).max(128).optional(),
   sort: z
     .array(
       z.object({
@@ -2483,12 +2490,19 @@ export const AgentTimelineSearchRequestMessageSchema = z.object({
   requestId: z.string(),
   query: z.string(),
   cursor: z.number().int().nonnegative().optional(),
+  pageSize: z.number().int().positive().max(8192).optional(),
 });
 
 export const AgentTimelineListPromptsRequestMessageSchema = z.object({
   type: z.literal("agent.timeline.list_prompts.request"),
   agentId: z.string(),
   requestId: z.string(),
+  page: z
+    .object({
+      direction: z.enum(["before", "after"]),
+      cursorSeq: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
 });
 
 export const ProviderSubagentListRequestMessageSchema = z.object({
@@ -3090,6 +3104,7 @@ export const DiffSubscribeRequestSchema = z.object({
   mergeBase: z.boolean().optional(),
   ignoreWhitespace: z.boolean().optional(),
   highlight: z.boolean().optional(),
+  chunkedManifest: z.boolean().optional(),
 });
 // Unsubscribe is fire-and-forget; release has no correlated response.
 export const DiffUnsubscribeRequestSchema = z.object({
@@ -3275,6 +3290,7 @@ export const CheckoutCommitFileDiffRequestSchema = z.object({
   cwd: z.string(),
   sha: z.string(),
   path: z.string(),
+  renameHint: z.boolean().optional(),
   requestId: z.string(),
 });
 
@@ -3709,9 +3725,30 @@ const FileExplorerFileSchema = z.object({
   revision: z.string().optional(),
 });
 
+const FileExplorerSortSchema = z.object({
+  by: z.enum(["name", "modified", "size"]),
+  locale: z.string().min(1).max(85).optional(),
+});
+
+export type FileExplorerSort = z.infer<typeof FileExplorerSortSchema>;
+
+const FileExplorerPageCursorSchema = FileExplorerEntrySchema.omit({ path: true });
+const FileExplorerDirectoryPageRequestSchema = z.object({
+  limit: z.number().int().min(1).max(1000),
+  after: FileExplorerPageCursorSchema.optional(),
+});
+
+export type FileExplorerPageCursor = z.infer<typeof FileExplorerPageCursorSchema>;
+export type FileExplorerDirectoryPageRequest = z.infer<
+  typeof FileExplorerDirectoryPageRequestSchema
+>;
+
 const FileExplorerDirectorySchema = z.object({
   path: z.string(),
   entries: z.array(FileExplorerEntrySchema),
+  sort: FileExplorerSortSchema.optional(),
+  hasHiddenEntries: z.boolean().optional(),
+  page: z.object({ next: FileExplorerPageCursorSchema.nullable() }).optional(),
 });
 
 export const FileExplorerRequestSchema = z.object({
@@ -3723,6 +3760,9 @@ export const FileExplorerRequestSchema = z.object({
   acceptBinary: z.boolean().optional(),
   maxBytes: z.number().int().positive().optional(),
   ifRevision: z.string().optional(),
+  probeOnly: z.boolean().optional(),
+  sort: FileExplorerSortSchema.optional(),
+  page: FileExplorerDirectoryPageRequestSchema.optional(),
 });
 
 export const FileVersionSchema = z.discriminatedUnion("status", [
@@ -5016,6 +5056,7 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain wire field.
         projectedSubagentTimeline: z.boolean().optional(),
         wholeTurnTimeline: z.boolean().optional(),
+        timelinePromptPages: z.boolean().optional(),
         // COMPAT(providerSubagentNesting): added in v0.7, remove gate after 2027-03-04.
         providerSubagentNesting: z.boolean().optional(),
         // COMPAT(workspacePinning): added in v0.1.107, remove gate after 2027-01-12.
@@ -6213,6 +6254,7 @@ export const AgentTimelineListPromptsResponseMessageSchema = z.object({
         preview: z.string(),
       }),
     ),
+    more: z.boolean().optional(),
     error: z.string().nullable(),
   }),
 });

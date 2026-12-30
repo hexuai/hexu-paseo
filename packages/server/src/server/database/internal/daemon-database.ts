@@ -109,32 +109,58 @@ export function openDaemonDatabase(input: {
     connection = new sqlite.DatabaseSync(input.path, { timeout: BUSY_TIMEOUT_MS });
     assertSupported(connection);
     // SQLite's built-in LOWER() folds ASCII only; Windows cwd queries need JS Unicode lowercasing.
-    connection.function("unicode_lower", { deterministic: true }, (value) =>
-      typeof value === "string" ? value.toLowerCase() : value,
-    );
-    assertCompatibleSchema({ connection, path: input.path, modules: input.modules });
+    // Porffor's node:sqlite shim does not implement DatabaseSync.prototype.function.
+    if (typeof connection.function === "function") {
+      connection.function("unicode_lower", { deterministic: true }, (value) =>
+        typeof value === "string" ? value.toLowerCase() : value,
+      );
+    }
+    const schemaStatus = assertCompatibleSchema({
+      connection,
+      path: input.path,
+      modules: input.modules,
+    });
+    assertUniqueModuleNames(input.modules);
     // The file holds every prompt and reply. Tighten existing files before WAL mode creates
     // sidecars that inherit the database file's mode, and again after migration creates them.
     if (isFile) ensurePrivateDatabaseFiles(input.path);
-    if (isEmptyDatabase(connection)) {
+    // Set synchronous = NORMAL before auto_vacuum/WAL setup so fresh DB init avoids FULL-mode
+    // rollback-journal fsyncs before WAL takes over.
+    connection.exec("PRAGMA synchronous = NORMAL");
+    if (!schemaStatus.hasVersionsTable && isEmptyDatabase(connection)) {
       connection.exec("PRAGMA auto_vacuum = INCREMENTAL");
     }
     const journalMode = enableWalMode(connection);
     connection.exec(
       [
-        "PRAGMA synchronous = NORMAL",
         "PRAGMA checkpoint_fullfsync = ON",
         "PRAGMA foreign_keys = ON",
-        "PRAGMA temp_store = MEMORY",
+        // Index migrations can sort the entire catalog. Let those sorts spill to disk.
+        schemaStatus.upToDate ? "PRAGMA temp_store = MEMORY" : "PRAGMA temp_store = FILE",
+        "PRAGMA cache_size = -65536",
         `PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES}`,
       ].join(";"),
     );
     const database = new SqliteDaemonDatabase(connection, input.logger);
-    migrate({ database, file: input.path, modules: input.modules });
+    if (!schemaStatus.upToDate) {
+      migrate({ database, file: input.path, modules: input.modules });
+      connection.exec("PRAGMA temp_store = MEMORY");
+    }
+    if (isFile) {
+      try {
+        connection.exec("PRAGMA mmap_size = 268435456");
+      } catch {
+        // Memory-mapped I/O is optional and may be unsupported on some builds or filesystems.
+      }
+    }
     if (isFile) ensurePrivateDatabaseFiles(input.path);
     if (isFile) {
       if (journalMode === "wal") {
-        database.checkpointOffThread(input.path);
+        // Porffor native binaries cannot spawn eval Worker threads; stay on SQLite's on-thread
+        // autocheckpoint without triggering a failing worker spawn and warning.
+        if (process.versions.v8 !== "0.0.0") {
+          database.checkpointOffThread(input.path);
+        }
       } else {
         input.logger.warn(
           { journalMode },
@@ -177,6 +203,14 @@ function enableWalMode(connection: DatabaseSync): string {
   return row?.journal_mode?.toLowerCase() ?? "";
 }
 
+function assertUniqueModuleNames(modules: readonly SchemaModule[]): void {
+  const names = new Set<string>();
+  for (const module of modules) {
+    if (names.has(module.name)) throw new Error(`Schema module '${module.name}' is listed twice`);
+    names.add(module.name);
+  }
+}
+
 /**
  * Checks `schema_versions` using read-only queries before running mutating PRAGMAs so an older
  * daemon never alters page 1 or creates WAL sidecars on a newer database.
@@ -185,14 +219,17 @@ function assertCompatibleSchema(input: {
   connection: DatabaseSync;
   path: string;
   modules: readonly SchemaModule[];
-}): void {
-  const hasVersionsTable = input.connection
-    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions'")
-    .get();
-  if (!hasVersionsTable) return;
+}): { hasVersionsTable: boolean; upToDate: boolean } {
+  const hasVersionsTable = Boolean(
+    input.connection
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions'")
+      .get(),
+  );
+  if (!hasVersionsTable) return { hasVersionsTable: false, upToDate: false };
   const statement = input.connection.prepare(
     "SELECT version, min_reader_version FROM schema_versions WHERE module = ?",
   );
+  let upToDate = true;
   for (const module of input.modules) {
     const stored = statement.get(module.name) as StoredVersion | undefined;
     if (stored && stored.min_reader_version > module.migrations.length) {
@@ -203,7 +240,11 @@ function assertCompatibleSchema(input: {
         module.migrations.length,
       );
     }
+    if ((stored?.version ?? 0) < module.migrations.length) {
+      upToDate = false;
+    }
   }
+  return { hasVersionsTable: true, upToDate };
 }
 
 function loadSqlite(): typeof import("node:sqlite") {
@@ -211,7 +252,7 @@ function loadSqlite(): typeof import("node:sqlite") {
   // CLI commands import this package without opening a database.
   // Node before 20.16 has no getBuiltinModule; the engines field does not stop a global install.
   const sqlite =
-    typeof process.getBuiltinModule === "function"
+    process.versions.v8 === "0.0.0" || typeof process.getBuiltinModule === "function"
       ? process.getBuiltinModule("node:sqlite")
       : undefined;
   if (!sqlite) {
@@ -237,10 +278,7 @@ function migrate(input: {
       "CREATE TABLE IF NOT EXISTS schema_versions (" +
         "module TEXT PRIMARY KEY, version INTEGER NOT NULL, min_reader_version INTEGER NOT NULL)",
     );
-    const names = new Set<string>();
     for (const module of input.modules) {
-      if (names.has(module.name)) throw new Error(`Schema module '${module.name}' is listed twice`);
-      names.add(module.name);
       migrateModule({ sql, file: input.file, module });
     }
   });
@@ -398,7 +436,7 @@ export class SqliteDaemonDatabase implements DaemonDatabase {
   /** Runs `fn` with a handle that stops working, and closes its iterations, when `fn` returns. */
   private scoped<T>(fn: (sql: WriteSql) => T): T {
     let valid = true;
-    const iterations = new Set<OpenIteration>();
+    let iterations: Set<OpenIteration> | undefined;
     const assertValid = () => {
       if (!valid) throw new Error("A database handle was used after its transaction ended");
     };
@@ -424,6 +462,7 @@ export class SqliteDaemonDatabase implements DaemonDatabase {
       iterate: <R>(sql: string, ...params: SqlValue[]) => {
         assertValid();
         const { statement, cached } = this.prepareStatement({ sql, params });
+        iterations ??= new Set<OpenIteration>();
         return this.iterate<R>({
           sql,
           prepared: statement,
@@ -452,7 +491,9 @@ export class SqliteDaemonDatabase implements DaemonDatabase {
       return result;
     } finally {
       valid = false;
-      for (const iteration of iterations) iteration.close();
+      if (iterations) {
+        for (const iteration of iterations) iteration.close();
+      }
     }
   }
 

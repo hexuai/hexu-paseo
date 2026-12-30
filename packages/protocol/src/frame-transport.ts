@@ -1,4 +1,8 @@
-import { HOST_ROUTE_OPCODE, decodeHostRouteFrame } from "./binary-frames/host-route.js";
+import {
+  HOST_ROUTE_OPCODE,
+  MAX_HOST_ROUTE_ID_BYTES,
+  MAX_ROUTED_PAYLOAD_BYTES,
+} from "./binary-frames/host-route.js";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "./websocket-message-limit.js";
 
 export type TransportFrame = string | Uint8Array;
@@ -24,6 +28,11 @@ const FLAG_START = 1;
 const FLAG_END = 2;
 const FLAG_ENCODED = 4;
 const VALID_FLAGS_MASK = FLAG_START | FLAG_END | FLAG_ENCODED;
+
+const textEncoder = new TextEncoder();
+const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const nodeBuffer =
+  typeof Buffer === "function" && typeof Buffer.byteLength === "function" ? Buffer : undefined;
 
 /**
  * Deterministic codec selection: picks the first server-advertised codec ID
@@ -74,7 +83,11 @@ export class FrameTransport {
       supportsConcurrentWrites?: boolean;
       minCompressBytes?: number;
       maxMessageBytes?: number;
-      send: (frame: TransportFrame, waitForDrain: boolean) => void | Promise<void>;
+      send: (
+        frame: TransportFrame,
+        waitForDrain: boolean,
+        frameBytes?: number,
+      ) => void | Promise<void>;
       deliver: (frame: TransportFrame) => void;
       onActivity?: () => void;
       onFailure?: (error: unknown) => void;
@@ -113,11 +126,10 @@ export class FrameTransport {
       if (canChunk && byteLength > this.io.frameBytes) {
         needsBarrier = true;
         const bytes =
-          rawBytes ??
-          (typeof rawFrame === "string" ? new TextEncoder().encode(rawFrame) : rawFrame);
+          rawBytes ?? (typeof rawFrame === "string" ? textEncoder.encode(rawFrame) : rawFrame);
         return this.sendChunks(bytes, typeof rawFrame === "string", false);
       }
-      return this.io.send(rawFrame, options.waitForDrain === true);
+      return this.io.send(rawFrame, options.waitForDrain === true, byteLength);
     };
 
     const dispatchEncoded = (
@@ -131,9 +143,12 @@ export class FrameTransport {
       }
       if (HEADER + encoded.byteLength <= this.io.frameBytes || !canChunk) {
         const wire = new Uint8Array(HEADER + encoded.byteLength);
-        wire.set([OPCODE, VERSION, isText ? 0 : 1, FLAG_START | FLAG_END | FLAG_ENCODED]);
+        wire[0] = OPCODE;
+        wire[1] = VERSION;
+        wire[2] = isText ? 0 : 1;
+        wire[3] = FLAG_START | FLAG_END | FLAG_ENCODED;
         wire.set(encoded, HEADER);
-        return this.io.send(wire, options.waitForDrain === true);
+        return this.io.send(wire, options.waitForDrain === true, wire.byteLength);
       }
       needsBarrier = true;
       return this.sendChunks(encoded, isText, true);
@@ -154,7 +169,7 @@ export class FrameTransport {
         });
       }
       const isText = typeof frame === "string";
-      const rawBytes = isText ? new TextEncoder().encode(frame) : frame;
+      const rawBytes = isText ? textEncoder.encode(frame) : frame;
       const encodedOrPromise = codec.encode(rawBytes);
       if (isPromiseLike(encodedOrPromise)) {
         needsBarrier = true;
@@ -224,16 +239,16 @@ export class FrameTransport {
   private sendChunks(bytes: Uint8Array, text: boolean, encoded: boolean): Promise<void> {
     const capacity = this.io.frameBytes - HEADER;
     const encodedBit = encoded ? FLAG_ENCODED : 0;
+    const kindByte = text ? 0 : 1;
     const writeChunk = (offset: number) => {
       if (this.closed) throw new Error("Transport closed");
       const end = Math.min(bytes.byteLength, offset + capacity);
       const wire = new Uint8Array(HEADER + end - offset);
-      wire.set([
-        OPCODE,
-        VERSION,
-        text ? 0 : 1,
-        (offset === 0 ? FLAG_START : 0) | (end === bytes.byteLength ? FLAG_END : 0) | encodedBit,
-      ]);
+      wire[0] = OPCODE;
+      wire[1] = VERSION;
+      wire[2] = kindByte;
+      wire[3] =
+        (offset === 0 ? FLAG_START : 0) | (end === bytes.byteLength ? FLAG_END : 0) | encodedBit;
       wire.set(bytes.subarray(offset, end), HEADER);
       return this.io.send(wire, true);
     };
@@ -247,6 +262,24 @@ export class FrameTransport {
 
   receive(frame: TransportFrame): void | Promise<void> {
     if (this.closed) return;
+    // Fast path for unchunked, uncompressed frames: avoid AssembledFrame allocation and
+    // dead O(L) frameByteLength() scan when wireBytes is not needed for inbound queueing.
+    if (typeof frame === "string" || frame[0] !== OPCODE) {
+      if (this.assembly !== undefined) {
+        this.close();
+        throw this.toProtocolError(new Error("Interrupted chunked message"));
+      }
+      this.io.onActivity?.();
+      if (this.receiveQueue === undefined) {
+        this.io.deliver(frame);
+        return;
+      }
+      return this.enqueueInbound(frameByteLength(frame), async () => {
+        if (this.closed) return;
+        this.io.deliver(frame);
+      });
+    }
+
     let assembled: AssembledFrame | undefined;
     try {
       assembled = this.assemble(frame);
@@ -360,7 +393,7 @@ export class FrameTransport {
     if (decoded.byteLength > this.maxMessageBytes) {
       throw new Error(`Decoded frame exceeded max size (${this.maxMessageBytes} bytes)`);
     }
-    return kind === 0 ? new TextDecoder("utf-8", { fatal: true }).decode(decoded) : decoded;
+    return kind === 0 ? fatalUtf8Decoder.decode(decoded) : decoded;
   }
 
   private toProtocolError(error: unknown): FrameTransportProtocolError {
@@ -402,13 +435,15 @@ export class FrameTransport {
     if ((!encoded || !(start && end)) && !this.enabled) {
       throw new Error("Invalid chunk header");
     }
-    if (start === !!this.assembly) throw new Error("Invalid chunk sequence");
+    if (start === (this.assembly !== undefined)) throw new Error("Invalid chunk sequence");
     return { kind, start, end, encoded };
   }
 
   private appendAssemblyChunk(payload: Uint8Array): void {
     this.size += payload.byteLength;
     if (this.size > this.maxMessageBytes) throw new Error("Logical message too large");
+    // One growing buffer bounds retained memory: a chunk list would keep an object and the
+    // whole wire frame alive per chunk, which a peer can inflate with one-byte chunks.
     if (this.assembly!.byteLength < this.size) {
       const capacity = Math.min(
         this.maxMessageBytes,
@@ -421,11 +456,7 @@ export class FrameTransport {
     this.assembly!.set(payload, this.size - payload.byteLength);
   }
 
-  private assemble(frame: TransportFrame): AssembledFrame | undefined {
-    if (typeof frame === "string" || frame[0] !== OPCODE) {
-      if (this.assembly) throw new Error("Interrupted chunked message");
-      return { encoded: false, frame, wireBytes: frameByteLength(frame) };
-    }
+  private assemble(frame: Uint8Array): AssembledFrame | undefined {
     const { kind, start, end, encoded } = this.parseEnvelopeHeader(frame);
     const payload = frame.subarray(HEADER);
 
@@ -457,7 +488,7 @@ export class FrameTransport {
       return { encoded: true, kind: assembledKind, data: data.slice(), wireBytes: data.byteLength };
     }
     const decodedFrame: TransportFrame =
-      assembledKind === 0 ? new TextDecoder("utf-8", { fatal: true }).decode(data) : data.slice();
+      assembledKind === 0 ? fatalUtf8Decoder.decode(data) : data.slice();
     return { encoded: false, frame: decodedFrame, wireBytes: data.byteLength };
   }
 
@@ -479,14 +510,18 @@ export class FrameTransport {
 
 /** A routed host frame whose enclosed frame its origin transport already compressed. */
 function routesEncodedFrame(frame: TransportFrame): boolean {
-  if (typeof frame === "string" || frame[0] !== HOST_ROUTE_OPCODE) return false;
-  const enclosed = decodeHostRouteFrame(frame)?.payload;
+  if (typeof frame === "string" || frame.byteLength < 3 || frame[0] !== HOST_ROUTE_OPCODE) {
+    return false;
+  }
+  const routeIdLength = (frame[1]! << 8) | frame[2]!;
+  if (routeIdLength === 0 || routeIdLength > MAX_HOST_ROUTE_ID_BYTES) return false;
+  const payloadOffset = 3 + routeIdLength;
+  const payloadLength = frame.byteLength - payloadOffset;
+  if (payloadLength <= HEADER || payloadLength > MAX_ROUTED_PAYLOAD_BYTES) return false;
   return (
-    enclosed !== undefined &&
-    enclosed.byteLength > HEADER &&
-    enclosed[0] === OPCODE &&
-    enclosed[1] === VERSION &&
-    (enclosed[3]! & FLAG_ENCODED) !== 0
+    frame[payloadOffset] === OPCODE &&
+    frame[payloadOffset + 1] === VERSION &&
+    (frame[payloadOffset + 3]! & FLAG_ENCODED) !== 0
   );
 }
 
@@ -501,6 +536,7 @@ function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
 
 function frameByteLength(frame: TransportFrame): number {
   if (typeof frame !== "string") return frame.byteLength;
+  if (nodeBuffer !== undefined) return nodeBuffer.byteLength(frame, "utf8");
   let bytes = 0;
   for (let index = 0; index < frame.length; index++) {
     const code = frame.charCodeAt(index);

@@ -29,22 +29,30 @@ const runtime: AtomicFileRuntime = {
 
 async function writeHandlePayload(
   handle: AtomicFileHandle,
-  data: string | NodeJS.ArrayBufferView,
+  data: string | NodeJS.ArrayBufferView | Iterable<string>,
 ): Promise<void> {
   if (typeof data === "string") {
     await handle.writeFile(data, "utf8");
     return;
   }
-  const bytes =
-    data instanceof Uint8Array
-      ? data
-      : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  await handle.writeFile(bytes);
+  if (ArrayBuffer.isView(data)) {
+    const bytes =
+      data instanceof Uint8Array
+        ? data
+        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    await handle.writeFile(bytes);
+    return;
+  }
+  for (const chunk of data) {
+    if (chunk.length > 0) {
+      await handle.writeFile(chunk, "utf8");
+    }
+  }
 }
 
 export async function writeFileAtomic(
   filePath: string,
-  data: string | NodeJS.ArrayBufferView,
+  data: string | NodeJS.ArrayBufferView | Iterable<string>,
   operations: Partial<AtomicFileRuntime> = runtime,
 ): Promise<void> {
   const resolved: AtomicFileRuntime =
@@ -127,4 +135,27 @@ export async function writeJsonFileAtomic(
   operations: Partial<AtomicFileRuntime> = runtime,
 ): Promise<void> {
   await writeFileAtomic(filePath, JSON.stringify(value, null, 2), operations);
+}
+
+const JSON_ARRAY_FLUSH_THRESHOLD = 2 * 1024 * 1024;
+
+/** Writes a JSON array without constructing a string the size of the registry. */
+export async function writeJsonArrayFileAtomic(
+  filePath: string,
+  records: readonly unknown[],
+): Promise<void> {
+  function* chunks(): Iterable<string> {
+    let buffered = "[";
+    for (let i = 0; i < records.length; i++) {
+      const record = JSON.stringify(records[i]) ?? "null";
+      buffered += i === 0 ? `\n  ${record}` : `,\n  ${record}`;
+      if (buffered.length >= JSON_ARRAY_FLUSH_THRESHOLD) {
+        yield buffered;
+        buffered = "";
+      }
+    }
+    yield buffered + (records.length ? "\n]" : "]");
+  }
+
+  await writeFileAtomic(filePath, chunks());
 }

@@ -19,9 +19,15 @@ import type {
   ProviderTimelineItem,
   ProviderToolCallDetail,
 } from "./provider.js";
-import { createAcpProviderConnection } from "./acp-internal/connection.js";
-
 export { parseMcpToolName } from "@getpaseo/protocol/mcp-tool-name";
+
+type AcpConnectionModule = typeof import("./acp-internal/connection.js");
+let acpConnectionModulePromise: Promise<AcpConnectionModule> | null = null;
+
+function loadAcpConnectionModule(): Promise<AcpConnectionModule> {
+  acpConnectionModulePromise ??= import("./acp-internal/connection.js");
+  return acpConnectionModulePromise;
+}
 
 interface RunAcpProviderBaseOptions {
   id: string;
@@ -230,6 +236,8 @@ export interface AcpSessionObserverContext extends AcpContext {
   wrap?: readonly [string, ...string[]];
   /** "replay" only when an existing native session was loaded; otherwise "skip". */
   history: "replay" | "skip";
+  /** The agent went on working while Paseo was gone, so what it has under way has not ended. */
+  stillRunning?: boolean;
   /**
    * Publishes an event. A `session.opened` beneath a session that is closed or did not advertise
    * `session.subsession` is dropped and logged, and closing a session closes its open descendants,
@@ -366,7 +374,8 @@ export function runAcpProvider(options: RunAcpProviderOptions): ProviderRegistra
         }),
     // Each command-based session spawns its own process, so it can run behind that session's wrap.
     ...(hasCommand ? { launchWrap: true } : {}),
-    connect(request) {
+    async connect(request) {
+      const { createAcpProviderConnection } = await loadAcpConnectionModule();
       return createAcpProviderConnection(options, request);
     },
   };

@@ -15,6 +15,21 @@ const DAY_MS = 24 * HOUR_MS;
 /** Past a week the elapsed count stops meaning anything; the date itself is more use. */
 const ABSOLUTE_AFTER_MS = 7 * DAY_MS;
 
+const EN_US_SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
 /**
  * How long ago something was, before it's worded. The prose and compact formatters share this so
  * their thresholds can't drift apart; they differ only in how much room they have to say it.
@@ -53,7 +68,8 @@ function describeAge(date: Date, now: Date): Age {
     return { kind: "elapsed", value: `${Math.floor(elapsedMs / DAY_MS)}d`, resolution: "day" };
   }
 
-  const month = getShortMonthFormatter().format(date);
+  const month =
+    EN_US_SHORT_MONTHS[date.getMonth()] ?? date.toLocaleDateString("en-US", { month: "short" });
   return { kind: "date", value: `${month} ${date.getDate()}`, resolution: "static" };
 }
 
@@ -119,12 +135,6 @@ function getTimeFormatter(): Intl.DateTimeFormat {
     hourCycle: resolved.hourCycle,
   });
   return cachedTimeFormatter;
-}
-
-let cachedShortMonthFormatter: Intl.DateTimeFormat | null = null;
-function getShortMonthFormatter(): Intl.DateTimeFormat {
-  cachedShortMonthFormatter ??= new Intl.DateTimeFormat("en-US", { month: "short" });
-  return cachedShortMonthFormatter;
 }
 
 let cachedWeekdayFormatter: Intl.DateTimeFormat | null = null;

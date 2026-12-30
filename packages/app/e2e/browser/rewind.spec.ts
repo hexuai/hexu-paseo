@@ -336,6 +336,7 @@ test.describe("Rewind sheet", () => {
     });
 
     try {
+      // A prompt sent into a running mock turn is never acknowledged, so it cannot be rewound.
       await session.client.waitForFinish(session.agentId);
       await openAgentRoute(page, session);
       await expectComposerVisible(page);

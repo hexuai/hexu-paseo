@@ -1,11 +1,21 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { workspaceLabelKey } from "@getpaseo/protocol/workspace-labels";
 import { promises as fs } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 
 import type { Logger } from "pino";
 import { z } from "zod";
 
-import { writeJsonFileAtomic } from "./atomic-file.js";
-import { readRegistryRecordsFile } from "./workspace-registry-storage.js";
+import { writeJsonArrayFileAtomic } from "./atomic-file.js";
+import { readJsonRecordArray } from "./json-record-array.js";
+import type { DaemonDatabase } from "./database/index.js";
+import {
+  existsLegacyWorkspaceRegistry,
+  loadWorkspaceRecords,
+  readRegistryRecordsFile,
+  SqliteWorkspaceRegistryStorage,
+  WorkspaceRegistryStorageError,
+} from "./workspace-registry-storage.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { areEquivalentPaths } from "../utils/path.js";
 import {
@@ -137,6 +147,249 @@ export const PersistedWorkspaceRecordSchema = z.object({
 export type PersistedProjectRecord = z.infer<typeof PersistedProjectRecordSchema>;
 export type PersistedWorkspaceRecord = z.infer<typeof PersistedWorkspaceRecordSchema>;
 
+const INVALID_RECORD = Symbol("invalid-record");
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateNullableOptionalString(value: unknown): string | null | typeof INVALID_RECORD {
+  if (value === undefined || value === null) return null;
+  return typeof value === "string" ? value : INVALID_RECORD;
+}
+
+function validateMetadataRecord(value: unknown): Record<string, JsonValue> | typeof INVALID_RECORD {
+  if (!isPlainRecord(value)) return INVALID_RECORD;
+  const keys = Object.keys(value);
+  const out: Record<string, JsonValue> = {};
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    if (key === "__proto__") return INVALID_RECORD;
+    out[key] = value[key] as JsonValue;
+  }
+  return out;
+}
+
+function validateUntrustedSource(value: unknown): UntrustedWorkspaceSource | typeof INVALID_RECORD {
+  if (!isPlainRecord(value)) return INVALID_RECORD;
+  const { kind, forge, number, headRepository } = value;
+  if (
+    kind !== "change_request" ||
+    typeof forge !== "string" ||
+    typeof number !== "number" ||
+    !Number.isSafeInteger(number) ||
+    number <= 0 ||
+    typeof headRepository !== "string"
+  ) {
+    return INVALID_RECORD;
+  }
+  return { kind, forge, number, headRepository };
+}
+
+function parsePersistedProjectRecordFast(
+  value: unknown,
+): PersistedProjectRecord | typeof INVALID_RECORD {
+  if (!isPlainRecord(value)) return INVALID_RECORD;
+  const { projectId, rootPath, kind, displayName, createdAt, updatedAt, archivedAt } = value;
+  if (
+    typeof projectId !== "string" ||
+    typeof rootPath !== "string" ||
+    (kind !== "git" && kind !== "non_git") ||
+    typeof displayName !== "string" ||
+    typeof createdAt !== "string" ||
+    typeof updatedAt !== "string" ||
+    (archivedAt !== null && typeof archivedAt !== "string")
+  ) {
+    return INVALID_RECORD;
+  }
+  const projectKey = validateNullableOptionalString(value.projectKey);
+  if (projectKey === INVALID_RECORD) return INVALID_RECORD;
+  const customName = validateNullableOptionalString(value.customName);
+  if (customName === INVALID_RECORD) return INVALID_RECORD;
+  const customIconRevision = validateNullableOptionalString(value.customIconRevision);
+  if (customIconRevision === INVALID_RECORD) return INVALID_RECORD;
+
+  return {
+    projectId,
+    rootPath,
+    kind,
+    displayName,
+    projectKey,
+    customName,
+    customIconRevision,
+    createdAt,
+    updatedAt,
+    archivedAt,
+  };
+}
+
+export function parsePersistedProjectRecord(value: unknown): PersistedProjectRecord {
+  const parsed = parsePersistedProjectRecordFast(value);
+  return parsed === INVALID_RECORD ? PersistedProjectRecordSchema.parse(value) : parsed;
+}
+
+function validateOptionalBooleanDefault(value: unknown): boolean | typeof INVALID_RECORD {
+  if (value === undefined) return false;
+  return typeof value === "boolean" ? value : INVALID_RECORD;
+}
+
+function validateStringArray(value: unknown): string[] | typeof INVALID_RECORD {
+  if (!Array.isArray(value)) return INVALID_RECORD;
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const entry = value[i];
+    if (typeof entry !== "string") return INVALID_RECORD;
+    out.push(entry);
+  }
+  return out;
+}
+
+function assignWorkspaceOptionalFields(
+  out: PersistedWorkspaceRecord,
+  value: Record<string, unknown>,
+): boolean {
+  const { parentWorkspaceId, head, worktreeManagerPluginId, labels, untrustedSource } = value;
+  if (parentWorkspaceId !== undefined) {
+    if (typeof parentWorkspaceId !== "string") return false;
+    out.parentWorkspaceId = parentWorkspaceId;
+  } else if ("parentWorkspaceId" in value) {
+    out.parentWorkspaceId = undefined;
+  }
+  if (head !== undefined) {
+    if (typeof head !== "string") return false;
+    out.head = head;
+  } else if ("head" in value) {
+    out.head = undefined;
+  }
+  if (worktreeManagerPluginId !== undefined) {
+    if (typeof worktreeManagerPluginId !== "string" || worktreeManagerPluginId.length === 0) {
+      return false;
+    }
+    out.worktreeManagerPluginId = worktreeManagerPluginId;
+  } else if ("worktreeManagerPluginId" in value) {
+    out.worktreeManagerPluginId = undefined;
+  }
+  if (labels !== undefined) {
+    const validatedLabels = validateStringArray(labels);
+    if (validatedLabels === INVALID_RECORD) return false;
+    out.labels = validatedLabels;
+  } else if ("labels" in value) {
+    out.labels = undefined;
+  }
+  if (untrustedSource !== undefined) {
+    const validatedSource = validateUntrustedSource(untrustedSource);
+    if (validatedSource === INVALID_RECORD) return false;
+    out.untrustedSource = validatedSource;
+  } else if ("untrustedSource" in value) {
+    out.untrustedSource = undefined;
+  }
+  return true;
+}
+
+function isWorkspaceKind(value: unknown): value is PersistedWorkspaceKind {
+  return value === "local_checkout" || value === "worktree" || value === "directory";
+}
+
+function parseWorkspaceNullableDefaults(value: Record<string, unknown>) {
+  const title = validateNullableOptionalString(value.title);
+  const branch = validateNullableOptionalString(value.branch);
+  const worktreeRoot = validateNullableOptionalString(value.worktreeRoot);
+  const baseBranch = validateNullableOptionalString(value.baseBranch);
+  const mainRepoRoot = validateNullableOptionalString(value.mainRepoRoot);
+  const autoArchivedChangeRequestUrl = validateNullableOptionalString(
+    value.autoArchivedChangeRequestUrl,
+  );
+  const pinnedAt = validateNullableOptionalString(value.pinnedAt);
+  if (
+    title === INVALID_RECORD ||
+    branch === INVALID_RECORD ||
+    worktreeRoot === INVALID_RECORD ||
+    baseBranch === INVALID_RECORD ||
+    mainRepoRoot === INVALID_RECORD ||
+    autoArchivedChangeRequestUrl === INVALID_RECORD ||
+    pinnedAt === INVALID_RECORD
+  ) {
+    return INVALID_RECORD;
+  }
+  return {
+    title,
+    branch,
+    worktreeRoot,
+    baseBranch,
+    mainRepoRoot,
+    autoArchivedChangeRequestUrl,
+    pinnedAt,
+  };
+}
+
+function parsePersistedWorkspaceRecordFast(
+  value: unknown,
+): PersistedWorkspaceRecord | typeof INVALID_RECORD {
+  if (!isPlainRecord(value)) return INVALID_RECORD;
+  const { workspaceId, projectId, cwd, kind, displayName, createdAt, updatedAt, archivedAt } =
+    value;
+  if (
+    typeof workspaceId !== "string" ||
+    (projectId !== null && typeof projectId !== "string") ||
+    typeof cwd !== "string" ||
+    !isWorkspaceKind(kind) ||
+    typeof displayName !== "string" ||
+    typeof createdAt !== "string" ||
+    typeof updatedAt !== "string" ||
+    (archivedAt !== null && typeof archivedAt !== "string")
+  ) {
+    return INVALID_RECORD;
+  }
+
+  const nullableFields = parseWorkspaceNullableDefaults(value);
+  const isPaseoOwnedWorktree = validateOptionalBooleanDefault(value.isPaseoOwnedWorktree);
+  const isPaseoOwnedDirectory = validateOptionalBooleanDefault(value.isPaseoOwnedDirectory);
+  const background = validateOptionalBooleanDefault(value.background);
+  const metadata = value.metadata === undefined ? {} : validateMetadataRecord(value.metadata);
+
+  if (
+    nullableFields === INVALID_RECORD ||
+    isPaseoOwnedWorktree === INVALID_RECORD ||
+    isPaseoOwnedDirectory === INVALID_RECORD ||
+    background === INVALID_RECORD ||
+    metadata === INVALID_RECORD
+  ) {
+    return INVALID_RECORD;
+  }
+
+  const out: PersistedWorkspaceRecord = {
+    workspaceId,
+    projectId,
+    cwd,
+    kind,
+    displayName,
+    ...nullableFields,
+    isPaseoOwnedWorktree,
+    isPaseoOwnedDirectory,
+    createdAt,
+    updatedAt,
+    archivedAt,
+    metadata,
+    background,
+  };
+
+  return assignWorkspaceOptionalFields(out, value) ? out : INVALID_RECORD;
+}
+
+export function parsePersistedWorkspaceRecord(value: unknown): PersistedWorkspaceRecord {
+  const parsed = parsePersistedWorkspaceRecordFast(value);
+  return parsed === INVALID_RECORD ? PersistedWorkspaceRecordSchema.parse(value) : parsed;
+}
+export type WorkspaceActivityRecord = Pick<
+  PersistedWorkspaceRecord,
+  "workspaceId" | "projectId" | "createdAt" | "updatedAt" | "background"
+>;
+
+export type WorkspaceObservationRecord = Pick<
+  PersistedWorkspaceRecord,
+  "workspaceId" | "projectId" | "cwd" | "kind" | "background"
+> & { pinned: boolean; observationActivityMs: number };
+
 export interface WorkspaceMutation {
   kind: "upsert" | "archive" | "remove";
   workspaceId: string;
@@ -250,6 +503,27 @@ export interface ProjectRegistry {
   subscribeToMutations?(listener: (mutation: ProjectMutation) => void | Promise<void>): () => void;
 }
 
+export async function resolveActiveProjectWorkspaces(
+  workspaces: readonly PersistedWorkspaceRecord[],
+  projects: Pick<ProjectRegistry, "get">,
+) {
+  const projectsById = new Map<string, PersistedProjectRecord | null>();
+  const active = new Map<
+    string,
+    { workspace: PersistedWorkspaceRecord; project: PersistedProjectRecord }
+  >();
+  for (const workspace of workspaces) {
+    if (workspace.archivedAt || workspace.projectId === null) continue;
+    let project = projectsById.get(workspace.projectId);
+    if (project === undefined) {
+      project = await projects.get(workspace.projectId);
+      projectsById.set(workspace.projectId, project);
+    }
+    if (project && !project.archivedAt) active.set(workspace.workspaceId, { workspace, project });
+  }
+  return active;
+}
+
 /**
  * Oldest first. Workspaces created at the same instant are ordered by ID, and one with no readable
  * creation time comes after every dated one.
@@ -276,6 +550,14 @@ export interface WorkspaceRegistry {
   /** Every record. Reads the whole history, so prefer a narrower query where one fits. */
   listAll(): Promise<PersistedWorkspaceRecord[]>;
   listActive(): Promise<PersistedWorkspaceRecord[]>;
+  hasVisibleWorkspaceForProject?(projectId: string): Promise<boolean>;
+  listActiveForProject?(projectId: string): Promise<PersistedWorkspaceRecord[]>;
+  listColdObservationRecords?(signal?: AbortSignal): Promise<WorkspaceObservationRecord[] | null>;
+  listColdProjectActivity?(
+    projectId: string,
+    pageLimit: number,
+  ): Promise<WorkspaceActivityRecord[] | null>;
+  listAtPath?(cwd: string): Promise<PersistedWorkspaceRecord[]>;
   countAll(): Promise<number>;
   /** Archived records, latest archive first, then by workspace ID. */
   listArchived(query: ArchivedWorkspaceQuery): Promise<ArchivedWorkspaceRecord[]>;
@@ -301,6 +583,7 @@ export interface WorkspaceRegistry {
   listUntrusted(): Promise<PersistedWorkspaceRecord[]>;
   get(workspaceId: string): Promise<PersistedWorkspaceRecord | null>;
   peekSync?(workspaceId: string): PersistedWorkspaceRecord | null | undefined;
+  getMany?(workspaceIds: readonly string[]): Promise<PersistedWorkspaceRecord[]>;
   /**
    * `listNearDirectories` with `oldestPerPlace`, for synchronous scope checks. Undefined before the
    * registry loads.
@@ -344,40 +627,71 @@ export interface WorkspaceRegistry {
   subscribeBeforePublish?(listener: (workspaceId: string) => void | Promise<void>): () => void;
 }
 
-class FileBackedRegistry<TRecord extends PersistedProjectRecord> {
+export async function listActiveWorkspacesForProject(
+  registry: Pick<WorkspaceRegistry, "listActive" | "listActiveForProject">,
+  projectId: string,
+): Promise<PersistedWorkspaceRecord[]> {
+  if (registry.listActiveForProject) return registry.listActiveForProject(projectId);
+  return (await registry.listActive()).filter((workspace) => workspace.projectId === projectId);
+}
+
+type RegistryRecord = PersistedProjectRecord | PersistedWorkspaceRecord;
+
+class FileBackedRegistry<TRecord extends RegistryRecord> {
   protected readonly filePath: string;
   protected readonly logger: Logger;
   private readonly schema: z.ZodType<TRecord, unknown>;
+  private readonly parseRecord: (value: unknown) => TRecord;
   private readonly getId: (record: TRecord) => string;
+  private readonly activeIds = new Set<string>();
   private loaded = false;
   private loading: Promise<void> | null = null;
   private readonly cache = new Map<string, TRecord>();
+  protected onRecordChange?: (previous: TRecord | undefined, next: TRecord | null) => void;
   private mutationQueue: Promise<void> = Promise.resolve();
+  private mutationsBlockedUntilRestart = false;
+  protected readonly storage: SqliteWorkspaceRegistryStorage<TRecord> | undefined;
   protected readonly writeRecords: (filePath: string, records: readonly TRecord[]) => Promise<void>;
 
   constructor(options: {
     filePath: string;
     logger: Logger;
     schema: z.ZodType<TRecord, unknown>;
+    parseRecord?: (value: unknown) => TRecord;
     getId: (record: TRecord) => string;
     component: string;
+    storage?: { database: DaemonDatabase; getPath: (record: TRecord) => string };
     writeRecords?: (filePath: string, records: readonly TRecord[]) => Promise<void>;
   }) {
     this.filePath = options.filePath;
     this.schema = options.schema;
+    this.parseRecord = options.parseRecord ?? ((value) => this.schema.parse(value));
     this.getId = options.getId;
     this.logger = options.logger.child({
       module: "workspace-registry",
       component: options.component,
     });
-    this.writeRecords = options.writeRecords ?? writeJsonFileAtomic;
+    this.writeRecords = options.writeRecords ?? writeJsonArrayFileAtomic;
+    if (options.storage) {
+      this.storage = new SqliteWorkspaceRegistryStorage(
+        options.storage.database,
+        options.storage.getPath,
+      );
+    }
   }
 
   async initialize(): Promise<void> {
+    if (this.coldStorage()) return;
     await this.load();
   }
 
   async existsOnDisk(): Promise<boolean> {
+    if (this.storage?.exists()) return true;
+    return this.existsFileOnDisk();
+  }
+
+  /** Whether the JSON records file the registry loads from, before SQLite holds them, exists. */
+  protected async existsFileOnDisk(): Promise<boolean> {
     try {
       await fs.access(this.filePath);
       return true;
@@ -391,36 +705,145 @@ class FileBackedRegistry<TRecord extends PersistedProjectRecord> {
     return Array.from(this.cache.values());
   }
 
+  async listActive(): Promise<TRecord[]> {
+    const storage = this.coldStorage();
+    if (storage) {
+      const records: TRecord[] = [];
+      storage.readRecords((record) => records.push(this.parseRecord(record)), true);
+      return records;
+    }
+    await this.load();
+    return Array.from(this.activeIds, (id) => this.cache.get(id)!);
+  }
+
+  async listActiveForProject(projectId: string): Promise<TRecord[]> {
+    if (!this.storage) {
+      return (await this.listActive()).filter((record) => record.projectId === projectId);
+    }
+    if (!this.coldStorage()) await this.load();
+    const records: TRecord[] = [];
+    const collect = (record: TRecord | undefined) => {
+      if (record && record.projectId === projectId && !record.archivedAt) records.push(record);
+    };
+    if (!this.loaded) {
+      this.storage.readActiveProject(projectId, (json) =>
+        collect(this.parseRecord(JSON.parse(json))),
+      );
+    } else if (this.shouldScanCachedProject(projectId)) {
+      for (const id of this.activeIds) collect(this.cache.get(id));
+    } else {
+      this.storage.readActiveProjectIds(projectId, (id) => collect(this.cache.get(id)));
+    }
+    return records;
+  }
+
+  private shouldScanCachedProject(projectId: string): boolean {
+    const offset = Math.floor(this.activeIds.size / 8);
+    return offset >= 64 && this.storage?.hasActiveProjectAtOffset(projectId, offset) === true;
+  }
+
+  async listColdObservationRecords(
+    signal?: AbortSignal,
+  ): Promise<WorkspaceObservationRecord[] | null> {
+    return this.coldStorage()?.readObservationRecords(signal) ?? null;
+  }
+
+  async listColdProjectActivity(
+    projectId: string,
+    pageLimit: number,
+  ): Promise<WorkspaceActivityRecord[] | null> {
+    const storage = this.coldStorage();
+    return storage?.hasActiveProjectAtOffset(projectId, pageLimit)
+      ? storage.readProjectActivity(projectId)
+      : null;
+  }
   async get(id: string): Promise<TRecord | null> {
+    const storage = this.coldStorage();
+    if (storage) return this.readStoredRecord(storage, id);
     await this.load();
     return this.cache.get(id) ?? null;
   }
 
+  peekSync(id: string): TRecord | null | undefined {
+    return this.loaded ? (this.cache.get(id) ?? null) : undefined;
+  }
+
+  protected peekAllCached(): TRecord[] | undefined {
+    return this.loaded ? Array.from(this.cache.values()) : undefined;
+  }
+
+  async getMany(ids: readonly string[]): Promise<TRecord[]> {
+    if (ids.length === 0) return [];
+    if (ids.length === 1) {
+      const record = await this.get(ids[0]!);
+      return record ? [record] : [];
+    }
+    const uniqueIds = [...new Set(ids)];
+    const storage = this.coldStorage();
+    const records: TRecord[] = [];
+    if (storage) {
+      const found = storage.readRecordsById(uniqueIds);
+      for (const id of uniqueIds) {
+        const record = found.get(id);
+        if (record !== undefined) records.push(this.parseRecord(record));
+      }
+      return records;
+    }
+    await this.load();
+    for (const id of uniqueIds) {
+      const record = this.cache.get(id);
+      if (record) records.push(record);
+    }
+    return records;
+  }
+
+  protected async readAtPath(
+    cwd: string,
+    getPath: (record: TRecord) => string,
+  ): Promise<TRecord[]> {
+    const target = resolvePath(cwd);
+    const storage = this.coldStorage();
+    if (storage) {
+      return storage.recordsAtPath(target).map((record) => this.parseRecord(record));
+    }
+    await this.load();
+    if (!this.storage)
+      return Array.from(this.cache.values()).filter((record) => getPath(record) === target);
+    const records: TRecord[] = [];
+    for (const id of this.storage.idsAtPath(target)) {
+      const record = this.cache.get(id);
+      if (record) records.push(record);
+    }
+    return records;
+  }
+
+  private coldStorage(): SqliteWorkspaceRegistryStorage<TRecord> | undefined {
+    if (!this.loaded && !this.loading && this.storage?.exists()) return this.storage;
+    return undefined;
+  }
+
+  private readStoredRecord(storage: SqliteWorkspaceRegistryStorage<TRecord>, id: string) {
+    const record = storage.readRecord(id);
+    return record === undefined ? null : this.parseRecord(record);
+  }
   async upsert(record: TRecord): Promise<void> {
-    const parsed = this.schema.parse(record);
-    await this.mutateCache((records) => {
-      records.set(this.getId(parsed), parsed);
-      return undefined;
-    });
+    const parsed = this.parseRecord(record);
+    await this.mutateRecord(this.getId(parsed), () => ({ next: parsed, result: undefined }));
   }
 
   async update(id: string, updater: (record: TRecord) => TRecord): Promise<TRecord | null> {
-    return this.mutateCache((records) => {
-      const existing = records.get(id);
-      if (!existing) return null;
-      const next = this.schema.parse(updater(existing));
-      records.set(id, next);
-      return next;
+    return this.mutateRecord(id, (existing) => {
+      if (!existing) return { next: null, result: null };
+      const next = this.parseRecord(updater(existing));
+      return { next, result: next };
     });
   }
 
   protected async archiveIfActive(id: string, archivedAt: string): Promise<TRecord | null> {
-    return this.mutateCache((records) => {
-      const existing = records.get(id);
-      if (!existing || existing.archivedAt) return null;
-      const next = this.schema.parse({ ...existing, updatedAt: archivedAt, archivedAt });
-      records.set(id, next);
-      return next;
+    return this.mutateRecord(id, (existing) => {
+      if (!existing || existing.archivedAt) return { next: existing, result: null };
+      const next = this.parseRecord({ ...existing, updatedAt: archivedAt, archivedAt });
+      return { next, result: next };
     });
   }
 
@@ -429,19 +852,88 @@ class FileBackedRegistry<TRecord extends PersistedProjectRecord> {
   }
 
   protected async removeIfPresent(id: string): Promise<TRecord | null> {
-    return this.mutateCache((records) => {
-      const existing = records.get(id);
-      if (!existing) return null;
-      records.delete(id);
-      return existing;
-    });
+    return this.mutateRecord(id, (existing) => ({ next: null, result: existing }));
   }
 
+  protected async mutateRecord<TResult>(
+    id: string,
+    updater: (existing: TRecord | null) => { next: TRecord | null; result: TResult },
+  ): Promise<TResult> {
+    return this.withMutation(async () => {
+      const coldStorage = this.loaded ? undefined : this.storage;
+      const existing = coldStorage
+        ? this.readStoredRecord(coldStorage, id)
+        : (this.cache.get(id) ?? null);
+      const { next, result } = updater(existing);
+      if (next === existing) return result;
+      if (this.storage) {
+        this.storage.writeRecords(next ? [[id, next]] : [], next ? [] : [id]);
+      } else {
+        const records: TRecord[] = [];
+        for (const [key, value] of this.cache) {
+          if (key !== id) records.push(value);
+          else if (next) records.push(next);
+        }
+        if (next && !existing) records.push(next);
+        await this.writeRecords(this.filePath, records);
+      }
+      if (!coldStorage && this.applyRecord(id, next)) this.rebuildActiveIndex();
+      return result;
+    }, true);
+  }
+
+  private applyRecord(id: string, next: TRecord | null): boolean {
+    const previous = this.cache.get(id);
+    const reactivated = Boolean(previous?.archivedAt && next && !next.archivedAt);
+    if (next) this.cache.set(id, next);
+    else this.cache.delete(id);
+    if (next && !next.archivedAt) this.activeIds.add(id);
+    else this.activeIds.delete(id);
+    this.onRecordChange?.(previous, next);
+    return reactivated;
+  }
+
+  /**
+   * The records on disk when the registry first loads. A missing file loads empty, but any
+   * other read, parse, or schema failure throws instead of loading empty, because the next
+   * write would replace what is on disk. A subclass whose file needs different handling
+   * (e.g. the legacy workspace migration) overrides this.
+   */
+  protected async readStoredRecords(): Promise<TRecord[]> {
+    let foundFile = false;
+    try {
+      const file = await fs.open(this.filePath, "r");
+      foundFile = true;
+      try {
+        const { size } = await file.stat();
+        if (size <= 64 * 1024 * 1024) {
+          return this.parseRecordArray(JSON.parse(await file.readFile("utf8")));
+        }
+        const records: TRecord[] = [];
+        await readJsonRecordArray(
+          file.createReadStream({ encoding: "utf8", autoClose: false }),
+          (raw) => {
+            records.push(this.parseRecord(raw));
+          },
+        );
+        return records;
+      } finally {
+        await file.close();
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" || foundFile) {
+        throw new WorkspaceRegistryStorageError(this.filePath, "unreadable", { cause: error });
+      }
+      return [];
+    }
+  }
   private async load(): Promise<void> {
     if (this.loaded) {
       return;
     }
-    // A failed load is retried by the next caller.
+    // A failed load is retried by the next caller. Concurrent callers share one load, so a
+    // second load cannot clear() the cache after a mutation has already committed.
     this.loading ??= this.loadFromDisk().finally(() => {
       this.loading = null;
     });
@@ -449,18 +941,85 @@ class FileBackedRegistry<TRecord extends PersistedProjectRecord> {
   }
 
   private async loadFromDisk(): Promise<void> {
-    // A missing file loads empty. Any other failure throws instead, because the next write would
-    // replace what is on disk.
-    const stored = await readRegistryRecordsFile(this.filePath, this.schema);
+    if (this.storage?.exists()) {
+      this.readPersistedRows(this.storage);
+      this.rebuildActiveIndex();
+      this.loaded = true;
+      return;
+    }
+    const foundSnapshot = this.storage !== undefined && (await this.existsFileOnDisk());
+    const records = await this.readStoredRecords();
     this.cache.clear();
-    for (const record of stored.found ? stored.records : []) {
+    for (const record of records) {
       this.cache.set(this.getId(record), record);
     }
+    if (foundSnapshot && this.storage && !this.storage.importSnapshot(this.cache)) {
+      this.readPersistedRows(this.storage);
+    }
+    this.rebuildActiveIndex();
     this.loaded = true;
   }
 
-  protected async mutateCache<TResult>(
-    updater: (records: Map<string, TRecord>) => TResult,
+  private parseRecordArray(parsedJson: unknown): TRecord[] {
+    if (!Array.isArray(parsedJson)) return z.array(this.schema).parse(parsedJson);
+    try {
+      return parsedJson.map((raw) => this.parseRecord(raw));
+    } catch {
+      return z.array(this.schema).parse(parsedJson);
+    }
+  }
+
+  private readPersistedRows(storage: SqliteWorkspaceRegistryStorage<TRecord>): void {
+    this.cache.clear();
+    storage.readRecords((raw) => {
+      const record = this.parseRecord(raw);
+      this.cache.set(this.getId(record), record);
+    });
+  }
+
+  protected async applyUpdates<TResult>(input: {
+    stage: (records: ReadonlyMap<string, TRecord>) => {
+      updates: readonly TRecord[];
+      result: TResult;
+      forcePersist: boolean;
+    };
+    beforeWorkspaceWrite: () => Promise<void>;
+    afterWorkspaceWrite: () => Promise<void>;
+    afterCommit: () => void;
+  }): Promise<TResult> {
+    return this.withMutation(async () => {
+      const { updates, result, forcePersist } = input.stage(this.cache);
+      if (updates.length === 0 && !forcePersist) return result;
+      const changed = new Map(updates.map((record) => [this.getId(record), record]));
+      await input.beforeWorkspaceWrite();
+      if (changed.size > 0) {
+        if (this.storage) this.storage.writeRecords(changed);
+        else {
+          const snapshot = new Map(this.cache);
+          for (const [id, record] of changed) snapshot.set(id, record);
+          await this.writeRecords(this.filePath, Array.from(snapshot.values()));
+        }
+      }
+      await input.afterWorkspaceWrite();
+      let reactivated = false;
+      for (const [id, record] of changed) {
+        if (this.applyRecord(id, record)) reactivated = true;
+      }
+      if (reactivated) this.rebuildActiveIndex();
+      input.afterCommit();
+      return result;
+    });
+  }
+
+  protected readCommittedRecords<TResult>(
+    read: (records: ReadonlyMap<string, TRecord>) => TResult,
+  ): Promise<TResult> {
+    return this.withMutation(async () => read(this.cache));
+  }
+
+  private async withMutation<TResult>(
+    mutate: () => Promise<TResult>,
+    allowColdStorage = false,
   ): Promise<TResult> {
     const previous = this.mutationQueue;
     let release!: () => void;
@@ -469,26 +1028,24 @@ class FileBackedRegistry<TRecord extends PersistedProjectRecord> {
     });
     await previous;
     try {
-      await this.load();
-      const staged = new Map(this.cache);
-      const result = updater(staged);
-      if (mapsEqual(this.cache, staged)) return result;
-      await this.writeRecords(this.filePath, Array.from(staged.values()));
-      this.cache.clear();
-      for (const [id, record] of staged) this.cache.set(id, record);
-      return result;
+      if (!allowColdStorage || !this.coldStorage()) await this.load();
+      if (this.mutationsBlockedUntilRestart) {
+        throw new Error("Workspace registry mutations are blocked until daemon restart");
+      }
+      return await mutate();
     } finally {
       release();
     }
   }
-}
 
-function mapsEqual<TKey, TValue>(left: Map<TKey, TValue>, right: Map<TKey, TValue>): boolean {
-  if (left.size !== right.size) return false;
-  for (const [key, value] of left) {
-    if (right.get(key) !== value) return false;
+  private rebuildActiveIndex(): void {
+    this.activeIds.clear();
+    for (const [id, record] of this.cache) if (!record.archivedAt) this.activeIds.add(id);
   }
-  return true;
+
+  protected freezeMutationsUntilRestart(): void {
+    this.mutationsBlockedUntilRestart = true;
+  }
 }
 
 export class FileBackedProjectRegistry
@@ -524,6 +1081,7 @@ export class FileBackedProjectRegistry
       filePath,
       logger,
       schema: PersistedProjectRecordSchema,
+      parseRecord: parsePersistedProjectRecord,
       getId: (record) => record.projectId,
       component: "projects",
       writeRecords: options?.writeRecords,
@@ -547,11 +1105,13 @@ export class FileBackedProjectRegistry
         .filter(
           (project) => !project.archivedAt && areEquivalentPaths(project.rootPath, input.rootPath),
         )
-        .sort(
-          (left, right) =>
-            Date.parse(left.createdAt) - Date.parse(right.createdAt) ||
-            left.projectId.localeCompare(right.projectId),
-        )[0];
+        .sort((left, right) => {
+          const timeDelta = Date.parse(left.createdAt) - Date.parse(right.createdAt);
+          if (timeDelta !== 0) return timeDelta;
+          if (left.projectId < right.projectId) return -1;
+          if (left.projectId > right.projectId) return 1;
+          return 0;
+        })[0];
       if (active) {
         if (active.kind === input.kind && active.projectKey === (input.projectKey ?? null))
           return active;
@@ -632,6 +1192,595 @@ export class FileBackedProjectRegistry
   }
 }
 
+export class FileBackedWorkspaceRegistry
+  extends FileBackedRegistry<PersistedWorkspaceRecord>
+  implements WorkspaceRegistry
+{
+  async hasPersistedState(): Promise<boolean> {
+    return this.existsOnDisk();
+  }
+
+  async countAll(): Promise<number> {
+    return (await this.listAll()).length;
+  }
+
+  async listArchived(query: ArchivedWorkspaceQuery): Promise<ArchivedWorkspaceRecord[]> {
+    const archived = (await this.listAll())
+      .filter((record): record is PersistedWorkspaceRecord & { archivedAt: string } => {
+        if (record.archivedAt === null) return false;
+        if (query.background !== undefined && Boolean(record.background) !== query.background) {
+          return false;
+        }
+        if (query.workspaceId !== undefined && record.workspaceId !== query.workspaceId) {
+          return false;
+        }
+        return true;
+      })
+      .sort((left, right) => {
+        if (left.archivedAt !== right.archivedAt) {
+          return left.archivedAt < right.archivedAt ? 1 : -1;
+        }
+        return left.workspaceId < right.workspaceId
+          ? -1
+          : left.workspaceId > right.workspaceId
+            ? 1
+            : 0;
+      });
+    const filtered = query.before
+      ? archived.filter(
+          (record) =>
+            record.archivedAt < query.before!.archivedAt ||
+            (record.archivedAt === query.before!.archivedAt &&
+              record.workspaceId > query.before!.workspaceId),
+        )
+      : archived;
+    return filtered.slice(0, query.limit);
+  }
+
+  async listByDirectories(directories: readonly string[]): Promise<PersistedWorkspaceRecord[]> {
+    if (directories.length === 0) return [];
+    const wanted = new Set(directories.map((dir) => resolvePath(dir)));
+    return (await this.listAll()).filter(
+      (record) =>
+        wanted.has(resolvePath(record.cwd)) ||
+        (record.worktreeRoot !== null && wanted.has(resolvePath(record.worktreeRoot))),
+    );
+  }
+
+  async listNearDirectories(
+    directories: readonly string[],
+    options?: { oldestPerPlace?: boolean },
+  ): Promise<PersistedWorkspaceRecord[]> {
+    if (directories.length === 0) return [];
+    const matched = (await this.listAll()).filter((record) =>
+      directories.some(
+        (dir) =>
+          areEquivalentPaths(record.cwd, dir) ||
+          (record.worktreeRoot !== null && areEquivalentPaths(record.worktreeRoot, dir)),
+      ),
+    );
+    if (!options?.oldestPerPlace) return matched;
+    const oldest = new Map<string, PersistedWorkspaceRecord>();
+    for (const record of matched.sort(compareWorkspaceAge)) {
+      const place = `${record.cwd}\0${record.worktreeRoot ?? ""}`;
+      if (!oldest.has(place)) oldest.set(place, record);
+    }
+    return Array.from(oldest.values());
+  }
+
+  async listUntrusted(): Promise<PersistedWorkspaceRecord[]> {
+    return (await this.listAll()).filter((record) => record.untrustedSource !== undefined);
+  }
+
+  async listMetadataByIds(
+    workspaceIds: readonly string[],
+  ): Promise<Map<string, WorkspaceListMetadata>> {
+    const result = new Map<string, WorkspaceListMetadata>();
+    if (workspaceIds.length === 0) return result;
+    const wanted = new Set(workspaceIds);
+    for (const record of await this.listAll()) {
+      if (!wanted.has(record.workspaceId)) continue;
+      result.set(record.workspaceId, {
+        workspaceId: record.workspaceId,
+        projectId: record.projectId,
+        background: record.background,
+        archivedAt: record.archivedAt,
+      });
+    }
+    return result;
+  }
+
+  async listWorkspaceIdsByFilter(filter: WorkspaceIdFilter): Promise<string[]> {
+    if (filter.projectIds !== undefined && filter.projectIds.length === 0) return [];
+    if (filter.projectIds !== undefined && filter.projectlessOnly) return [];
+    const projectIds = filter.projectIds ? new Set(filter.projectIds) : null;
+    return (await this.listAll())
+      .filter((record) => {
+        if (projectIds && (record.projectId === null || !projectIds.has(record.projectId))) {
+          return false;
+        }
+        if (filter.projectlessOnly && record.projectId !== null) return false;
+        if (filter.backgroundOnly && !record.background) return false;
+        return true;
+      })
+      .map((record) => record.workspaceId)
+      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  }
+
+  peekNearDirectories(directories: readonly string[]): PersistedWorkspaceRecord[] | undefined {
+    const cached = this.peekAllCached();
+    if (!cached) return undefined;
+    if (directories.length === 0) return [];
+    const matched = cached.filter((record) =>
+      directories.some(
+        (dir) =>
+          areEquivalentPaths(record.cwd, dir) ||
+          (record.worktreeRoot !== null && areEquivalentPaths(record.worktreeRoot, dir)),
+      ),
+    );
+    const oldest = new Map<string, PersistedWorkspaceRecord>();
+    for (const record of matched.sort(compareWorkspaceAge)) {
+      const place = `${record.cwd}\0${record.worktreeRoot ?? ""}`;
+      if (!oldest.has(place)) oldest.set(place, record);
+    }
+    return Array.from(oldest.values());
+  }
+
+  async hasVisibleWorkspaceForProject(projectId: string): Promise<boolean> {
+    if (this.storage?.exists()) {
+      return this.storage.hasVisibleWorkspaceForProject(projectId, (id) =>
+        this.isPublicationDeferred(id),
+      );
+    }
+    return (await this.listActiveForProject(projectId)).some(
+      (record) => !record.background && !this.isPublicationDeferred(record.workspaceId),
+    );
+  }
+
+  private workspaceIdsByLabel: Map<string, Set<string>> | undefined;
+
+  protected override onRecordChange = (
+    previous: PersistedWorkspaceRecord | undefined,
+    next: PersistedWorkspaceRecord | null,
+  ) => {
+    const index = this.workspaceIdsByLabel;
+    if (!index || (!previous?.labels?.length && !next?.labels?.length)) return;
+    const nextKeys = new Set(next?.labels?.map(workspaceLabelKey));
+    const previousKeys = new Set(previous?.labels?.map(workspaceLabelKey));
+    for (const key of previousKeys) {
+      if (nextKeys.delete(key) || !previous) continue;
+      const ids = index.get(key);
+      ids?.delete(previous.workspaceId);
+      if (ids?.size === 0) index.delete(key);
+    }
+    if (next) for (const key of nextKeys) this.addLabelAssignment(index, key, next.workspaceId);
+  };
+
+  private readonly mutationListeners = new Set<
+    (mutation: WorkspaceMutation) => void | Promise<void>
+  >();
+  private readonly beforePublishListeners = new Set<
+    (workspaceId: string) => void | Promise<void>
+  >();
+  private readonly deferredPublications = new Map<string, Set<symbol>>();
+  private readonly deferredBroadcasts = new Map<string, Set<symbol>>();
+  private readonly settlingPublicationCounts = new Map<string, number>();
+  private readonly deferredWaiters = new Map<string, Set<() => void>>();
+
+  private readonly legacyFilePath: string | null;
+
+  /**
+   * `filePath` is `workspaces.v2.json`. `legacyFilePath` is the `workspaces.json` it replaces,
+   * read once on the first start after an upgrade. See `workspace-registry-storage.ts`.
+   */
+  constructor(
+    filePath: string,
+    logger: Logger,
+    options?: {
+      legacyFilePath?: string;
+      database?: DaemonDatabase;
+      writeRecords?: (
+        filePath: string,
+        records: readonly PersistedWorkspaceRecord[],
+      ) => Promise<void>;
+    },
+  ) {
+    super({
+      filePath,
+      logger,
+      schema: PersistedWorkspaceRecordSchema,
+      parseRecord: parsePersistedWorkspaceRecord,
+      getId: (record) => record.workspaceId,
+      component: "workspaces",
+      storage: options?.database
+        ? { database: options.database, getPath: (record) => resolvePath(record.cwd) }
+        : undefined,
+      writeRecords: options?.writeRecords,
+    });
+    this.legacyFilePath = options?.legacyFilePath ?? null;
+  }
+
+  protected override existsFileOnDisk(): Promise<boolean> {
+    if (!this.legacyFilePath) return super.existsFileOnDisk();
+    return existsLegacyWorkspaceRegistry({
+      filePath: this.filePath,
+      legacyFilePath: this.legacyFilePath,
+    });
+  }
+
+  protected override async readStoredRecords(): Promise<PersistedWorkspaceRecord[]> {
+    const stored = this.legacyFilePath
+      ? await loadWorkspaceRecords({
+          filePath: this.filePath,
+          legacyFilePath: this.legacyFilePath,
+          schema: PersistedWorkspaceRecordSchema,
+        })
+      : await readRegistryRecordsFile(this.filePath, PersistedWorkspaceRecordSchema);
+    return stored.found ? stored.records : [];
+  }
+
+  countLabelAssignments(key: string): Promise<number> {
+    return this.readCommittedRecords(
+      (records) => this.labelAssignments(records).get(key)?.size ?? 0,
+    );
+  }
+
+  private labelAssignments(
+    records: ReadonlyMap<string, PersistedWorkspaceRecord>,
+  ): Map<string, Set<string>> {
+    if (this.workspaceIdsByLabel) return this.workspaceIdsByLabel;
+
+    const index = new Map<string, Set<string>>();
+    for (const record of records.values()) {
+      if (!record.labels?.length) continue;
+      for (const label of record.labels) {
+        this.addLabelAssignment(index, workspaceLabelKey(label), record.workspaceId);
+      }
+    }
+    this.workspaceIdsByLabel = index;
+    return index;
+  }
+
+  private addLabelAssignment(index: Map<string, Set<string>>, key: string, id: string): void {
+    const ids = index.get(key);
+    if (ids) ids.add(id);
+    else index.set(key, new Set([id]));
+  }
+
+  listAtPath(cwd: string): Promise<PersistedWorkspaceRecord[]> {
+    return this.readAtPath(cwd, (record) => resolvePath(record.cwd));
+  }
+
+  subscribeToMutations(
+    listener: (mutation: WorkspaceMutation) => void | Promise<void>,
+  ): () => void {
+    this.mutationListeners.add(listener);
+    return () => this.mutationListeners.delete(listener);
+  }
+
+  subscribeBeforePublish(listener: (workspaceId: string) => void | Promise<void>): () => void {
+    this.beforePublishListeners.add(listener);
+    return () => this.beforePublishListeners.delete(listener);
+  }
+
+  deferBroadcast(workspaceId: string, token: symbol): void {
+    let tokens = this.deferredBroadcasts.get(workspaceId);
+    if (!tokens) {
+      tokens = new Set();
+      this.deferredBroadcasts.set(workspaceId, tokens);
+    }
+    tokens.add(token);
+  }
+
+  private acquireDeferredPublication(workspaceId: string, token: symbol): void {
+    let tokens = this.deferredPublications.get(workspaceId);
+    if (!tokens) {
+      tokens = new Set();
+      this.deferredPublications.set(workspaceId, tokens);
+    }
+    tokens.add(token);
+  }
+
+  private hasDeferredToken(workspaceId: string, token?: symbol): boolean {
+    const pubTokens = this.deferredPublications.get(workspaceId);
+    if (pubTokens && pubTokens.size > 0 && (!token || pubTokens.has(token))) return true;
+    const broadcastTokens = this.deferredBroadcasts.get(workspaceId);
+    if (broadcastTokens && broadcastTokens.size > 0 && (!token || broadcastTokens.has(token))) {
+      return true;
+    }
+    return false;
+  }
+
+  private clearAllDeferredHolds(workspaceId: string): void {
+    this.deferredPublications.delete(workspaceId);
+    this.deferredBroadcasts.delete(workspaceId);
+  }
+
+  private resolveDeferredWaitersIfSettled(workspaceId: string): void {
+    if (
+      this.isBroadcastDeferred(workspaceId) ||
+      (this.settlingPublicationCounts.get(workspaceId) ?? 0) > 0
+    ) {
+      return;
+    }
+    const waiters = this.deferredWaiters.get(workspaceId);
+    if (!waiters) return;
+    this.deferredWaiters.delete(workspaceId);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  private releaseDeferredPublication(
+    workspaceId: string,
+    token?: symbol,
+    options?: { resolveWaiters?: boolean },
+  ): void {
+    const releaseFrom = (store: Map<string, Set<symbol>>): boolean => {
+      const tokens = store.get(workspaceId);
+      if (!tokens) return false;
+      if (token) {
+        if (!tokens.delete(token)) return false;
+      } else {
+        const first = tokens.values().next().value;
+        if (!first) return false;
+        tokens.delete(first);
+      }
+      if (tokens.size === 0) {
+        store.delete(workspaceId);
+      }
+      return true;
+    };
+    if (!releaseFrom(this.deferredPublications)) {
+      releaseFrom(this.deferredBroadcasts);
+    }
+    if (options?.resolveWaiters !== false) {
+      this.resolveDeferredWaitersIfSettled(workspaceId);
+    }
+  }
+
+  override async update(
+    workspaceId: string,
+    updater: (record: PersistedWorkspaceRecord) => PersistedWorkspaceRecord,
+  ): Promise<PersistedWorkspaceRecord | null> {
+    const workspace = await super.update(workspaceId, updater);
+    if (!workspace) return null;
+    if (workspace.archivedAt) {
+      this.clearAllDeferredHolds(workspaceId);
+    }
+    if (!this.isBroadcastDeferred(workspaceId)) {
+      await this.notifyMutation({ kind: "upsert", workspaceId, workspace });
+      this.resolveDeferredWaitersIfSettled(workspaceId);
+    }
+    return workspace;
+  }
+
+  override async upsert(
+    record: PersistedWorkspaceRecord,
+    context?: WorkspaceMutationContext,
+  ): Promise<void> {
+    if (context?.publish === false) {
+      const token = context.deferToken ?? Symbol("workspace-defer");
+      this.acquireDeferredPublication(record.workspaceId, token);
+      try {
+        await super.upsert(record);
+      } catch (error) {
+        this.releaseDeferredPublication(record.workspaceId, token);
+        throw error;
+      }
+      return;
+    }
+    await super.upsert(record);
+    if (record.archivedAt) {
+      this.clearAllDeferredHolds(record.workspaceId);
+    }
+    if (this.isBroadcastDeferred(record.workspaceId)) {
+      return;
+    }
+    try {
+      await this.notifyMutation({
+        kind: "upsert",
+        workspaceId: record.workspaceId,
+        workspace: record,
+        ...(context?.expectsInitialAgent ? { expectsInitialAgent: true } : {}),
+      });
+    } finally {
+      this.resolveDeferredWaitersIfSettled(record.workspaceId);
+    }
+  }
+
+  async publishUpsert(
+    record: PersistedWorkspaceRecord,
+    context?: Omit<WorkspaceMutationContext, "publish">,
+  ): Promise<void> {
+    const token = context?.deferToken;
+    if (!this.hasDeferredToken(record.workspaceId, token)) {
+      return;
+    }
+    const workspaceId = record.workspaceId;
+    this.settlingPublicationCounts.set(
+      workspaceId,
+      (this.settlingPublicationCounts.get(workspaceId) ?? 0) + 1,
+    );
+    // Keep the workspace deferred until every session finishes flushing dependent agent
+    // updates, so no per-agent workspace update can race ahead of remaining agents.
+    try {
+      let stillOwnedAfterHook = false;
+      try {
+        await this.notifyBeforePublish(workspaceId);
+        stillOwnedAfterHook = this.hasDeferredToken(workspaceId, token);
+      } finally {
+        if (this.hasDeferredToken(workspaceId, token)) {
+          this.releaseDeferredPublication(workspaceId, token, { resolveWaiters: false });
+        }
+      }
+      if (!stillOwnedAfterHook || this.isBroadcastDeferred(workspaceId)) {
+        return;
+      }
+      const current = await this.get(workspaceId);
+      if (!current || current.archivedAt) {
+        return;
+      }
+      await this.notifyMutation({
+        kind: "upsert",
+        workspaceId: current.workspaceId,
+        workspace: current,
+        ...(context?.expectsInitialAgent ? { expectsInitialAgent: true } : {}),
+      });
+    } finally {
+      const remaining = (this.settlingPublicationCounts.get(workspaceId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.settlingPublicationCounts.delete(workspaceId);
+      } else {
+        this.settlingPublicationCounts.set(workspaceId, remaining);
+      }
+      this.resolveDeferredWaitersIfSettled(workspaceId);
+    }
+  }
+
+  isPublicationDeferred(workspaceId: string): boolean {
+    return (this.deferredPublications.get(workspaceId)?.size ?? 0) > 0;
+  }
+
+  isBroadcastDeferred(workspaceId: string): boolean {
+    return (
+      this.isPublicationDeferred(workspaceId) ||
+      (this.deferredBroadcasts.get(workspaceId)?.size ?? 0) > 0
+    );
+  }
+
+  async waitForDeferredPublication(workspaceId: string): Promise<boolean> {
+    let waited = false;
+    while (
+      this.isBroadcastDeferred(workspaceId) ||
+      (this.settlingPublicationCounts.get(workspaceId) ?? 0) > 0
+    ) {
+      waited = true;
+      await new Promise<void>((resolve) => {
+        let waiters = this.deferredWaiters.get(workspaceId);
+        if (!waiters) {
+          waiters = new Set();
+          this.deferredWaiters.set(workspaceId, waiters);
+        }
+        waiters.add(resolve);
+      });
+    }
+    return waited;
+  }
+
+  async archive(
+    workspaceId: string,
+    archivedAt: string,
+    context?: WorkspaceArchiveContext,
+  ): Promise<boolean> {
+    const workspace = await this.mutateRecord(workspaceId, (existing) => {
+      if (!existing || existing.archivedAt) return { next: existing, result: null };
+      const next = parsePersistedWorkspaceRecord({
+        ...existing,
+        updatedAt: archivedAt,
+        archivedAt,
+        head: context?.head,
+        ...(context?.autoArchivedChangeRequestUrl
+          ? { autoArchivedChangeRequestUrl: context.autoArchivedChangeRequestUrl }
+          : {}),
+      });
+      return { next, result: next };
+    });
+    if (!workspace) return false;
+    this.clearAllDeferredHolds(workspaceId);
+    try {
+      await this.notifyMutation({ kind: "archive", workspaceId, workspace });
+    } finally {
+      this.resolveDeferredWaitersIfSettled(workspaceId);
+    }
+    return true;
+  }
+
+  override async remove(workspaceId: string): Promise<void> {
+    const workspace = await this.removeIfPresent(workspaceId);
+    if (!workspace) return;
+    this.clearAllDeferredHolds(workspaceId);
+    try {
+      await this.notifyMutation({ kind: "remove", workspaceId, workspace });
+    } finally {
+      this.resolveDeferredWaitersIfSettled(workspaceId);
+    }
+  }
+
+  async commitWorkspaceLabelMutation<TResult>(input: {
+    stage: (records: ReadonlyMap<string, PersistedWorkspaceRecord>) => {
+      updates: readonly PersistedWorkspaceRecord[];
+      result: TResult;
+      forcePersist: boolean;
+    };
+    beforeWorkspaceWrite: () => Promise<void>;
+    afterWorkspaceWrite: () => Promise<void>;
+    afterCommit: () => void;
+    publish?: boolean;
+    labelKey?: string;
+  }): Promise<TResult> {
+    let changed: PersistedWorkspaceRecord[] = [];
+    const committed = await this.applyUpdates({
+      ...input,
+      stage: (records) => {
+        let selected = records;
+        if (input.labelKey !== undefined) {
+          const matching = new Map<string, PersistedWorkspaceRecord>();
+          for (const id of this.labelAssignments(records).get(input.labelKey) ?? []) {
+            const record = records.get(id);
+            if (record) matching.set(id, record);
+          }
+          selected = matching;
+        }
+        const staged = input.stage(selected);
+        changed = staged.updates.map((record) => parsePersistedWorkspaceRecord(record));
+        return { ...staged, updates: changed };
+      },
+    });
+    if (input.publish !== false) {
+      await Promise.all(
+        changed
+          .filter((workspace) => !this.isBroadcastDeferred(workspace.workspaceId))
+          .map((workspace) =>
+            this.notifyMutation({ kind: "upsert", workspaceId: workspace.workspaceId, workspace }),
+          ),
+      );
+    }
+    return committed;
+  }
+
+  blockAllMutationsUntilRestart(): void {
+    this.freezeMutationsUntilRestart();
+  }
+
+  private async notifyBeforePublish(workspaceId: string): Promise<void> {
+    await Promise.all(
+      [...this.beforePublishListeners].map(async (listener) => {
+        try {
+          await listener(workspaceId);
+        } catch (error) {
+          this.logger.error(
+            { err: error, workspaceId },
+            "Workspace before-publish listener failed",
+          );
+        }
+      }),
+    );
+  }
+
+  private async notifyMutation(mutation: WorkspaceMutation): Promise<void> {
+    await Promise.all(
+      [...this.mutationListeners].map(async (listener) => {
+        try {
+          await listener(mutation);
+        } catch (error) {
+          // Publication happens after the registry commit and cannot make durable state fail.
+          this.logger.error({ err: error, mutation }, "Workspace mutation listener failed");
+        }
+      }),
+    );
+  }
+}
 export function createPersistedProjectRecord(input: {
   projectId: string;
   rootPath: string;
@@ -644,7 +1793,7 @@ export function createPersistedProjectRecord(input: {
   updatedAt: string;
   archivedAt?: string | null;
 }): PersistedProjectRecord {
-  return PersistedProjectRecordSchema.parse({
+  return parsePersistedProjectRecord({
     ...input,
     customName: input.customName ?? null,
     projectKey: input.projectKey ?? null,
@@ -683,7 +1832,7 @@ export function createPersistedWorkspaceRecord(input: {
   background?: boolean;
 }): PersistedWorkspaceRecord {
   const { background, worktreeManagerPluginId, ...rest } = input;
-  return PersistedWorkspaceRecordSchema.parse({
+  return parsePersistedWorkspaceRecord({
     ...rest,
     background: background ?? false,
     title: input.title ?? null,

@@ -1681,7 +1681,6 @@ for (const kind of ["agent", "workspace"] as const) {
     },
   );
 }
-
 test("remote getActivity matches local totalCount/header parity and falls back cleanly on older hosts without totalCount", async () => {
   const remoteAgent = makeCompatAgentRecord({ id: "ag_remote_activity" });
   const total = 250;

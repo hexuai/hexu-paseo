@@ -59,6 +59,7 @@ interface ResolveBundledWebUiDistDirInput {
 }
 
 export function resolveBundledWebUiDistDir(input: ResolveBundledWebUiDistDirInput = {}): string {
+  if (process.versions.v8 === "0.0.0") return path.join(path.dirname(process.execPath), "web-ui");
   const moduleUrl = input.moduleUrl ?? import.meta.url;
   const moduleDir = path.dirname(fileURLToPath(moduleUrl));
 
@@ -865,6 +866,9 @@ function resolveCoreDaemonOverridePaths(
     parsePositiveGitOverride(env.PASEO_GIT_MAX_PROCESS_CONCURRENCY ?? env.PASEO_GIT_CONCURRENCY)
   ) {
     paths.push("daemon.git.maxProcessConcurrency");
+  }
+  if (parseBooleanEnv(env.PASEO_GIT_USE_UGIT) !== undefined) {
+    paths.push("daemon.git.useUgit");
   }
   if (env.PASEO_APP_BASE_URL !== undefined) paths.push("app.baseUrl");
   if (env.PASEO_PASSWORD?.trim()) paths.push("daemon.auth.password");

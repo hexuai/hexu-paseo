@@ -1844,7 +1844,6 @@ describe("catch-up races against a deferred host", () => {
     expect(store.getSnapshot().error?.message).toBe("Try later");
     expect(ids()).toEqual(["r1"]);
   });
-
   test("replays a held frame from the new epoch after a second catch-up realigns the cursor", async () => {
     const { fake, store, ids } = await startStore();
     expect(ids()).toEqual(["r1"]);
@@ -1943,7 +1942,6 @@ describe("catch-up races against a deferred host", () => {
     // observes a replaced epoch (e-other) while its page is in flight, during the
     // same gap read the overlay commit joins.
     const { gap } = await setupOverlayGap(store, fake);
-
     const older = store.loadOlder();
     const page = await fake.request(3);
     expect(page.message.page?.direction).toBe("before");

@@ -1,5 +1,5 @@
 import ChevronRight from "lucide-react-native/icons/chevron-right";
-import { Fragment, useCallback, useMemo, type ReactNode } from "react";
+import { Fragment, useCallback, useMemo, useState, type ReactNode } from "react";
 import { Image, Text, View, type PressableStateCallbackType } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { createCardRowGeometry } from "@/components/ui/control-geometry";
@@ -30,7 +30,13 @@ export function PluginTile({
     faded && styles.faded,
   ];
   const source = useMemo(() => (icon ? { uri: icon } : null), [icon]);
-  if (source) return <Image source={source} style={imageStyle} accessibilityIgnoresInvertColors />;
+  const [failedIcon, setFailedIcon] = useState<string>();
+  const onError = useCallback(() => setFailedIcon(icon), [icon]);
+  if (source && icon !== failedIcon) {
+    return (
+      <Image source={source} style={imageStyle} onError={onError} accessibilityIgnoresInvertColors />
+    );
+  }
   return (
     <View style={tileStyle}>
       <Text style={initialStyle}>{name.slice(0, 1).toUpperCase()}</Text>

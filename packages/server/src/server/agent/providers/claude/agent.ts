@@ -7,6 +7,7 @@ import {
   type MainSessionStep,
 } from "./main-session-runs.js";
 import { ClaudeResultMeter } from "./metrics.js";
+import { isReplayEnd, readOutputOffset } from "./process-output.js";
 import { ClaudeRuntimeSafety } from "./runtime-safety.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { applyProviderOptionsPatch } from "../../option-controls.js";
@@ -200,11 +201,12 @@ import {
   type ProviderRuntimeSettings,
   type ResolvedProviderLaunch,
 } from "../../provider-launch-config.js";
+import type { AgentProcessHost } from "../../agent-process/agent-process-host.js";
+import { InterruptedOutputGate } from "../../agent-process/interrupted-output-gate.js";
 import { withTimeout } from "../../../../utils/promise-timeout.js";
 import { terminateWithTreeKill } from "../../../../utils/tree-kill.js";
 import { execCommand } from "../../../../utils/spawn.js";
 import { composeAgentSystemPrompt } from "../../system-prompt.js";
-import { createPaseoMcpServer } from "../../mcp-server.js";
 import { PASEO_MCP_SERVER_NAME } from "../../runtime-mcp-config.js";
 import type { PaseoToolCatalog } from "../../tools/types.js";
 
@@ -650,11 +652,21 @@ type ClaudeImportDescriptorResult =
   | { type: "parsed"; descriptor: ImportableProviderSession | null }
   | { type: "unreadable"; error: Error };
 
+interface ProcessTakeover {
+  /** The turn the process is working on, by the id the timeline has for it. */
+  turnId: string | null;
+  turnFrom: number;
+  /** The output offset of the message being replayed. */
+  offset: number;
+  finish: () => void;
+}
+
+const PROCESS_TAKEOVER_TIMEOUT_MS = 30_000;
+
 interface ClaudeCatalogAccess {
   resolveCapabilities: (modelId: string | null | undefined) => ClaudeModelCapabilities;
   resolveRuntimeModelId: (runtimeModelId: string | null | undefined) => string | null;
 }
-
 interface ClaudeAgentSessionOptions {
   defaults?: { agents?: Record<string, AgentDefinition> };
   runtimeSettings?: ProviderRuntimeSettings;
@@ -663,6 +675,7 @@ interface ClaudeAgentSessionOptions {
   launchEnv?: Record<string, string>;
   wrap?: AgentLaunchContext["wrap"];
   paseoTools?: PaseoToolCatalog;
+  processHost?: AgentProcessHost;
   persistSession?: boolean;
   logger: Logger;
   queryFactory?: ClaudeQueryFactory;
@@ -2003,6 +2016,7 @@ export class ClaudeAgentClient implements AgentClient {
       launchEnv: launchContext?.env,
       wrap: launchContext?.wrap,
       paseoTools: launchContext?.paseoTools,
+      processHost: launchContext?.processHost,
       persistSession: options?.persistSession,
       logger: this.logger,
       queryFactory: this.queryFactory,
@@ -2036,6 +2050,7 @@ export class ClaudeAgentClient implements AgentClient {
       launchEnv: launchContext?.env,
       wrap: launchContext?.wrap,
       paseoTools: launchContext?.paseoTools,
+      processHost: launchContext?.processHost,
       logger: this.logger,
       queryFactory: this.queryFactory,
       resolveBinary: this.resolveBinary,
@@ -2046,6 +2061,7 @@ export class ClaudeAgentClient implements AgentClient {
     });
     try {
       await session.ensureHistoryReady();
+      await session.takeOverInterruptedProcess();
       return session;
     } catch (error) {
       await session.close();
@@ -2821,6 +2837,10 @@ class ClaudeAgentSession implements AgentSession {
   private readonly launchEnv?: Record<string, string>;
   private readonly wrap?: AgentLaunchContext["wrap"];
   private readonly paseoTools?: PaseoToolCatalog;
+  private readonly processHost?: AgentProcessHost;
+  private readonly outputGate = new InterruptedOutputGate();
+  /** Set while output an earlier daemon recorded is replayed. */
+  private takeover: ProcessTakeover | null = null;
   private readonly agentId?: string;
   private readonly defaults?: { agents?: Record<string, AgentDefinition> };
   private readonly runtimeSettings?: ProviderRuntimeSettings;
@@ -2952,6 +2972,7 @@ class ClaudeAgentSession implements AgentSession {
     this.launchEnv = options.launchEnv;
     this.wrap = options.wrap;
     this.paseoTools = options.paseoTools;
+    this.processHost = options.processHost;
     this.agentId = options.agentId;
     this.defaults = options.defaults;
     this.runtimeSettings = options.runtimeSettings;
@@ -3172,6 +3193,7 @@ class ClaudeAgentSession implements AgentSession {
     this.rememberRewindUserAnchor(message.uuid);
     this.runtimeSafety.notePromptSent();
     this.runs.markSent(message.uuid);
+    this.processHost?.beginTurn(turnId);
     this.input.push(message);
     setTimeout(() => {
       if (this.activeForegroundTurnId === turnId) {
@@ -3227,6 +3249,7 @@ class ClaudeAgentSession implements AgentSession {
 
   subscribe(callback: (event: AgentStreamEvent) => void): () => void {
     this.subscribers.add(callback);
+    for (const event of this.outputGate.release()) this.deliver(event);
     return () => {
       this.subscribers.delete(callback);
     };
@@ -4482,6 +4505,7 @@ class ClaudeAgentSession implements AgentSession {
     try {
       built = await this.buildOptions(launchMode, skipExternalMcp);
       pendingPaseoMcpServer = built.mcpPlan.paseoMcpServer;
+      const preparedProcess = await this.processHost?.prepare();
       // Closure can finish while launch options are being prepared.
       if (this.closed) throw new Error("Claude session is closed");
       this.logger.debug({ options: summarizeClaudeOptionsForLog(built.options) }, "claude query");
@@ -4495,6 +4519,7 @@ class ClaudeAgentSession implements AgentSession {
         {
           ...this.sessionLaunch(),
           queryFactory: this.queryFactory,
+          preparedProcess,
           onChildProcess: (child) => {
             this.childProcess = child;
             child.once("exit", (code, signal) => this.handleRuntimeExit(child, code, signal));
@@ -4887,6 +4912,7 @@ class ClaudeAgentSession implements AgentSession {
 
     let paseoMcpServer: McpServer | null = null;
     if (this.paseoTools && !(PASEO_MCP_SERVER_NAME in configuredExternal)) {
+      const { createPaseoMcpServer } = await import("../../mcp-server-core.js");
       paseoMcpServer = createPaseoMcpServer(this.paseoTools, {
         name: PASEO_MCP_SERVER_NAME,
         version: "2.0.0",
@@ -5276,9 +5302,10 @@ class ClaudeAgentSession implements AgentSession {
     if (this.autonomousTurn) {
       return;
     }
-    this.autonomousTurn = {
-      id: this.notificationTurnId ?? this.createTurnId("autonomous"),
-    };
+    const id =
+      this.interruptedTurnId() ?? this.notificationTurnId ?? this.createTurnId("autonomous");
+    if (!this.takeover) this.processHost?.beginTurn(id);
+    this.autonomousTurn = { id };
     this.notificationTurnId = null;
     this.activeTurnHasAssistantText = false;
     this.contextUsage.beginTurn();
@@ -5375,6 +5402,61 @@ class ClaudeAgentSession implements AgentSession {
     ]);
   }
 
+  /**
+   * Continues with the process an earlier daemon left working. Its recorded output is replayed to
+   * rebuild this session's state, then the turn under way goes on as if nothing had happened.
+   */
+  async takeOverInterruptedProcess(): Promise<void> {
+    const interrupted = this.processHost?.interrupted;
+    if (!interrupted) return;
+    this.outputGate.startReplay();
+    const { turnId, turnFrom } = interrupted;
+    const replayed = new Promise<void>((resolve) => {
+      this.takeover = { turnId, turnFrom, offset: 0, finish: resolve };
+    });
+    await this.ensureQuery();
+    await withTimeout(
+      replayed,
+      PROCESS_TAKEOVER_TIMEOUT_MS,
+      "Timed out replaying the output of the running Claude process",
+    );
+  }
+
+  private finishTakeover(): void {
+    const { takeover } = this;
+    if (!takeover) return;
+    this.takeover = null;
+    const { turnId } = takeover;
+    // Only the earlier daemon knows whether a prompt it sent is still unanswered.
+    this.autonomousTurn = turnId ? { id: turnId } : null;
+    if (turnId) {
+      this.notificationTurnId = null;
+      this.runtimeSafety.notePromptSent();
+    }
+    this.syncTurnState("took over a running process");
+    this.outputGate.endReplay(turnId ? { type: "turn_started", provider: "claude", turnId } : null);
+    takeover.finish();
+  }
+
+  /** The recorded id of the turn under way, once the replay has reached it. */
+  private interruptedTurnId(): string | null {
+    const { takeover } = this;
+    return takeover && takeover.offset > takeover.turnFrom ? takeover.turnId : null;
+  }
+
+  private reportOutputHandled(offset: number): void {
+    if (!this.processHost || this.takeover) return;
+    this.deliver(
+      this.processHost.handled(offset, {
+        turnId: this.activeForegroundTurnId ?? this.autonomousTurn?.id ?? null,
+        settled:
+          this.isRuntimeSafeToStop() &&
+          !this.notificationTurnId &&
+          !this.taskProtocolSource.hasRunningTasks(),
+      }),
+    );
+  }
+
   private async runQueryPump(activeQuery: Query): Promise<void> {
     let consecutiveInterruptAbortRecoveries = 0;
     const logRawMessage = (message: SDKMessage): void => {
@@ -5416,9 +5498,16 @@ class ClaudeAgentSession implements AgentSession {
     };
     const drainActiveQuery = async (): Promise<boolean> => {
       for await (const message of activeQuery) {
+        if (isReplayEnd(message)) {
+          this.finishTakeover();
+          continue;
+        }
+        const offset = readOutputOffset(message);
+        if (this.takeover && offset !== null) this.takeover.offset = offset;
         if (await handlePumpedMessage(message)) {
           return true;
         }
+        if (offset !== null) this.reportOutputHandled(offset);
       }
       return false;
     };
@@ -6678,6 +6767,11 @@ class ClaudeAgentSession implements AgentSession {
       }
     }
     const tagged = turnId ? { ...event, turnId } : event;
+    this.deliver(tagged);
+  }
+
+  private deliver(tagged: AgentStreamEvent): void {
+    if (!this.outputGate.admit(tagged)) return;
     this.logger.trace(
       {
         agentId: this.agentId,
@@ -7925,8 +8019,62 @@ function readClaudeReplayTaskDeclaration(
   };
 }
 
+const LEGACY_CLAUDE_SUBAGENT_ID_PATTERN = /agentId:[^\S\f\n\r\t\v]*([\w-]+)/;
+const MAX_LEGACY_CLAUDE_SUBAGENT_SCAN_DEPTH = 32;
+
 function readLegacyClaudeSubagentId(content: unknown): string | undefined {
-  return /agentId:\s*([\w-]+)/.exec(JSON.stringify(content))?.[1];
+  return scanLegacyClaudeSubagentId(content, 0, undefined);
+}
+
+function scanLegacyClaudeSubagentId(
+  value: unknown,
+  depth: number,
+  seen: WeakSet<object> | undefined,
+): string | undefined {
+  if (typeof value === "string") {
+    const match = LEGACY_CLAUDE_SUBAGENT_ID_PATTERN.exec(value);
+    return match ? match[1] : undefined;
+  }
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    depth >= MAX_LEGACY_CLAUDE_SUBAGENT_SCAN_DEPTH
+  ) {
+    return undefined;
+  }
+  if (seen?.has(value)) {
+    return undefined;
+  }
+  const nextSeen = seen ?? new WeakSet<object>();
+  nextSeen.add(value);
+  const toJSON = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJSON === "function") {
+    return scanLegacyClaudeSubagentId(toJSON.call(value), depth + 1, nextSeen);
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const match = scanLegacyClaudeSubagentId(value[i], depth + 1, nextSeen);
+      if (match !== undefined) {
+        return match;
+      }
+    }
+    return undefined;
+  }
+  for (const key of Object.keys(value)) {
+    const keyMatch = LEGACY_CLAUDE_SUBAGENT_ID_PATTERN.exec(key);
+    if (keyMatch) {
+      return keyMatch[1];
+    }
+    const match = scanLegacyClaudeSubagentId(
+      (value as Record<string, unknown>)[key],
+      depth + 1,
+      nextSeen,
+    );
+    if (match !== undefined) {
+      return match;
+    }
+  }
+  return undefined;
 }
 
 interface ClaudeHistoryEntry {
@@ -8128,35 +8276,75 @@ export async function convertClaudeHistoryEntry(
 }
 
 function createAsyncMessageInput<T>(): AsyncMessageInput<T> {
-  const queue: T[] = [];
-  const resolvers: Array<(value: IteratorResult<T, void>) => void> = [];
+  const queue: Array<T | undefined> = [];
+  let queueHead = 0;
+  const resolvers: Array<((value: IteratorResult<T, void>) => void) | undefined> = [];
+  let resolversHead = 0;
   let closed = false;
+
+  function shiftQueue(): T | undefined {
+    const value = queue[queueHead];
+    queue[queueHead] = undefined;
+    queueHead += 1;
+    if (queueHead === queue.length) {
+      queue.length = 0;
+      queueHead = 0;
+    } else if (queueHead >= 64 && queueHead * 2 >= queue.length) {
+      const remaining = queue.length - queueHead;
+      queue.copyWithin(0, queueHead);
+      queue.length = remaining;
+      queueHead = 0;
+    }
+    return value;
+  }
+
+  function shiftResolver(): ((value: IteratorResult<T, void>) => void) | undefined {
+    const resolve = resolvers[resolversHead];
+    resolvers[resolversHead] = undefined;
+    resolversHead += 1;
+    if (resolversHead === resolvers.length) {
+      resolvers.length = 0;
+      resolversHead = 0;
+    } else if (resolversHead >= 64 && resolversHead * 2 >= resolvers.length) {
+      const remaining = resolvers.length - resolversHead;
+      resolvers.copyWithin(0, resolversHead);
+      resolvers.length = remaining;
+      resolversHead = 0;
+    }
+    return resolve;
+  }
 
   return {
     push(item: T) {
       if (closed) {
         return;
       }
-      const resolve = resolvers.shift();
-      if (resolve) {
-        resolve({ value: item, done: false });
-        return;
+      if (resolversHead < resolvers.length) {
+        const resolve = shiftResolver();
+        if (resolve) {
+          resolve({ value: item, done: false });
+          return;
+        }
       }
       queue.push(item);
     },
     end() {
       closed = true;
-      while (resolvers.length > 0) {
-        const resolve = resolvers.shift();
+      while (resolversHead < resolvers.length) {
+        const resolve = resolvers[resolversHead];
+        resolvers[resolversHead] = undefined;
+        resolversHead += 1;
         resolve?.({ value: undefined, done: true });
       }
+      resolvers.length = 0;
+      resolversHead = 0;
     },
     iterable: {
       [Symbol.asyncIterator](): AsyncIterator<T, void> {
         return {
           next: (): Promise<IteratorResult<T, void>> => {
-            if (queue.length > 0) {
-              const value = queue.shift();
+            if (queueHead < queue.length) {
+              const value = shiftQueue();
               if (value !== undefined) {
                 return Promise.resolve({ value, done: false });
               }
@@ -8174,7 +8362,7 @@ function createAsyncMessageInput<T>(): AsyncMessageInput<T> {
   };
 }
 
-interface ClaudeSessionCandidate {
+export interface ClaudeSessionCandidate {
   path: string;
   mtime: Date;
   cacheKey: string;
@@ -8215,6 +8403,153 @@ async function pathExists(target: string): Promise<boolean> {
 interface ClaudeSessionDiscoveryOptions {
   rootIsProjectDir: boolean;
   logger: Logger;
+}
+
+function sortClaudeSessionCandidatesFallback(
+  candidates: readonly ClaudeSessionCandidate[],
+  limit: number,
+): ClaudeSessionCandidate[] {
+  return candidates
+    .slice()
+    .sort((a, b) => b.mtime.getTime() - a.mtime.getTime())
+    .slice(0, limit);
+}
+
+function siftDownClaudeSessionHeap(
+  heapTimes: Float64Array,
+  heapIndices: Uint32Array,
+  size: number,
+  startPos: number,
+  time: number,
+  index: number,
+): void {
+  let pos = startPos;
+  const half = size >>> 1;
+  while (pos < half) {
+    let child = (pos << 1) + 1;
+    let childTime = heapTimes[child]!;
+    let childIndex = heapIndices[child]!;
+    const right = child + 1;
+    if (right < size) {
+      const rightTime = heapTimes[right]!;
+      const rightIndex = heapIndices[right]!;
+      if (rightTime < childTime || (rightTime === childTime && rightIndex > childIndex)) {
+        child = right;
+        childTime = rightTime;
+        childIndex = rightIndex;
+      }
+    }
+    if (time < childTime || (time === childTime && index > childIndex)) {
+      break;
+    }
+    heapTimes[pos] = childTime;
+    heapIndices[pos] = childIndex;
+    pos = child;
+  }
+  heapTimes[pos] = time;
+  heapIndices[pos] = index;
+}
+
+function selectTopOneClaudeSessionCandidate(
+  candidates: readonly ClaudeSessionCandidate[],
+): ClaudeSessionCandidate[] {
+  let bestIndex = 0;
+  let bestTime = candidates[0]!.mtime.getTime();
+  if (Number.isNaN(bestTime)) {
+    return sortClaudeSessionCandidatesFallback(candidates, 1);
+  }
+  for (let i = 1; i < candidates.length; i += 1) {
+    const time = candidates[i]!.mtime.getTime();
+    if (time <= bestTime) continue;
+    if (Number.isNaN(time)) {
+      return sortClaudeSessionCandidatesFallback(candidates, 1);
+    }
+    bestTime = time;
+    bestIndex = i;
+  }
+  return [candidates[bestIndex]!];
+}
+
+function selectTopKClaudeSessionCandidatesHeap(
+  candidates: readonly ClaudeSessionCandidate[],
+  k: number,
+): ClaudeSessionCandidate[] {
+  const heapTimes = new Float64Array(k);
+  const heapIndices = new Uint32Array(k);
+  for (let i = 0; i < k; i += 1) {
+    const time = candidates[i]!.mtime.getTime();
+    if (Number.isNaN(time)) {
+      return sortClaudeSessionCandidatesFallback(candidates, k);
+    }
+    heapTimes[i] = time;
+    heapIndices[i] = i;
+  }
+  for (let i = (k >>> 1) - 1; i >= 0; i -= 1) {
+    siftDownClaudeSessionHeap(heapTimes, heapIndices, k, i, heapTimes[i]!, heapIndices[i]!);
+  }
+  let rootTime = heapTimes[0]!;
+  for (let i = k; i < candidates.length; i += 1) {
+    const time = candidates[i]!.mtime.getTime();
+    if (time <= rootTime) continue;
+    if (Number.isNaN(time)) {
+      return sortClaudeSessionCandidatesFallback(candidates, k);
+    }
+    siftDownClaudeSessionHeap(heapTimes, heapIndices, k, 0, time, i);
+    rootTime = heapTimes[0]!;
+  }
+  const result: ClaudeSessionCandidate[] = [];
+  for (let pos = k - 1; pos > 0; pos -= 1) {
+    result.push(candidates[heapIndices[0]!]!);
+    siftDownClaudeSessionHeap(heapTimes, heapIndices, pos, 0, heapTimes[pos]!, heapIndices[pos]!);
+  }
+  result.push(candidates[heapIndices[0]!]!);
+  result.reverse();
+  return result;
+}
+
+function selectTopKClaudeSessionCandidatesFull(
+  candidates: readonly ClaudeSessionCandidate[],
+  k: number,
+): ClaudeSessionCandidate[] {
+  const len = candidates.length;
+  const times = new Float64Array(len);
+  const indices: number[] = [];
+  for (let i = 0; i < len; i += 1) {
+    const time = candidates[i]!.mtime.getTime();
+    if (Number.isNaN(time)) {
+      return sortClaudeSessionCandidatesFallback(candidates, k);
+    }
+    times[i] = time;
+    indices.push(i);
+  }
+  indices.sort((a, b) => times[b]! - times[a]! || a - b);
+  const result: ClaudeSessionCandidate[] = [];
+  for (let i = 0; i < k; i += 1) {
+    result.push(candidates[indices[i]!]!);
+  }
+  return result;
+}
+
+export function selectRecentClaudeSessionCandidates(
+  candidates: readonly ClaudeSessionCandidate[],
+  limit: number,
+): ClaudeSessionCandidate[] {
+  const len = candidates.length;
+  const maxResults = Math.floor(limit);
+  if (len === 0 || !(maxResults > 0)) {
+    return [];
+  }
+  if (len === 1) {
+    return [candidates[0]!];
+  }
+  const k = maxResults < len ? maxResults : len;
+  if (k === 1) {
+    return selectTopOneClaudeSessionCandidate(candidates);
+  }
+  if (k < len && k <= len >>> 1) {
+    return selectTopKClaudeSessionCandidatesHeap(candidates, k);
+  }
+  return selectTopKClaudeSessionCandidatesFull(candidates, k);
 }
 
 async function collectRecentClaudeSessions(
@@ -8284,7 +8619,7 @@ async function collectRecentClaudeSessions(
       `Cannot discover Claude sessions: access was denied to ${permissionErrors.length} paths and no transcripts could be discovered. ${permissionErrors[0]!.message}`,
     );
   }
-  return candidates.sort((a, b) => b.mtime.getTime() - a.mtime.getTime()).slice(0, limit);
+  return selectRecentClaudeSessionCandidates(candidates, limit);
 }
 
 const CLAUDE_SESSION_UUID_PATTERN =
@@ -8309,6 +8644,149 @@ interface ClaudeSessionDescriptorAccumulator {
 const CLAUDE_IMPORT_DESCRIPTOR_RECORD_PATTERN = /"type"\s*:\s*"(?:user|custom-title|ai-title)"/;
 const CLAUDE_SESSION_ID_KEY_PATTERN = /"sessionId"\s*:/;
 const CLAUDE_CWD_KEY_PATTERN = /"cwd"\s*:/;
+
+const CLAUDE_TYPE_NEEDLE = Buffer.from('"type"');
+const CLAUDE_CUSTOM_TITLE_TYPE = "custom-title";
+const CLAUDE_CUSTOM_TITLE_NEEDLE = Buffer.from(`"${CLAUDE_CUSTOM_TITLE_TYPE}"`);
+const CLAUDE_SESSION_ID_NEEDLE = Buffer.from('"sessionId"');
+const CLAUDE_CWD_NEEDLE = Buffer.from('"cwd"');
+const CLAUDE_TITLE_SCAN_CHUNK_BYTES = 64 * 1024;
+
+function bufferListIncludes(chunks: readonly Buffer[], needle: Buffer): boolean {
+  const needleLen = needle.length;
+  if (needleLen === 0) return true;
+  if (chunks.length === 0) return false;
+  if (chunks.length === 1) {
+    return chunks[0]!.indexOf(needle) !== -1;
+  }
+  const overlapMax = needleLen - 1;
+  let tail: Buffer | null = null;
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i]!;
+    if (chunk.length === 0) continue;
+    if (chunk.indexOf(needle) !== -1) {
+      return true;
+    }
+    if (tail !== null) {
+      const take = Math.min(overlapMax, chunk.length);
+      const bridge = Buffer.concat([tail, chunk.subarray(0, take)]);
+      if (bridge.indexOf(needle) !== -1) {
+        return true;
+      }
+      if (chunk.length < overlapMax) {
+        tail = bridge.length > overlapMax ? bridge.subarray(bridge.length - overlapMax) : bridge;
+        continue;
+      }
+    }
+    tail = chunk.length >= overlapMax ? chunk.subarray(chunk.length - overlapMax) : chunk;
+  }
+  return false;
+}
+
+const CLAUDE_USER_VALUE_NEEDLE = Buffer.from('"user"');
+const CLAUDE_AI_TITLE_NEEDLE = Buffer.from('"ai-title"');
+const CLAUDE_CHUNK_DETACHED = Symbol("claude-chunk-detached");
+
+function isAsciiJsonWhitespace(byte: number): boolean {
+  return byte === 32 || byte === 9 || byte === 13 || byte === 11 || byte === 12;
+}
+
+function matchesBytesAt(buf: Buffer, offset: number, needle: Buffer): boolean {
+  const needleLen = needle.length;
+  if (offset + needleLen > buf.length) return false;
+  for (let i = 0; i < needleLen; i += 1) {
+    if (buf[offset + i] !== needle[i]) return false;
+  }
+  return true;
+}
+
+function matchesImportDescriptorTypeValue(buf: Buffer, offset: number): boolean {
+  if (offset + 6 > buf.length || buf[offset] !== 34 /* '"' */) return false;
+  const first = buf[offset + 1];
+  if (first === 117 /* 'u' */) return matchesBytesAt(buf, offset, CLAUDE_USER_VALUE_NEEDLE);
+  if (first === 99 /* 'c' */) return matchesBytesAt(buf, offset, CLAUDE_CUSTOM_TITLE_NEEDLE);
+  if (first === 97 /* 'a' */) return matchesBytesAt(buf, offset, CLAUDE_AI_TITLE_NEEDLE);
+  return false;
+}
+
+function findNextImportDescriptorTypeOffset(buf: Buffer, fromIndex: number): number {
+  let pos = fromIndex;
+  const len = buf.length;
+  while (pos < len) {
+    const idx = buf.indexOf(CLAUDE_TYPE_NEEDLE, pos);
+    if (idx === -1) return -1;
+    let i = idx + 6; // right after `"type"`
+    while (i < len && isAsciiJsonWhitespace(buf[i]!)) i += 1;
+    if (i < len && buf[i]! >= 0x80) return idx;
+    if (i < len && buf[i] === 58 /* ':' */) {
+      i += 1;
+      while (i < len && isAsciiJsonWhitespace(buf[i]!)) i += 1;
+      if (i < len && buf[i]! >= 0x80) return idx;
+      if (matchesImportDescriptorTypeValue(buf, i)) return idx;
+    }
+    pos = idx + 6;
+  }
+  return -1;
+}
+
+function chunksMayHaveImportDescriptorType(chunks: readonly Buffer[]): boolean {
+  const bridgeWindow = 32;
+  let tail: Buffer | null = null;
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i]!;
+    if (chunk.length === 0) continue;
+    if (findNextImportDescriptorTypeOffset(chunk, 0) !== -1) {
+      return true;
+    }
+    if (tail !== null) {
+      const take = Math.min(bridgeWindow, chunk.length);
+      const bridge = Buffer.concat([tail, chunk.subarray(0, take)]);
+      if (bridge.indexOf(CLAUDE_TYPE_NEEDLE) !== -1) {
+        return true;
+      }
+      if (chunk.length < bridgeWindow) {
+        tail =
+          bridge.length > bridgeWindow ? bridge.subarray(bridge.length - bridgeWindow) : bridge;
+        continue;
+      }
+    }
+    tail = chunk.length >= bridgeWindow ? chunk.subarray(chunk.length - bridgeWindow) : chunk;
+  }
+  return false;
+}
+
+function mayMatchClaudeSessionDescriptorBuffer(
+  buf: Buffer,
+  acc: ClaudeSessionDescriptorAccumulator,
+): boolean {
+  if (buf.length === 0) return false;
+  if (findNextImportDescriptorTypeOffset(buf, 0) !== -1) {
+    return true;
+  }
+  if (!acc.hasFileSessionId && buf.indexOf(CLAUDE_SESSION_ID_NEEDLE) !== -1) {
+    return true;
+  }
+  if (!acc.cwd && buf.indexOf(CLAUDE_CWD_NEEDLE) !== -1) {
+    return true;
+  }
+  return false;
+}
+
+function mayMatchClaudeSessionDescriptorChunks(
+  chunks: readonly Buffer[],
+  acc: ClaudeSessionDescriptorAccumulator,
+): boolean {
+  if (chunksMayHaveImportDescriptorType(chunks)) {
+    return true;
+  }
+  if (!acc.hasFileSessionId && bufferListIncludes(chunks, CLAUDE_SESSION_ID_NEEDLE)) {
+    return true;
+  }
+  if (!acc.cwd && bufferListIncludes(chunks, CLAUDE_CWD_NEEDLE)) {
+    return true;
+  }
+  return false;
+}
 
 function shouldParseClaudeSessionDescriptorLine(
   line: string,
@@ -8365,11 +8843,113 @@ function applyClaudeSessionEntryToAccumulator(
   }
 }
 
-async function parseClaudeSessionDescriptor(
+const CLAUDE_DESCRIPTOR_SCAN_CHUNK_BYTES = 256 * 1024;
+
+function parseAndApplyClaudeDescriptorLine(
+  buf: Buffer,
+  acc: ClaudeSessionDescriptorAccumulator,
+): void {
+  const line = buf.toString("utf8");
+  if (!line || !shouldParseClaudeSessionDescriptorLine(line, acc)) return;
+  let entry: unknown;
+  try {
+    entry = JSON.parse(line);
+  } catch {
+    return;
+  }
+  applyClaudeSessionEntryToAccumulator(entry, acc);
+}
+
+function applySingleChunkClaudeDescriptorRecord(
+  buf: Buffer,
+  acc: ClaudeSessionDescriptorAccumulator,
+): void {
+  if (!mayMatchClaudeSessionDescriptorBuffer(buf, acc)) return;
+  parseAndApplyClaudeDescriptorLine(buf, acc);
+}
+
+function applyBufferedClaudeDescriptorRecord(
+  record: Buffer[],
+  acc: ClaudeSessionDescriptorAccumulator,
+): void {
+  if (record.length === 0) return;
+  if (record.length === 1) {
+    applySingleChunkClaudeDescriptorRecord(record[0]!, acc);
+    return;
+  }
+  if (!mayMatchClaudeSessionDescriptorChunks(record, acc)) return;
+  parseAndApplyClaudeDescriptorLine(Buffer.concat(record), acc);
+}
+
+function scanClaudeDescriptorChunkFast(
+  chunk: Buffer,
+  record: Buffer[],
+  acc: ClaudeSessionDescriptorAccumulator,
+): boolean {
+  const firstNewline = chunk.indexOf(10);
+  if (firstNewline === -1) {
+    record.push(chunk);
+    return true;
+  }
+  let scanStart = 0;
+  if (record.length > 0) {
+    if (firstNewline > 0) record.push(chunk.subarray(0, firstNewline));
+    applyBufferedClaudeDescriptorRecord(record, acc);
+    record.length = 0;
+    scanStart = firstNewline + 1;
+  }
+  const lastNewline = chunk.lastIndexOf(10);
+  let searchPos = scanStart;
+  while (searchPos < lastNewline) {
+    const matchIdx = findNextImportDescriptorTypeOffset(chunk, searchPos);
+    if (matchIdx === -1 || matchIdx >= lastNewline) break;
+    const prevNewline = matchIdx > scanStart ? chunk.lastIndexOf(10, matchIdx - 1) : -1;
+    const lineStart = prevNewline >= scanStart ? prevNewline + 1 : scanStart;
+    const lineEnd = chunk.indexOf(10, matchIdx);
+    parseAndApplyClaudeDescriptorLine(chunk.subarray(lineStart, lineEnd), acc);
+    searchPos = lineEnd + 1;
+  }
+  if (lastNewline + 1 < chunk.length) {
+    record.push(Buffer.from(chunk.subarray(lastNewline + 1)));
+  }
+  return false;
+}
+
+function scanClaudeDescriptorChunkLines(
+  chunk: Buffer,
+  record: Buffer[],
+  acc: ClaudeSessionDescriptorAccumulator,
+): boolean {
+  let start = 0;
+  while (start < chunk.length) {
+    const newline = chunk.indexOf(10, start);
+    if (newline === -1) {
+      if (start === 0) {
+        record.push(chunk);
+        return true;
+      }
+      record.push(Buffer.from(chunk.subarray(start)));
+      return false;
+    }
+    if (record.length === 0) {
+      applySingleChunkClaudeDescriptorRecord(chunk.subarray(start, newline), acc);
+    } else {
+      if (newline > start) record.push(chunk.subarray(start, newline));
+      applyBufferedClaudeDescriptorRecord(record, acc);
+      record.length = 0;
+    }
+    start = newline + 1;
+  }
+  return false;
+}
+
+export async function parseClaudeSessionDescriptor(
   filePath: string,
   mtime: Date,
   signal: AbortSignal,
+  chunkSize = CLAUDE_DESCRIPTOR_SCAN_CHUNK_BYTES,
 ): Promise<ImportableProviderSession | null> {
+  signal.throwIfAborted();
   const fileSessionId = resolveClaudeSessionIdFromFilePath(filePath);
   const acc: ClaudeSessionDescriptorAccumulator = {
     sessionId: fileSessionId,
@@ -8384,35 +8964,31 @@ async function parseClaudeSessionDescriptor(
 
   // Keep only the current record, including image records larger than a read chunk.
   const record: Buffer[] = [];
-  const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024, signal });
-  function applyRecord(): void {
-    const line = Buffer.concat(record).toString("utf8");
-    if (!line || !shouldParseClaudeSessionDescriptorLine(line, acc)) return;
-    let entry: unknown;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      return;
-    }
-    applyClaudeSessionEntryToAccumulator(entry, acc);
-  }
+  const handle = await fsPromises.open(filePath, "r");
   try {
-    for await (const chunk of stream) {
+    let readBuf = Buffer.allocUnsafe(chunkSize);
+    let pos = 0;
+    for (;;) {
       signal.throwIfAborted();
-      let start = 0;
-      while (start < chunk.length) {
-        const newline = chunk.indexOf(10, start);
-        const end = newline === -1 ? chunk.length : newline;
-        record.push(chunk.subarray(start, end));
-        if (newline === -1) break;
-        applyRecord();
-        record.length = 0;
-        start = newline + 1;
+      const { bytesRead } = await handle.read(readBuf, 0, chunkSize, pos);
+      signal.throwIfAborted();
+      if (bytesRead === 0) break;
+      pos += bytesRead;
+      const chunk = bytesRead === chunkSize ? readBuf : readBuf.subarray(0, bytesRead);
+      const detached =
+        acc.hasFileSessionId && acc.cwd
+          ? scanClaudeDescriptorChunkFast(chunk, record, acc)
+          : scanClaudeDescriptorChunkLines(chunk, record, acc);
+      if (detached) {
+        readBuf = Buffer.allocUnsafe(chunkSize);
       }
     }
-    if (record.length > 0) applyRecord();
+    if (record.length > 0) {
+      applyBufferedClaudeDescriptorRecord(record, acc);
+      record.length = 0;
+    }
   } finally {
-    stream.destroy();
+    await handle.close();
   }
 
   const { sessionId, cwd } = acc;
@@ -8440,15 +9016,14 @@ function normalizeClaudeSessionTitle(title: string | null): string | null {
   return normalized ? normalized : null;
 }
 
-const CLAUDE_CUSTOM_TITLE_TYPE = "custom-title";
-const CLAUDE_CUSTOM_TITLE_NEEDLE = Buffer.from(`"${CLAUDE_CUSTOM_TITLE_TYPE}"`);
-const CLAUDE_TITLE_SCAN_CHUNK_BYTES = 64 * 1024;
-
 function readClaudeCustomTitleFromRecord(record: Buffer): string | null {
   // The needle also matches a prompt that quotes it, so a record still has to
   // parse as a `custom-title` entry carrying a usable name. Records without the
   // needle are never decoded, so a long one costs a byte search and nothing more.
-  if (!record.includes(CLAUDE_CUSTOM_TITLE_NEEDLE)) {
+  if (
+    record.length < CLAUDE_CUSTOM_TITLE_NEEDLE.length ||
+    record.indexOf(CLAUDE_CUSTOM_TITLE_NEEDLE) === -1
+  ) {
     return null;
   }
   let parsed: unknown;
@@ -8466,6 +9041,79 @@ function readClaudeCustomTitleFromRecord(record: Buffer): string | null {
   );
 }
 
+function readClaudeCustomTitleFromChunks(reversedPieces: Buffer[]): string | null {
+  if (reversedPieces.length === 0) return null;
+  if (reversedPieces.length === 1) {
+    return readClaudeCustomTitleFromRecord(reversedPieces[0]!);
+  }
+  reversedPieces.reverse();
+  if (!bufferListIncludes(reversedPieces, CLAUDE_CUSTOM_TITLE_NEEDLE)) {
+    return null;
+  }
+  return readClaudeCustomTitleFromRecord(Buffer.concat(reversedPieces));
+}
+
+function scanClaudeTitleChunkWithoutNeedle(
+  chunk: Buffer,
+  pieces: Buffer[],
+): string | null | typeof CLAUDE_CHUNK_DETACHED {
+  if (pieces.length > 0) {
+    const lastAt = chunk.lastIndexOf(10);
+    if (lastAt === -1) {
+      pieces.push(chunk);
+      return CLAUDE_CHUNK_DETACHED;
+    }
+    if (lastAt + 1 < chunk.length) pieces.push(chunk.subarray(lastAt + 1));
+    const title = readClaudeCustomTitleFromChunks(pieces);
+    if (title) return title;
+    pieces.length = 0;
+  }
+  const firstAt = chunk.indexOf(10);
+  if (firstAt === -1) {
+    pieces.push(chunk);
+    return CLAUDE_CHUNK_DETACHED;
+  }
+  if (firstAt > 0) pieces.push(Buffer.from(chunk.subarray(0, firstAt)));
+  return null;
+}
+
+function scanClaudeTitleChunkWithNeedle(
+  chunk: Buffer,
+  pieces: Buffer[],
+): string | null | typeof CLAUDE_CHUNK_DETACHED {
+  let recordEnd = chunk.length;
+  for (
+    let at = chunk.lastIndexOf(10);
+    at >= 0;
+    at = at === 0 ? -1 : chunk.lastIndexOf(10, at - 1)
+  ) {
+    const title =
+      pieces.length === 0
+        ? readClaudeCustomTitleFromRecord(chunk.subarray(at + 1, recordEnd))
+        : finishClaudeTitlePieces(chunk, at + 1, recordEnd, pieces);
+    if (title) return title;
+    recordEnd = at;
+  }
+  if (recordEnd === chunk.length) {
+    pieces.push(chunk);
+    return CLAUDE_CHUNK_DETACHED;
+  }
+  if (recordEnd > 0) pieces.push(Buffer.from(chunk.subarray(0, recordEnd)));
+  return null;
+}
+
+function finishClaudeTitlePieces(
+  chunk: Buffer,
+  start: number,
+  end: number,
+  pieces: Buffer[],
+): string | null {
+  if (start < end) pieces.push(chunk.subarray(start, end));
+  const title = readClaudeCustomTitleFromChunks(pieces);
+  pieces.length = 0;
+  return title;
+}
+
 /**
  * The `custom-title` record is re-emitted every time the session is saved, so
  * the current name is the last usable one in the file. Reading backwards a chunk
@@ -8473,7 +9121,10 @@ function readClaudeCustomTitleFromRecord(record: Buffer): string | null {
  * sessions reach tens of megabytes, and never holds the file as one string, so a
  * transcript past V8's maximum string length still imports.
  */
-async function readLastClaudeCustomTitle(filePath: string): Promise<string | null> {
+export async function readLastClaudeCustomTitle(
+  filePath: string,
+  chunkSize = CLAUDE_TITLE_SCAN_CHUNK_BYTES,
+): Promise<string | null> {
   const handle = await fsPromises.open(filePath, "r");
   try {
     const stats = await handle.stat();
@@ -8486,32 +9137,29 @@ async function readLastClaudeCustomTitle(filePath: string): Promise<string | nul
       );
     }
     let end = stats.size;
+    if (end === 0) return null;
     // Retain unfinished record pieces in reverse file order. Assemble each
     // complete record once, so a large tool/image record costs linear work.
-    let pieces: Buffer[] = [];
-    const buffer = Buffer.allocUnsafe(Math.min(CLAUDE_TITLE_SCAN_CHUNK_BYTES, end));
+    const pieces: Buffer[] = [];
+    let readBuf = Buffer.allocUnsafe(Math.min(chunkSize, end));
     while (end > 0) {
-      const length = Math.min(buffer.length, end);
-      const { bytesRead } = await handle.read(buffer, 0, length, end - length);
-      const chunk = buffer.subarray(0, bytesRead);
-      let recordEnd = chunk.length;
-      for (
-        let at = chunk.lastIndexOf(10);
-        at >= 0;
-        at = at === 0 ? -1 : chunk.lastIndexOf(10, at - 1)
-      ) {
-        pieces.push(chunk.subarray(at + 1, recordEnd));
-        const record = Buffer.concat(pieces.toReversed());
-        const title = readClaudeCustomTitleFromRecord(record);
-        if (title) return title;
-        pieces = [];
-        recordEnd = at;
+      const length = Math.min(chunkSize, end);
+      const { bytesRead } = await handle.read(readBuf, 0, length, end - length);
+      if (bytesRead === 0) break;
+      const chunk = bytesRead === readBuf.length ? readBuf : readBuf.subarray(0, bytesRead);
+      const result =
+        chunk.indexOf(CLAUDE_CUSTOM_TITLE_NEEDLE) === -1
+          ? scanClaudeTitleChunkWithoutNeedle(chunk, pieces)
+          : scanClaudeTitleChunkWithNeedle(chunk, pieces);
+      end -= bytesRead;
+      if (result === CLAUDE_CHUNK_DETACHED) {
+        if (end > 0) readBuf = Buffer.allocUnsafe(Math.min(chunkSize, end));
+        continue;
       }
-      if (recordEnd > 0) pieces.push(Buffer.from(chunk.subarray(0, recordEnd)));
-      end -= length;
+      if (result !== null) return result;
     }
     // The first record in the file has no newline in front of it.
-    return readClaudeCustomTitleFromRecord(Buffer.concat(pieces.toReversed()));
+    return readClaudeCustomTitleFromChunks(pieces);
   } finally {
     await handle.close();
   }

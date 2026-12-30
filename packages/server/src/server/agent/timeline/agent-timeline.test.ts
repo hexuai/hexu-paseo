@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentTimelineItem, ConversationRewindCut } from "../agent-sdk-types.js";
 import type { ProviderSubagentDescriptor } from "../provider-subagents/store.js";
 import { limitAgentTimelineItemContent } from "../agent-timeline-content.js";
@@ -920,9 +920,11 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
       const published: TimelineRetirementCommit[] = [];
       const intent = await timeline.beginRewind(scope, "b");
       await timeline.recordRewindCut(scope, intent.id, { kind: "at_target" });
+      const readPrompts = vi.spyOn(backend, "promptRows");
       const completion = await timeline.completeRewind(scope, intent.id, {
         publish: (commit) => published.push(commit),
       });
+      expect(readPrompts).not.toHaveBeenCalled();
       await timeline.append(scope, [prompt("c", "t3"), reply("C", "t3")]);
 
       expect(completion).toMatchObject({
@@ -931,9 +933,7 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
         epoch: "e",
         retirementCount: 1,
       });
-      expect(published.map((commit) => texts(commit.retiredRows))).toEqual([
-        ["b", "tool_call", "B"],
-      ]);
+      expect(published.map((commit) => commit.retirement)).toEqual([{ seq: 6, retireFromSeq: 3 }]);
       expect(texts(await readAllTimelineRows(timeline, scope))).toEqual(["a", "A", "c", "C"]);
       expect(texts(backend.retiredRows(scope))).toEqual(["b", "tool_call", "B"]);
       expect(await timeline.describe(scope)).toEqual({
@@ -1132,10 +1132,15 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
     });
 
     it("retires from the boundary the provider actually kept", async () => {
-      const { timeline } = await conversation();
+      const { timeline, backend } = await conversation();
       await timeline.append(scope, [prompt("c", "t3"), reply("C", "t3")]);
+      const readPrompts = vi.spyOn(backend, "promptRows");
 
       const completion = await rewind(timeline, "c", { kind: "after", retainedMessageId: "a" });
+
+      expect(readPrompts.mock.calls).toEqual([
+        [scope, { direction: "after", cursorSeq: 1, limit: 1 }],
+      ]);
 
       expect(completion).toMatchObject({ kind: "retired", retirement: { retireFromSeq: 3 } });
       expect(texts(await readAllTimelineRows(timeline, scope))).toEqual(["a", "A"]);
@@ -1168,6 +1173,40 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
       await timeline.recordRewindCut(scope, intent.id, cut);
       await timeline.completeRewind(scope, intent.id);
       expect(texts(await readAllTimelineRows(timeline, scope))).toEqual(["before", "a", "b", "AB"]);
+      const inside = await timeline.beginRewind(scope, "b");
+      expect(await timeline.judgeRewind(scope, inside.id, ["before"])).toEqual({
+        kind: "applied",
+        cut: { kind: "after", retainedMessageId: "before" },
+      });
+    });
+
+    it("keeps all rows and the reply of a retained provider batch and judges it once", async () => {
+      const timeline = new AgentTimeline(createBackend());
+      await timeline.create(scope, {
+        entries: [
+          prompt("before", "t0"),
+          { ...prompt("a", "t1"), providerMessageId: "batch" },
+          { ...prompt("b", "t1"), providerMessageId: "batch" },
+          reply("AB", "t1"),
+          prompt("after", "t2"),
+          prompt("later", "t3"),
+        ],
+      });
+      const intent = await timeline.beginRewind(scope, "after");
+      const cut = { kind: "after", retainedMessageId: "batch" } as const;
+      expect(await timeline.judgeRewind(scope, intent.id, ["before", "batch"])).toEqual({
+        kind: "applied",
+        cut,
+      });
+      const partial = await timeline.judgeRewind(scope, intent.id, ["before", "batch", "after"]);
+      expect(partial.kind).toBe("unknown");
+      const intact = ["before", "batch", "after", "later"];
+      expect(await timeline.judgeRewind(scope, intent.id, intact)).toEqual({
+        kind: "unchanged",
+      });
+      await timeline.recordRewindCut(scope, intent.id, cut);
+      await timeline.completeRewind(scope, intent.id);
+      expect(texts(await timeline.readRows(scope))).toEqual(["before", "a", "b", "AB"]);
       const inside = await timeline.beginRewind(scope, "b");
       expect(await timeline.judgeRewind(scope, inside.id, ["before"])).toEqual({
         kind: "applied",
@@ -1365,6 +1404,32 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
       await timeline.recordChildEntries(child("rewound"), [reply("working", "t2")]);
       return { backend, timeline };
     }
+
+    it("matches tool providers and follows children recorded before their parents", async () => {
+      const { timeline } = await conversation();
+      await timeline.append(scope, [
+        { ...tool("qualified", "t2", "completed"), provider: "claude" },
+      ]);
+      await timeline.recordChild(child("leaf"), () =>
+        descriptor("leaf", { parentSubagentId: "middle" }),
+      );
+      await timeline.recordChild(child("middle"), () =>
+        descriptor("middle", { parentSubagentId: "root" }),
+      );
+      await timeline.recordChild(child("root"), () =>
+        descriptor("root", { toolCallId: "qualified" }),
+      );
+      await timeline.recordChild(child("different-provider"), () => ({
+        ...descriptor("different-provider", { toolCallId: "qualified" }),
+        provider: "codex",
+      }));
+
+      expect(await rewind(timeline, "b")).toMatchObject({
+        kind: "retired",
+        retiredChildIds: ["root", "middle", "leaf"],
+      });
+      expect(await children(timeline)).toContainEqual(["different-provider", false]);
+    });
 
     async function children(timeline: AgentTimeline): Promise<[string, boolean][]> {
       return (await timeline.listChildren("agent"))

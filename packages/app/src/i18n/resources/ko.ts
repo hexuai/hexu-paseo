@@ -383,6 +383,8 @@ export const ko: TranslationResources = {
   agentStream: {
     empty: "이 에이전트와 대화를 시작하세요...",
     scrollToBottom: "맨 아래로 스크롤",
+    outlineOlder: "이전 프롬프트",
+    outlineNewer: "이후 프롬프트",
     historyLoadFailed: "에이전트 기록을 로드할 수 없습니다.",
     messageCapped: "이 메시지는 길이 제한으로 잘렸습니다({{bytes}}바이트).",
     permission: {
@@ -775,6 +777,8 @@ export const ko: TranslationResources = {
         subtitle: "내장 브라우저를 사용하려면 이 워크스페이스를 Electron에서 여세요.",
       },
       session: "브라우저 세션 {{browserId}}",
+      localOnly:
+        "localhost URL을 입력하면 여기에서 미리 볼 수 있습니다. 다른 사이트는 브라우저에서 열립니다.",
       profiles: {
         default: "기본",
         label: "브라우저 프로필: {{profile}}",
@@ -1487,6 +1491,7 @@ export const ko: TranslationResources = {
       heading: "표시",
       sort: {
         label: "정렬",
+        name: "이름",
         created: "생성일",
         manual: "수동",
         lastPrompt: "마지막 프롬프트",

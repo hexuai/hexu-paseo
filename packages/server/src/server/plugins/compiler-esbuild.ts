@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { linkedCompilerModules } from "./compiler-modules.js";
 import { PLUGIN_SDK_SPECIFIERS } from "./plugin-sdk-specifiers.js";
 const nodeRequire = createRequire(import.meta.url);
 export const SERVER_HOST_MODULES = [...PLUGIN_SDK_SPECIFIERS, "zod"];
@@ -49,6 +50,7 @@ function resolveAsarUnpackedEsbuildBinary(): string | null {
 }
 
 export function loadEsbuild(): typeof import("esbuild") {
+  if (linkedCompilerModules.esbuild) return linkedCompilerModules.esbuild;
   const previousBinaryPath = process.env[ESBUILD_BINARY_PATH];
   const unpackedBinary = resolveAsarUnpackedEsbuildBinary();
   if (unpackedBinary) process.env[ESBUILD_BINARY_PATH] = unpackedBinary;

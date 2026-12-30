@@ -87,6 +87,41 @@ export function resolveStoredAgentUpdatedAt(
   return Number.isNaN(updatedMs) || activityMs > updatedMs ? activity : record.updatedAt;
 }
 
+export function resolveStoredAgentUpdatedAtMs(
+  record: Pick<StoredAgentRecord, "updatedAt" | "lastActivityAt">,
+): number {
+  const updatedMs = Date.parse(record.updatedAt);
+  const activity = record.lastActivityAt;
+  if (!activity || activity === record.updatedAt) return updatedMs;
+  const activityMs = Date.parse(activity);
+  if (Number.isNaN(activityMs)) return updatedMs;
+  return Number.isNaN(updatedMs) || activityMs > updatedMs ? activityMs : updatedMs;
+}
+
+export function extractTimestamps(record: StoredAgentRecord): {
+  createdAt: Date;
+  updatedAt: Date;
+  lastUserMessageAt: Date | null;
+  labels?: Record<string, string>;
+  metadata?: StoredAgentRecord["metadata"];
+  workspaceId?: string;
+  owner?: StoredAgentRecord["owner"];
+  background?: boolean;
+  internal?: boolean;
+} {
+  return {
+    createdAt: new Date(record.createdAt),
+    updatedAt: new Date(resolveStoredAgentUpdatedAtMs(record)),
+    lastUserMessageAt: record.lastUserMessageAt ? new Date(record.lastUserMessageAt) : null,
+    labels: record.labels,
+    metadata: record.metadata,
+    workspaceId: record.workspaceId,
+    owner: record.owner,
+    background: record.background,
+    internal: record.internal,
+  };
+}
+
 /**
  * Unread state survives a resume. Attention is set by the agent finishing or failing and
  * cleared by the user reading the chat (`workspace.clear_attention`); reloading the runtime

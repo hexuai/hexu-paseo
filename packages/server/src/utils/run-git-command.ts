@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { constants as fsConstants } from "node:fs";
+import { access, stat } from "node:fs/promises";
+import { delimiter, isAbsolute, join } from "node:path";
 import type { Logger } from "pino";
+import { isExecutableLaunchFailure } from "../executable-resolution/cache.js";
 import type { ProcessEnvRecord } from "../server/paseo-env.js";
 import {
   GitCommandRuntimeMetricsWindow,
@@ -23,6 +27,7 @@ import { terminateWithTreeKill, type ProcessTerminator } from "./tree-kill.js";
 import {
   GitProcessScheduler,
   type GitProcessPriority,
+  resolveGitExecutable as resolveConfiguredGitBinary,
   resolveGitProcessPolicy,
   type GitProcessPolicy,
 } from "./git-process-scheduler.js";
@@ -31,6 +36,102 @@ import { sharedSuspendGapDetector } from "./suspend-gap-detector.js";
 const DEFAULT_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAX_OUTPUT_BYTES = 20 * 1024 * 1024; // 20MB
 const DEFAULT_STDERR_LIMIT = 2048;
+const MAX_GIT_PATH_CACHE_ENTRIES = 16;
+
+const resolvedGitPathCache = new Map<string, string>();
+const inFlightGitPathLookups = new Map<string, Promise<string>>();
+let gitPathCacheGeneration = 0;
+
+function resetResolvedGitPathCache(): void {
+  gitPathCacheGeneration++;
+  resolvedGitPathCache.clear();
+  inFlightGitPathLookups.clear();
+}
+
+export function __resetGitExecutableCacheForTests(): void {
+  resetResolvedGitPathCache();
+}
+
+async function findBinaryInPosixPath(pathEnv: string, binary: string): Promise<string | null> {
+  const dirs = pathEnv.split(delimiter);
+  for (let i = 0; i < dirs.length; i++) {
+    const dir = dirs[i]!;
+    // Empty or relative PATH entries depend on cwd; let the OS resolve those.
+    if (!dir || !isAbsolute(dir)) return null;
+    const candidate = join(dir, binary);
+    try {
+      const info = await stat(candidate);
+      if (!info.isFile()) continue;
+      await access(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // Missing or non-executable in this PATH entry.
+    }
+  }
+  return null;
+}
+
+function getEffectivePathEnv(
+  env: ProcessEnvRecord | undefined,
+  envOverlay: ProcessEnvRecord | undefined,
+): string {
+  if (envOverlay && Object.prototype.hasOwnProperty.call(envOverlay, "PATH")) {
+    return envOverlay.PATH ?? "";
+  }
+  if (env && Object.prototype.hasOwnProperty.call(env, "PATH")) {
+    return env.PATH ?? "";
+  }
+  return process.env.PATH ?? "";
+}
+
+async function resolveGitExecutable(
+  env: ProcessEnvRecord | undefined,
+  envOverlay: ProcessEnvRecord | undefined,
+): Promise<string> {
+  const binary = getConfiguredGitExecutable();
+  if (process.platform === "win32") return binary;
+  const pathEnv = getEffectivePathEnv(env, envOverlay);
+  if (!pathEnv) return binary;
+  const cacheKey = `${binary}\0${pathEnv}`;
+  const cached = resolvedGitPathCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const pending = inFlightGitPathLookups.get(cacheKey);
+  if (pending !== undefined) return pending;
+  const generation = gitPathCacheGeneration;
+  const lookup = (async () => {
+    const primary = await findBinaryInPosixPath(pathEnv, binary);
+    if (primary !== null) return primary;
+    if (binary !== "git") {
+      const fallback = await findBinaryInPosixPath(pathEnv, "git");
+      if (fallback !== null) return fallback;
+    }
+    return "git";
+  })()
+    .then((resolved) => {
+      if (generation === gitPathCacheGeneration) {
+        if (resolvedGitPathCache.size >= MAX_GIT_PATH_CACHE_ENTRIES) {
+          resolvedGitPathCache.clear();
+        }
+        resolvedGitPathCache.set(cacheKey, resolved);
+      }
+      return resolved;
+    })
+    .finally(() => {
+      if (inFlightGitPathLookups.get(cacheKey) === lookup) {
+        inFlightGitPathLookups.delete(cacheKey);
+      }
+    });
+  inFlightGitPathLookups.set(cacheKey, lookup);
+  return lookup;
+}
+
+function invalidateGitExecutableCache(resolvedPath: string): void {
+  gitPathCacheGeneration++;
+  for (const [key, value] of resolvedGitPathCache) {
+    if (value === resolvedPath) resolvedGitPathCache.delete(key);
+  }
+  inFlightGitPathLookups.clear();
+}
 
 let gitProcessScheduler = new GitProcessScheduler(resolveGitProcessPolicy({ env: process.env }));
 let gitRuntimeMetrics = createGitCommandRuntimeMetricsWindow(gitProcessScheduler.policy);
@@ -47,9 +148,24 @@ function createGitCommandRuntimeMetricsWindow(policy: GitProcessPolicy) {
   });
 }
 
-export function configureGitProcessPolicy(policy: GitProcessPolicy): void {
-  gitProcessScheduler = new GitProcessScheduler(policy);
-  gitRuntimeMetrics = createGitCommandRuntimeMetricsWindow(policy);
+export function getConfiguredGitExecutable(): "git" | "ugit" {
+  return resolveConfiguredGitBinary(gitProcessScheduler.policy);
+}
+
+export function configureGitProcessPolicy(policy: Partial<GitProcessPolicy>): void {
+  const prevUseUgit = gitProcessScheduler.policy.useUgit;
+  const merged: GitProcessPolicy = {
+    maxProcessesPerSecond:
+      policy.maxProcessesPerSecond ?? gitProcessScheduler.policy.maxProcessesPerSecond,
+    maxProcessConcurrency:
+      policy.maxProcessConcurrency ?? gitProcessScheduler.policy.maxProcessConcurrency,
+    useUgit: policy.useUgit ?? prevUseUgit,
+  };
+  if (merged.useUgit !== prevUseUgit) {
+    resetResolvedGitPathCache();
+  }
+  gitProcessScheduler = new GitProcessScheduler(merged);
+  gitRuntimeMetrics = createGitCommandRuntimeMetricsWindow(merged);
 }
 
 export interface GitCommandOptions {
@@ -62,6 +178,8 @@ export interface GitCommandOptions {
   maxOutputBytes?: number;
   /** Raise it when a caller reads stderr as data. The default keeps only a diagnostic preview. */
   maxStderrBytes?: number;
+  /** Consume stdout chunks instead of collecting and returning stdout. */
+  onStdout?: (chunk: Buffer) => void;
   acceptExitCodes?: number[];
   /** Aborting it before the process spawns rejects the command. A running process is left alone. */
   signal?: AbortSignal;
@@ -364,7 +482,7 @@ function executeGitCommand<Output>(
       const logger = typeof options.logger?.trace === "function" ? options.logger : undefined;
       const traceContext = logger
         ? {
-            command: "git",
+            command: getConfiguredGitExecutable(),
             args,
             cwd: options.cwd,
             timeout,
@@ -481,9 +599,10 @@ function executeGitCommand<Output>(
         return;
       }
 
+      const gitExecutable = launch.gitExecutable;
       let child: ReturnType<typeof spawnProcess>;
       try {
-        child = spawnProcess("git", [...launch.configArgs, ...args], {
+        child = spawnProcess(gitExecutable, [...launch.configArgs, ...args], {
           cwd: options.cwd,
           envOverlay,
           shell: false,
@@ -496,6 +615,9 @@ function executeGitCommand<Output>(
           child.once("spawn", () => spawnGitCommandTrace(commandTrace, child.pid));
         }
       } catch (error) {
+        if (gitExecutable !== "git" && isExecutableLaunchFailure(error)) {
+          invalidateGitExecutableCache(gitExecutable);
+        }
         rejectSpawnFailure(error);
         return;
       }
@@ -528,7 +650,7 @@ function executeGitCommand<Output>(
       }, timeout);
 
       stdout.on("data", (chunk: Buffer | string) => {
-        if (settled || truncated) return;
+        if (settled || truncated || processError) return;
 
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         const remainingBytes = maxOutputBytes - stdoutBytes;
@@ -539,16 +661,21 @@ function executeGitCommand<Output>(
           return;
         }
 
-        if (buffer.length > remainingBytes) {
-          stdoutChunks.push(buffer.subarray(0, remainingBytes));
-          stdoutBytes += remainingBytes;
-          truncated = true;
+        const accepted =
+          buffer.length > remainingBytes ? buffer.subarray(0, remainingBytes) : buffer;
+        try {
+          if (options.onStdout) options.onStdout(accepted);
+          else stdoutChunks.push(accepted);
+        } catch (error) {
+          processError = error instanceof Error ? error : new Error(String(error));
           void terminate();
           return;
         }
-
-        stdoutChunks.push(buffer);
-        stdoutBytes += buffer.length;
+        stdoutBytes += accepted.length;
+        if (accepted.length < buffer.length) {
+          truncated = true;
+          void terminate();
+        }
       });
 
       stderr.on("data", (chunk: Buffer | string) => {
@@ -568,6 +695,9 @@ function executeGitCommand<Output>(
       });
 
       child.on("error", (error) => {
+        if (gitExecutable !== "git" && isExecutableLaunchFailure(error)) {
+          invalidateGitExecutableCache(gitExecutable);
+        }
         processError = error;
         if (logger && traceContext) {
           logger.trace(
@@ -595,6 +725,8 @@ function executeGitCommand<Output>(
       child.on("exit", markProcessExited);
 
       child.on("close", async (exitCode, signal) => {
+        // A proxied spawn and close can arrive together, before waitForSpawnedPid resolves.
+        if (child.pid !== undefined) spawnGitCommandTrace(commandTrace, child.pid);
         if (timer) clearTimeout(timer);
         if (termination) await termination;
         markProcessExited(exitCode, signal);
@@ -693,6 +825,7 @@ function executeGitCommand<Output>(
 }
 
 interface GitLaunch {
+  gitExecutable: string;
   configArgs: string[];
   envOverlay: ProcessEnvRecord;
 }
@@ -704,13 +837,18 @@ async function resolveGitLaunch(
   options: GitCommandOptions,
   repositoryRootGitDir: string | null,
 ): Promise<GitLaunch> {
+  const [gitExecutable, safeBareRepositorySupported] = await Promise.all([
+    resolveGitExecutable(options.env, options.envOverlay),
+    readSafeBareRepositorySupport(),
+  ]);
   const discovery = await resolveGitDiscovery({
     cwd: options.cwd,
     repositoryRootGitDir,
     gitDirSet: Boolean(options.envOverlay?.GIT_DIR ?? options.env?.GIT_DIR ?? process.env.GIT_DIR),
-    safeBareRepositorySupported: await readSafeBareRepositorySupport(),
+    safeBareRepositorySupported,
   });
   return {
+    gitExecutable,
     configArgs: [...toGitConfigArgs(DEFAULT_GIT_LAUNCH_CONFIG_ENTRIES), ...discovery.configArgs],
     envOverlay: discovery.envOverlay,
   };
@@ -732,7 +870,7 @@ export function runGitWithLiteralPaths(
 }
 
 function formatGitCommand(args: string[]): string {
-  return ["git", ...args].join(" ");
+  return [getConfiguredGitExecutable(), ...args].join(" ");
 }
 
 function getGitOperation(args: string[]): string {
