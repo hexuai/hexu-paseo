@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import {
+  cleanupPendingWorktreeCreations,
   createWorktree as createWorktreePrimitive,
   deriveWorktreeProjectHash,
   deletePaseoWorktree as deletePaseoWorktreePrimitive,
@@ -921,6 +922,121 @@ describe("slugify", () => {
     for (const input of inputs) {
       const slug = slugify(input);
       expect(slugify(slug)).toBe(slug);
+    }
+  });
+});
+
+describe("H18: worktree creation rollback and startup pending cleanup", () => {
+  it("removes created worktree directory and branch when a post-add step fails", async () => {
+    const tempRoot = createTempDirSync("paseo-h18-rollback-");
+    try {
+      const repoDir = join(tempRoot, "repo");
+      const paseoHome = join(tempRoot, ".paseo");
+      mkdirSync(repoDir, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "README.md"), "hello\n");
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+      execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "init"], { cwd: repoDir });
+
+      // Place an unreadable .paseo.json in the source repo so seedPaseoConfigFile fails
+      // AFTER git worktree add and metadata writes succeed.
+      const brokenConfigDir = join(repoDir, ".paseo.json");
+      mkdirSync(brokenConfigDir, { recursive: true });
+
+      const worktreePath = join(tempRoot, "wt-fail");
+      await expect(
+        createWorktreePrimitive({
+          cwd: repoDir,
+          worktreeSlug: "wt-fail",
+          worktreePath,
+          paseoHome,
+          source: { kind: "branch-off", branchName: "branch-h18-fail", baseBranch: "main" },
+          untrustedSource: { kind: "fork_pr", remote: "origin", ref: "refs/pull/1/head" },
+        }),
+      ).rejects.toThrow();
+
+      // Both the created worktree checkout and the newly created branch must be cleaned up.
+      expect(existsSync(worktreePath)).toBe(false);
+      const branches = execFileSync(
+        "git",
+        ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        {
+          cwd: repoDir,
+          encoding: "utf8",
+        },
+      )
+        .split("\n")
+        .map((b) => b.trim())
+        .filter(Boolean);
+      expect(branches).toEqual(["main"]);
+    } finally {
+      removeTempDirSync(tempRoot);
+    }
+  });
+
+  it("cleans up recorded orphaned worktree creations at startup while keeping registered ones", async () => {
+    const tempRoot = createTempDirSync("paseo-h18-startup-");
+    try {
+      const repoDir = join(tempRoot, "repo");
+      const paseoHome = join(tempRoot, ".paseo");
+      mkdirSync(repoDir, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "README.md"), "hello\n");
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+      execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "init"], { cwd: repoDir });
+
+      // Simulate a crash right after git worktree add by creating a worktree while deferring journal clear.
+      let orphanJournalKept = false;
+      const orphan = await createWorktreePrimitive({
+        cwd: repoDir,
+        worktreeSlug: "orphan-wt",
+        paseoHome,
+        source: { kind: "branch-off", branchName: "branch-h18-orphan", baseBranch: "main" },
+        onPendingCreationJournal: () => {
+          orphanJournalKept = true;
+        },
+      });
+      expect(orphanJournalKept).toBe(true);
+      expect(existsSync(orphan.worktreePath)).toBe(true);
+
+      // Also simulate a crash after workspace registration succeeded (journal still on disk).
+      const registered = await createWorktreePrimitive({
+        cwd: repoDir,
+        worktreeSlug: "registered-wt",
+        paseoHome,
+        source: { kind: "branch-off", branchName: "branch-h18-registered", baseBranch: "main" },
+        onPendingCreationJournal: () => {},
+      });
+
+      const matchRegistered = createRealpathAwarePathMatcher(registered.worktreePath);
+      const summary = await cleanupPendingWorktreeCreations({
+        paseoHome,
+        isRegisteredWorktree: (candidate) => matchRegistered(candidate),
+      });
+
+      expect(summary).toEqual({ cleaned: 1, skipped: 1 });
+      expect(existsSync(orphan.worktreePath)).toBe(false);
+      expect(existsSync(registered.worktreePath)).toBe(true);
+
+      const branches = execFileSync(
+        "git",
+        ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        {
+          cwd: repoDir,
+          encoding: "utf8",
+        },
+      )
+        .split("\n")
+        .map((b) => b.trim())
+        .filter(Boolean);
+      expect(branches).not.toContain("branch-h18-orphan");
+      expect(branches).toContain("branch-h18-registered");
+    } finally {
+      removeTempDirSync(tempRoot);
     }
   });
 });

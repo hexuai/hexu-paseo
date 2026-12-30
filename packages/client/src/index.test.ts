@@ -2132,6 +2132,53 @@ test("agent reload reopens through the daemon RPC then returns the observed snap
   }
 });
 
+test("H3: agent.reload({ onlyIfIdle: true }) gates on reloadAgentOnlyIfIdle and surfaces agent_busy", async () => {
+  // Older host without reloadAgentOnlyIfIdle must fail closed before sending refresh_agent_request.
+  const unsupported = await connectClient({});
+  try {
+    const sentBefore = unsupported.ws.sent.length;
+    await expect(
+      unsupported.client.agents.ref("agent_sdk").reload({ onlyIfIdle: true }),
+    ).rejects.toMatchObject({
+      feature: "reloadAgentOnlyIfIdle",
+    });
+    expect(unsupported.ws.sent).toHaveLength(sentBefore);
+  } finally {
+    await unsupported.client.close();
+  }
+
+  // Supported host receives onlyIfIdle: true and surfaces code: "agent_busy" on refusal.
+  const supported = await connectClient({ reloadAgentOnlyIfIdle: true });
+  try {
+    const reloading = supported.client.agents
+      .ref("agent_sdk")
+      .reload({ requestId: "reload-idle-busy", onlyIfIdle: true });
+    expect(parseSentSessionMessage(supported.ws.sent.at(-1))).toMatchObject({
+      type: "refresh_agent_request",
+      agentId: "agent_sdk",
+      requestId: "reload-idle-busy",
+      onlyIfIdle: true,
+    });
+    supported.ws.message(
+      sessionMessage({
+        type: "rpc_error",
+        payload: {
+          requestId: "reload-idle-busy",
+          requestType: "refresh_agent_request",
+          error: "Cannot reload agent agent_sdk while a turn is running",
+          code: "agent_busy",
+        },
+      }),
+    );
+    await expect(reloading).rejects.toMatchObject({
+      code: "agent_busy",
+      requestType: "refresh_agent_request",
+    });
+  } finally {
+    await supported.client.close();
+  }
+});
+
 const BACKGROUND_WORK_FEATURES = { ownedSubscriptions: true, agentBackgroundWork: true };
 const SHELL_ITEM = {
   id: "bash-1",

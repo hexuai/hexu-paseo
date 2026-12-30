@@ -555,6 +555,10 @@ export class AgentTimeline {
     );
   }
 
+  markTurnPromptsRejected(scope: TimelineScope, turnId: string): Promise<number> {
+    return this.run(scope, () => this.backendFor(scope).markTurnPromptsRejected(scope, turnId));
+  }
+
   /** Records a completed turn's metrics on its footer row. Null when the turn has none. */
   stampTurnMetrics(
     scope: TimelineScope,

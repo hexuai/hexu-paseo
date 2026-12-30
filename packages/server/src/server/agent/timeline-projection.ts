@@ -887,6 +887,31 @@ export class TimelineProjection {
   }
 
   /**
+   * Marks prompts belonging to a post-switch turn that failed before the provider established a
+   * session as rejected, so the next retry still attaches the pre-switch handoff transcript.
+   */
+  markTurnPromptsRejected(turnId: string): number {
+    const activeSegmentStartSeq = this.getActiveSegmentStartSeq();
+    if (activeSegmentStartSeq <= 0) return 0;
+    let updated = 0;
+    for (let index = 0; index < this.rows.length; index += 1) {
+      const row = this.rows[index];
+      if (
+        row.seqStart <= activeSegmentStartSeq ||
+        row.item.type !== "user_message" ||
+        row.turnId !== turnId ||
+        row.rejected ||
+        row.providerMessageId !== undefined
+      ) {
+        continue;
+      }
+      this.rows[index] = { ...row, rejected: true };
+      updated += 1;
+    }
+    return updated;
+  }
+
+  /**
    * Puts a completed turn's metrics on the row the app hangs that turn's footer on.
    * Returns null when the turn has no such row.
    */

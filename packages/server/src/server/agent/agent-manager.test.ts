@@ -8530,6 +8530,208 @@ test("archiveAgent does not cascade to a detached former child", async () => {
   expect((await storage.get(child.id))?.archivedAt).toBeFalsy();
 });
 
+test("H15: archiveAgent settles all remaining children when first child fails and retry archives the failed child", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-cascade-fault-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  let failChild1Close = true;
+  let child1SessionRef: AgentSession | null = null;
+  const baseClient = new TestAgentClient();
+  const faultyClient: AgentClient = {
+    provider: baseClient.provider,
+    capabilities: baseClient.capabilities,
+    isAvailable: () => baseClient.isAvailable(),
+    createSession: async (config) => {
+      const session = await baseClient.createSession(config);
+      if (config.title === "Child 1") {
+        child1SessionRef = session;
+        const origClose = session.close.bind(session);
+        session.close = async () => {
+          if (failChild1Close) {
+            failChild1Close = false;
+            throw new Error("child 1 refused to close");
+          }
+          return origClose();
+        };
+      }
+      return session;
+    },
+    resumeSession: (handle, config) => baseClient.resumeSession(handle, config),
+  };
+
+  const manager = new AgentManager({
+    clients: { codex: faultyClient },
+    registry: storage,
+    logger,
+  });
+
+  const parent = await manager.createAgent(
+    { provider: "codex", cwd: workdir, title: "Parent" },
+    undefined,
+    { workspaceId: undefined },
+  );
+  const child1 = await manager.createAgent(
+    { provider: "codex", cwd: workdir, title: "Child 1" },
+    undefined,
+    { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } },
+  );
+  const child2 = await manager.createAgent(
+    { provider: "codex", cwd: workdir, title: "Child 2" },
+    undefined,
+    { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } },
+  );
+  const child3 = await manager.createAgent(
+    { provider: "codex", cwd: workdir, title: "Child 3" },
+    undefined,
+    { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } },
+  );
+
+  expect(child1SessionRef).not.toBeNull();
+  await expect(manager.archiveAgent(parent.id)).rejects.toThrow("child 1 refused to close");
+
+  // Children 2 and 3 must already be settled even though child 1 failed.
+  expect((await storage.get(parent.id))?.archivedAt).toEqual(expect.any(String));
+  expect((await storage.get(child2.id))?.archivedAt).toEqual(expect.any(String));
+  expect((await storage.get(child3.id))?.archivedAt).toEqual(expect.any(String));
+  expect(manager.getAgent(child2.id)).toBeNull();
+  expect(manager.getAgent(child3.id)).toBeNull();
+  expect(manager.getAgent(child1.id)).not.toBeNull();
+
+  // Retrying archiveAgent on the already-archived parent must still cascade and finish child 1.
+  await manager.archiveAgent(parent.id);
+  expect((await storage.get(child1.id))?.archivedAt).toEqual(expect.any(String));
+  expect(manager.getAgent(child1.id)).toBeNull();
+
+  // Startup reconciliation also catches orphaned active children of an archived parent.
+  const orphanChild = await manager.createAgent(
+    { provider: "codex", cwd: workdir, title: "Orphan Child" },
+    undefined,
+    { labels: { [PARENT_AGENT_ID_LABEL]: parent.id } },
+  );
+  await manager.closeAgent(orphanChild.id);
+  await manager.flush();
+  expect((await storage.get(orphanChild.id))?.archivedAt).toBeFalsy();
+
+  await manager.reconcileArchivedParentChildren();
+  expect((await storage.get(orphanChild.id))?.archivedAt).toEqual(expect.any(String));
+});
+
+test("H3: reloadAgentSession with onlyIfIdle refuses atomically when a turn is running or starts during reload setup", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-only-if-idle-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  let releaseTurn!: () => void;
+  let holdTurn = false;
+  let interruptCount = 0;
+  let releasePrepareGate: (() => void) | null = null;
+  let prepareEntered!: () => void;
+  const prepareEnteredPromise = new Promise<void>((resolve) => {
+    prepareEntered = resolve;
+  });
+
+  const baseClient = new TestAgentClient();
+  const gatedClient: AgentClient = {
+    provider: baseClient.provider,
+    capabilities: baseClient.capabilities,
+    isAvailable: () => baseClient.isAvailable(),
+    createSession: async (config) => {
+      const session = await baseClient.createSession(config);
+      let listener: ((event: AgentStreamEvent) => void) | null = null;
+      const origSubscribe = session.subscribe.bind(session);
+      session.subscribe = (cb) => {
+        listener = cb;
+        return origSubscribe(cb);
+      };
+      session.startTurn = async () => {
+        const turnId = "turn-held-h3";
+        if (holdTurn) {
+          void new Promise<void>((resolve) => {
+            releaseTurn = () => {
+              listener?.({
+                type: "timeline",
+                provider: "codex",
+                turnId,
+                item: { type: "assistant_message", text: "finished cleanly" },
+              });
+              listener?.({ type: "turn_completed", provider: "codex", turnId });
+              resolve();
+            };
+          });
+        } else {
+          queueMicrotask(() => {
+            listener?.({
+              type: "timeline",
+              provider: "codex",
+              turnId,
+              item: { type: "assistant_message", text: "instant" },
+            });
+            listener?.({ type: "turn_completed", provider: "codex", turnId });
+          });
+        }
+        return { turnId };
+      };
+      session.interrupt = async () => {
+        interruptCount += 1;
+      };
+      return session;
+    },
+    resumeSession: (handle, config) => baseClient.resumeSession(handle, config),
+  };
+
+  let holdReloadHook = false;
+  const manager = new AgentManager({
+    clients: { codex: gatedClient },
+    registry: storage,
+    logger,
+    pluginSessions: {
+      openSession: async () => {
+        if (holdReloadHook) {
+          holdReloadHook = false;
+          prepareEntered();
+          await new Promise<void>((resolve) => {
+            releasePrepareGate = resolve;
+          });
+        }
+        return { tools: [], env: {}, instructions: [] };
+      },
+      closeSession: () => {},
+      sessionLaunched: () => {},
+      sessionLaunchFailed: () => {},
+    } as never,
+  });
+
+  const agent = await manager.createAgent(
+    { provider: "codex", cwd: workdir, title: "Idle Race" },
+    undefined,
+    { workspaceId: undefined },
+  );
+
+  // 1. Hold reload in setup, start a turn while reload is paused, then release reload.
+  holdReloadHook = true;
+  const reloadPromise = manager.reloadAgentSession(agent.id, undefined, { onlyIfIdle: true });
+  await prepareEnteredPromise;
+
+  holdTurn = true;
+  const turnPromise = manager.runAgent(agent.id, "started mid-reload");
+  await expect.poll(() => manager.hasInFlightRun(agent.id)).toBe(true);
+
+  releasePrepareGate?.();
+  await expect(reloadPromise).rejects.toBeInstanceOf(AgentTurnBusyError);
+  expect(interruptCount).toBe(0);
+  expect(manager.hasInFlightRun(agent.id)).toBe(true);
+
+  // 2. Calling onlyIfIdle while already busy rejects immediately without interrupting.
+  await expect(
+    manager.reloadAgentSession(agent.id, undefined, { onlyIfIdle: true }),
+  ).rejects.toBeInstanceOf(AgentTurnBusyError);
+  expect(interruptCount).toBe(0);
+
+  // 3. The running turn completes cleanly, after which onlyIfIdle reload succeeds.
+  releaseTurn();
+  const runResult = await turnPromise;
+  expect(runResult.canceled).toBeFalsy();
+  const reloaded = await manager.reloadAgentSession(agent.id, undefined, { onlyIfIdle: true });
+  expect(reloaded.id).toBe(agent.id);
+});
+
 test("runAgent persists finished attention and idle status without an external snapshot subscriber", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-finished-attention-"));
   const storagePath = join(workdir, "agents");

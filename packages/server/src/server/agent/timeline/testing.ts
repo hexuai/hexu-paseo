@@ -225,6 +225,9 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
       this.inner.attachProviderMessageId(scope, clientMessageId, providerMessageId, options),
     );
   }
+  markTurnPromptsRejected(scope: TimelineScope, turnId: string): Promise<number> {
+    return this.defer(() => this.inner.markTurnPromptsRejected(scope, turnId));
+  }
   stampTurnMetrics(
     scope: TimelineScope,
     metrics: AgentMetric[],

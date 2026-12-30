@@ -2565,6 +2565,9 @@ export const RefreshAgentRequestMessageSchema = z.object({
   type: z.literal("refresh_agent_request"),
   agentId: z.string(),
   requestId: z.string(),
+  // Refuse instead of canceling a turn that is already running (checked atomically
+  // in the agent's lifecycle lane). Gate on `features.reloadAgentOnlyIfIdle`.
+  onlyIfIdle: z.boolean().optional(),
 });
 
 export const CancelAgentRequestMessageSchema = z.object({
@@ -5196,6 +5199,8 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(terminalsSurviveRestart): added in v0.12.0, remove gate after 2027-04-21.
         terminalsSurviveRestart: z.boolean().optional(),
         agentsSurviveRestart: z.boolean().optional(),
+        // COMPAT(reloadAgentOnlyIfIdle): added in v0.23.0-tp, remove gate after 2027-06-30.
+        reloadAgentOnlyIfIdle: z.boolean().optional(),
         // COMPAT(agentForkContext): added in v0.1.102, remove gate after 2026-12-28.
         agentForkContext: z.boolean().optional(),
         // COMPAT(agentForkContextCursor): added in v0.1.108, remove gate after 2027-01-14.
