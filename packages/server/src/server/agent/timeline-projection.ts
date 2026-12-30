@@ -27,13 +27,26 @@ export type TimelineProjectionMode = "canonical" | "projected";
 export const SEARCH_SOURCE_PAGE_SIZE = 512;
 
 export interface TimelineSearchRow {
+  seqStart: number;
   seqEnd: number;
   item: { type: "user_message" | "assistant_message"; text: string };
+}
+
+/** A message's text, bounded as every read of its item is. */
+export function toTimelineSearchRow(
+  seqStart: number,
+  seqEnd: number,
+  item: Extract<AgentTimelineItem, { type: "user_message" | "assistant_message" }>,
+): TimelineSearchRow {
+  const bounded = limitAgentTimelineItemContent(item) as typeof item;
+  return { seqStart, seqEnd, item: { type: item.type, text: bounded.text } };
 }
 
 export interface TimelineSearchPage {
   rows: TimelineSearchRow[];
   endSeq: number;
+  /** Set when this read built and stored the page's mask. */
+  masked?: boolean;
 }
 
 export interface TimelineSeqRange {
@@ -746,7 +759,7 @@ export class TimelineProjection {
         row?.seqEnd === range.endSeq &&
         (row.item.type === "user_message" || row.item.type === "assistant_message")
       )
-        rows.push({ seqEnd: row.seqEnd, item: { type: row.item.type, text: row.item.text } });
+        rows.push(toTimelineSearchRow(row.seqStart, row.seqEnd, row.item));
     }
     const endSeq =
       index - start === SEARCH_SOURCE_PAGE_SIZE ? this.sourceRanges[index - 1].endSeq : throughSeq;
@@ -826,8 +839,8 @@ export class TimelineProjection {
             : firstRowAnchoredAtOrAfter(rows, range.beforeSeq);
         return rows.slice(start, end);
       },
-      readRowAt: (seqStart: number): ProjectedTimelineRow =>
-        rows[firstRowAnchoredAtOrAfter(rows, seqStart)],
+      readRowsAt: (seqStarts: readonly number[]): ProjectedTimelineRow[] =>
+        seqStarts.map((seqStart) => rows[firstRowAnchoredAtOrAfter(rows, seqStart)]),
     };
   }
 

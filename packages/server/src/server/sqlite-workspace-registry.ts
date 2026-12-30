@@ -2,6 +2,10 @@ import type { Logger } from "pino";
 
 import { DatabaseClosedError, type DaemonDatabase } from "./database/index.js";
 import {
+  importPreviousForkWorkspaces,
+  isPreviousTableAuthoritative,
+} from "./previous-fork-import.js";
+import {
   existsLegacyWorkspaceRegistry,
   assertWorkspaceRegistryNotMigrated,
   loadWorkspaceRecords,
@@ -37,6 +41,7 @@ export { workspaceRegistrySchema } from "./workspace-registry-table.js";
  * are read when asked for, so the cost of a change does not grow with the history.
  */
 export class SqliteWorkspaceRegistry implements WorkspaceRegistry, WorkspaceLabelRegistry {
+  private readonly database: DaemonDatabase;
   private readonly table: WorkspaceRegistryTable;
   private readonly legacyFiles: WorkspaceRegistryFiles;
   private readonly logger: Logger;
@@ -58,6 +63,7 @@ export class SqliteWorkspaceRegistry implements WorkspaceRegistry, WorkspaceLabe
 
   /** `paseoHome` locates the JSON files imported on the first start with `paseo.db`. */
   constructor(options: { database: DaemonDatabase; paseoHome: string; logger: Logger }) {
+    this.database = options.database;
     this.table = new WorkspaceRegistryTable(options.database);
     this.legacyFiles = workspaceRegistryFiles(options.paseoHome);
     this.logger = options.logger.child({ module: "workspace-registry", component: "workspaces" });
@@ -74,6 +80,7 @@ export class SqliteWorkspaceRegistry implements WorkspaceRegistry, WorkspaceLabe
 
   async hasPersistedState(): Promise<boolean> {
     if (this.table.count() > 0 || this.table.readLegacyImport() !== null) return true;
+    if (isPreviousTableAuthoritative(this.database, "workspace_registry_state")) return true;
     return existsLegacyWorkspaceRegistry(this.legacyFiles);
   }
 
@@ -493,6 +500,12 @@ export class SqliteWorkspaceRegistry implements WorkspaceRegistry, WorkspaceLabe
   }
 
   private async load(): Promise<void> {
+    await importPreviousForkWorkspaces({
+      database: this.database,
+      table: this.table,
+      files: this.legacyFiles,
+      logger: this.logger,
+    });
     const imported = this.table.readLegacyImport() ?? (await this.importLegacyRecords());
     await this.retireLegacyFiles(imported);
     this.active = byWorkspaceId(this.table.readActive());

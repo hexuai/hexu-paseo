@@ -34,6 +34,7 @@ import type {
   TimelineSeed,
 } from "./internal/backend.js";
 import { MemoryTimelineBackend } from "./internal/memory-backend.js";
+import type { SearchPageFilter } from "./internal/page-filter.js";
 import { SqliteTimelineBackend, timelineSchema } from "./internal/sqlite-backend.js";
 
 /**
@@ -257,8 +258,10 @@ export class DeferredTimelineBackend implements AgentTimelineBackend {
     scope: TimelineScope,
     afterSeq: number,
     throughSeq: number,
+    filter?: SearchPageFilter,
+    mayMask?: boolean,
   ): Promise<TimelineSearchPage> {
-    return this.defer(() => this.inner.searchRows(scope, afterSeq, throughSeq));
+    return this.defer(() => this.inner.searchRows(scope, afterSeq, throughSeq, filter, mayMask));
   }
   readRows(scope: TimelineScope): Promise<ProjectedTimelineRow[]> {
     return this.defer(() => this.inner.readRows(scope));

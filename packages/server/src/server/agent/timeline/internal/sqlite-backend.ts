@@ -25,6 +25,7 @@ import {
   type TimelineSearchPage,
   type TimelineSearchRow,
   foldTimelineRow,
+  toTimelineSearchRow,
   mergeAssistantEntries,
   type ProjectedTimelineRow,
   type TimelineRetirement,
@@ -199,6 +200,8 @@ export const timelineSchema: SchemaModule = {
            (scope_id, seq_start, seq_end, item_type) WHERE retired_by IS NULL`,
         ),
     },
+    // Earlier masks describe unbounded text, and some a different entity decoding.
+    { up: (sql) => sql.exec("DELETE FROM timeline_search_pages") },
   ],
 };
 
@@ -795,6 +798,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     afterSeq: number,
     throughSeq: number,
     filter?: SearchPageFilter,
+    mayMask = true,
   ): TimelineSearchPage {
     const result = this.database.read((sql) => {
       const record = requireScope(sql, scope);
@@ -856,7 +860,8 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
           ));
       return { page, cache: aligned ? record : undefined };
     });
-    if (result.cache) {
+    let masked = false;
+    if (result.cache && mayMask) {
       const { id, epoch } = result.cache;
       const { rows, endSeq } = result.page;
       const bits = buildSearchPageFilter(rows);
@@ -872,13 +877,14 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
             epoch,
           );
         });
+        masked = true;
       } catch {
         // A read can still succeed when SQLite cannot write the optional index.
         this.searchIndexWritable = false;
       }
     }
     const { rows, endSeq } = result.page;
-    return { rows, endSeq };
+    return masked ? { rows, endSeq, masked } : { rows, endSeq };
   }
 
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {
@@ -897,7 +903,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         options.beforeSeq === undefined
           ? sql.all<RowRecord>(ROWS_BEFORE_UNBOUNDED_SQL, id, limit)
           : sql.all<RowRecord>(ROWS_BEFORE_SQL, id, options.beforeSeq, limit);
-      return records.map((record) => withText(sql, id, parseRow(record)));
+      return withTexts(sql, id, records.map(parseRow));
     });
   }
 
@@ -913,7 +919,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         options.afterSeq === undefined
           ? sql.all<RowRecord>(ROWS_AFTER_UNBOUNDED_SQL, id, limit)
           : sql.all<RowRecord>(ROWS_AFTER_SQL, id, options.afterSeq, limit);
-      return records.map((record) => withText(sql, id, parseRow(record)));
+      return withTexts(sql, id, records.map(parseRow));
     });
   }
 
@@ -1078,10 +1084,10 @@ function readSearchPage(
     end_seq: number;
     seq_start: number | null;
     item_type: TimelineSearchRow["item"]["type"] | null;
-    text_json: string | null;
+    item_json: string | null;
   }>(
     "SELECT ranges.end_seq, rows.seq_start, rows.item_type, " +
-      "CASE WHEN rows.item_type = 'user_message' THEN rows.row -> '$.item.text' END AS text_json " +
+      "rows.row -> '$.item' AS item_json " +
       "FROM timeline_source_ranges AS ranges " +
       "LEFT JOIN timeline_rows AS rows INDEXED BY timeline_rows_search_cover " +
       "ON rows.scope_id = ranges.scope_id " +
@@ -1110,25 +1116,14 @@ function readSearchPage(
   }
   const assistantText =
     assistantKeys.length > 0
-      ? readAssistantTextBySeq(sql, id, assistantKeys, minAssistantSeq, maxAssistantSeq)
+      ? readTextBySeq(sql, id, assistantKeys, minAssistantSeq, maxAssistantSeq)
       : undefined;
   const rows: TimelineSearchRow[] = [];
-  for (const { end_seq, seq_start, item_type, text_json } of ranges) {
+  for (const { end_seq, seq_start, item_type, item_json } of ranges) {
     if (end_seq > throughSeq || item_type === null) continue;
-    if (item_type === "assistant_message") {
-      rows.push({
-        seqEnd: end_seq,
-        item: {
-          type: item_type,
-          text: seq_start !== null ? (assistantText?.get(seq_start) ?? "") : "",
-        },
-      });
-    } else if (text_json !== null) {
-      rows.push({
-        seqEnd: end_seq,
-        item: { type: item_type, text: JSON.parse(text_json) as string },
-      });
-    }
+    const item = JSON.parse(item_json!) as Parameters<typeof toTimelineSearchRow>[2];
+    if (item.type === "assistant_message") item.text = assistantText?.get(seq_start!) ?? "";
+    rows.push(toTimelineSearchRow(seq_start!, end_seq, item));
   }
   return {
     rows,
@@ -1140,30 +1135,30 @@ function readSearchPage(
   };
 }
 
-function readAssistantTextBySeq(
+function readTextBySeq(
   sql: ReadSql,
   scopeId: number,
-  assistantKeys: number[],
-  minAssistantSeq: number,
-  maxAssistantSeq: number,
+  keys: number[],
+  minSeq: number,
+  maxSeq: number,
 ): Map<number, string> {
-  const dense = maxAssistantSeq - minAssistantSeq <= assistantKeys.length * 16;
+  const dense = maxSeq - minSeq <= keys.length * 16;
   const chunks = dense
     ? sql.all<TextChunk>(
         "SELECT seq_start, text_json FROM timeline_text " +
           "WHERE scope_id = ? AND seq_start >= ? AND seq_start <= ? ORDER BY seq_start, seq",
         scopeId,
-        minAssistantSeq,
-        maxAssistantSeq,
+        minSeq,
+        maxSeq,
       )
     : sql.all<TextChunk>(
         "SELECT text.seq_start, text.text_json FROM json_each(?) AS keys " +
           "CROSS JOIN timeline_text AS text ON text.scope_id = ? AND text.seq_start = keys.value " +
           "ORDER BY text.seq_start, text.seq",
-        JSON.stringify(assistantKeys),
+        JSON.stringify(keys),
         scopeId,
       );
-  const assistantText = new Map<number, string>();
+  const texts = new Map<number, string>();
   let currentSeq = -1;
   let first = "";
   let parts: string[] | undefined;
@@ -1172,7 +1167,7 @@ function readAssistantTextBySeq(
     const parsed = JSON.parse(chunk.text_json) as string;
     if (chunk.seq_start !== currentSeq) {
       if (currentSeq !== -1) {
-        assistantText.set(currentSeq, parts ? parts.join("") : first);
+        texts.set(currentSeq, parts ? parts.join("") : first);
       }
       currentSeq = chunk.seq_start;
       first = parsed;
@@ -1184,9 +1179,9 @@ function readAssistantTextBySeq(
     }
   }
   if (currentSeq !== -1) {
-    assistantText.set(currentSeq, parts ? parts.join("") : first);
+    texts.set(currentSeq, parts ? parts.join("") : first);
   }
-  return assistantText;
+  return texts;
 }
 
 function createScope(sql: WriteSql, scope: TimelineScope, seed: TimelineSeed): ScopeRecord {
@@ -1759,6 +1754,30 @@ function withText(sql: ReadSql, scopeId: number, row: ProjectedTimelineRow): Pro
   return { ...row, item: { ...row.item, text } };
 }
 
+/** `withText` for many rows with one text query. Rows may be in any order. */
+function withTexts(
+  sql: ReadSql,
+  scopeId: number,
+  rows: ProjectedTimelineRow[],
+): ProjectedTimelineRow[] {
+  const keys: number[] = [];
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const { item, seqStart } of rows) {
+    if (!isTextItemType(item.type)) continue;
+    keys.push(seqStart);
+    if (seqStart < min) min = seqStart;
+    if (seqStart > max) max = seqStart;
+  }
+  if (keys.length === 0) return rows;
+  const texts = readTextBySeq(sql, scopeId, keys, min, max);
+  return rows.map((row) =>
+    row.item.type === "assistant_message" || row.item.type === "reasoning"
+      ? { ...row, item: { ...row.item, text: texts.get(row.seqStart) ?? "" } }
+      : row,
+  );
+}
+
 function readRow(sql: ReadSql, scopeId: number, seqStart: number): ProjectedTimelineRow {
   const record = sql.get<RowRecord>(
     "SELECT seq_start, item_type, row FROM timeline_rows WHERE scope_id = ? AND seq_start = ?",
@@ -2132,6 +2151,18 @@ function createSqlitePageSource(sql: ReadSql, record: ScopeRecord): TimelinePage
           retireFromSeq: retirement.retire_from_seq,
         })),
     readActiveRows: (range) => readActiveRows(sql, scopeId, range),
-    readRowAt: (seqStart) => readRow(sql, scopeId, seqStart),
+    readRowsAt: (seqStarts) =>
+      withTexts(
+        sql,
+        scopeId,
+        sql
+          .all<RowRecord>(
+            "SELECT seq_start, item_type, row FROM timeline_rows WHERE scope_id = ? " +
+              "AND seq_start IN (SELECT value FROM json_each(?)) ORDER BY seq_start",
+            scopeId,
+            JSON.stringify(seqStarts),
+          )
+          .map(parseRow),
+      ),
   };
 }
