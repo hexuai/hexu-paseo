@@ -53,6 +53,7 @@ interface SupportedMutableConfigPatch {
   usage?: { enabled: boolean };
   // COMPAT(legacyToolsConfig): added in v0.18.2, remove after 2027-06-01.
   browserTools?: { enabled?: boolean };
+  worktrees?: MutableDaemonConfigPatch["worktrees"];
   git?: {
     maxProcessesPerSecond?: number;
     maxProcessConcurrency?: number;
@@ -560,6 +561,7 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
     ...pickRelayPatch(patch.relay),
     ...pickToolsPatch(patch.tools),
     usage: patch.usage,
+    worktrees: patch.worktrees,
     ...(patch.mcp?.injectIntoAgents !== undefined
       ? { mcp: { injectIntoAgents: patch.mcp.injectIntoAgents } }
       : {}),
@@ -697,6 +699,7 @@ export class DaemonConfigStore {
     this.current = MutableDaemonConfigSchema.parse({
       ...foldConfigProfiles({ config: initial, providers: initial.providers, source: "stored" }),
       relay: initial.relay ?? { enabled: true },
+      worktrees: this.readWorktrees(this.startupPersisted.worktrees?.root),
       ...this.readSpeech(this.startupPersisted),
     });
   }
@@ -746,8 +749,11 @@ export class DaemonConfigStore {
     removedProviders: readonly string[];
   }): MutableDaemonConfig {
     const { parsedPatch, patch, removedProviders } = input;
-    const { features: speechPatch, providers: providersPatch, ...configPatch } = patch;
+    const { features: speechPatch, providers: providersPatch, worktrees, ...configPatch } = patch;
     const merged = deepMerge(this.current, configPatch);
+    if (worktrees !== undefined) {
+      merged.worktrees = this.readWorktrees(worktrees.root);
+    }
     if (providersPatch !== undefined) {
       merged.providers = mergePatchedProviderOverrides(this.current.providers, providersPatch);
     }
@@ -805,6 +811,14 @@ export class DaemonConfigStore {
     }
 
     return this.current;
+  }
+
+  private readWorktrees(
+    rootPath: string | null | undefined,
+  ): NonNullable<MutableDaemonConfig["worktrees"]> {
+    const root = rootPath?.trim() || null;
+    const startupRoot = this.startupPersisted.worktrees?.root?.trim() || null;
+    return { root, restartRequired: root !== startupRoot };
   }
 
   private readSpeech(
@@ -931,6 +945,7 @@ export class DaemonConfigStore {
         source: "stored",
       }),
       plugins: this.current.plugins,
+      worktrees: this.readWorktrees(persisted.worktrees?.root),
       ...this.readSpeech(persisted),
     });
     assertPluginsDisableAllowed(desired);
@@ -1230,6 +1245,9 @@ function mergeMutablePatchIntoPersistedConfig(params: {
     : persisted;
   return {
     ...withSpeech,
+    ...(patch.worktrees !== undefined
+      ? { worktrees: { ...persisted.worktrees, root: patch.worktrees.root ?? undefined } }
+      : {}),
     ...(patch.pluginsEnabled !== undefined ? { pluginsEnabled: patch.pluginsEnabled } : {}),
     ...(patch.plugins !== undefined
       ? {

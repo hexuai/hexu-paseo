@@ -373,6 +373,8 @@ const MutableRelayConfigSchema = z
   })
   .passthrough();
 
+const WorktreesRootSchema = z.string().trim().min(1).refine((root) => !root.includes("\0"));
+
 export const MutableDaemonConfigSchema = z
   .object({
     // COMPAT(relayConfig): added in v0.2.6, remove after 2027-01-31 when old daemons are unsupported.
@@ -394,6 +396,7 @@ export const MutableDaemonConfigSchema = z
       .passthrough()
       .optional(),
     trustedProxies: z.union([z.literal(true), z.array(z.string())]).optional(),
+    worktrees: z.object({ root: WorktreesRootSchema.nullable(), restartRequired: z.boolean() }).optional(),
     git: z
       .object({
         maxProcessesPerSecond: z.number().int().positive(),
@@ -442,6 +445,7 @@ export const MutableDaemonConfigPatchSchema = z
     usage: z.object({ enabled: z.boolean() }).optional(),
     // COMPAT(legacyToolsConfig): added in v0.18.2, keep while older clients patch browserTools.enabled.
     browserTools: MutableBrowserToolsConfigSchema.partial().optional(),
+    worktrees: z.object({ root: WorktreesRootSchema.nullable() }).optional(),
     git: z
       .object({
         maxProcessesPerSecond: z.number().int().positive().optional(),
