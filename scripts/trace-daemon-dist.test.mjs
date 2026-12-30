@@ -78,6 +78,8 @@ test("traced daemon closure ships runtime dependencies and OpenCode bridge plugi
       );
       assert.ok(artifact.byteLength > 0, `OpenCode v${version} bridge plugin is empty`);
     }
+    const state = await readFile(new URL("./v2/state.mjs", installedBridgeUrl));
+    assert.ok(state.byteLength > 0, "OpenCode v2 bridge state is empty");
   } finally {
     await rm(outRoot, { recursive: true, force: true });
   }
