@@ -11,6 +11,7 @@ import {
   type TerminalStreamFrame,
 } from "@getpaseo/protocol/binary-frames/index";
 import type { ServerMessage, TerminalSession } from "./terminal.js";
+import { TerminalOutputRing } from "./terminal-output-ring.js";
 import {
   TerminalSessionController,
   type TerminalSessionControllerOptions,
@@ -1533,4 +1534,208 @@ test("bounds a capturing viewer tail without ending a healthy viewer", async () 
     pending.resolve(null);
     await f.delivery.close();
   }
+});
+
+describe("TerminalSessionController byte-offset stream resume", () => {
+  function resumeFixture(ringBytes = 1024) {
+    const ring = new TerminalOutputRing(ringBytes, "epoch-test");
+    const listeners = new Set<(message: ServerMessage) => void>();
+    let revision = 0;
+
+    const terminal: TerminalSession = {
+      id: "resume-term",
+      name: "Terminal",
+      cwd: "/tmp",
+      workspaceId: "ws-1",
+      send() {},
+      subscribe(listener) {
+        listeners.add(listener);
+        queueMicrotask(() => {
+          if (listeners.has(listener)) {
+            listener({ type: "snapshotReady", revision, replayPreamble: "\x1b[?2004h" });
+          }
+        });
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      onExit: () => () => {},
+      onCommandFinished: () => () => {},
+      onTitleChange: () => () => {},
+      onActivityChange: () => () => {},
+      getSize: () => ({ rows: 24, cols: 80 }),
+      getStreamCursor: () => ring.getCursor(),
+      offsetAtRevision: (rev: number) => ring.offsetAtRevision(rev),
+      readStreamSince: (epoch: string, offset: number) => ring.readSince(epoch, offset),
+      hasOutput: () => true,
+      getReplayPreamble: () => "\x1b[?2004h",
+      getTitle: () => undefined,
+      getActivity: () => null,
+      setActivity() {},
+      clearActivityAttention: () => false,
+      getExitInfo: () => null,
+      kill() {},
+      async killAndWait() {},
+    };
+
+    const manager: TerminalManager = {
+      getTerminal: (id) => (id === terminal.id ? terminal : undefined),
+      replayTerminal: replayFixture(async () => terminalReplay("SNAP", revision, "\x1b[?2004h")),
+      getTerminals: async () => [terminal],
+      createTerminal: async () => terminal,
+      registerCwdEnv() {},
+      validateTerminalActivityToken: () => "unknown",
+      setTerminalTitle: async () => true,
+      setTerminalActivity: async () => true,
+      clearTerminalAttention: async () => false,
+      killTerminal() {},
+      async killTerminalAndWait() {},
+      captureTerminal: async () => ({ lines: [], totalLines: 0 }),
+      listDirectories: () => [],
+      killAll() {},
+      subscribeTerminalsChanged: () => () => {},
+      subscribeTerminalActivity: () => () => {},
+      subscribeTerminalWorkspaceContributionChanged: () => () => {},
+    };
+
+    const messages: SessionOutboundMessage[] = [];
+    const frames: ReturnType<typeof decodeTerminalStreamFrame>[] = [];
+    const delivery = new SessionDelivery(
+      (_source, message) => messages.push(message),
+      (_source, frame) => frames.push(decodeTerminalStreamFrame(frame)),
+    );
+    const controller = new TerminalSessionController({
+      terminalManager: manager,
+      emit: (message) => {
+        delivery.reply(message);
+      },
+      hasBinaryChannel: () => true,
+      supportsChunkedReplay: () => true,
+      isPathWithinRoot: () => true,
+      sessionLogger: pino({ level: "silent" }),
+    });
+
+    function emitPty(data: string) {
+      revision += 1;
+      const span = ring.append(data, revision);
+      for (const listener of listeners) {
+        listener({
+          type: "output",
+          data,
+          revision,
+          streamEpoch: span.epoch,
+          startOffset: span.startOffset,
+          endOffset: span.endOffset,
+        });
+      }
+      return span;
+    }
+
+    async function subscribe(
+      source: object,
+      request: Extract<SessionInboundMessage, { type: "subscribe_terminal_request" }>,
+    ) {
+      delivery.attach(source, true);
+      await delivery.request(source, request, async () => {
+        await controller.dispatch(request, delivery);
+      });
+    }
+
+    return { ring, terminal, controller, delivery, messages, frames, emitPty, subscribe };
+  }
+
+  test("emits ReplayBegin stream cursor and resumes seamlessly from exact byte offset without duplicates", async () => {
+    const f = resumeFixture();
+    const clientA = {};
+    const clientB = {};
+    try {
+      f.emitPty("before-attach\n");
+      await f.subscribe(clientA, {
+        type: "subscribe_terminal_request",
+        terminalId: "resume-term",
+        requestId: "req-1",
+        restore: { mode: "full-snapshot", size: { rows: 24, cols: 80 } },
+      });
+      await waitForCoalescerFlush();
+
+      const beginFrame = f.frames.find((frame) => frame?.opcode === TerminalStreamOpcode.ReplayBegin);
+      expect(beginFrame).toBeTruthy();
+      const beginMeta = JSON.parse(Buffer.from(beginFrame!.payload).toString("utf8"));
+      expect(beginMeta.streamEpoch).toBe("epoch-test");
+      expect(beginMeta.streamOffset).toBe(Buffer.byteLength("before-attach\n", "utf8"));
+      expect(beginMeta.preambleBytes).toBe(Buffer.byteLength("\x1b[?2004h", "utf8"));
+
+      // Stream some live output while clientA is connected
+      f.emitPty("live-1\n");
+      await waitForCoalescerFlush();
+
+      // ClientA disconnects at exact byte offset after "live-1\n"
+      const ackOffset = f.ring.getCursor().offset;
+      await f.delivery.detach(clientA);
+
+      // Output occurs while disconnected
+      f.emitPty("missed-while-roaming-1\n");
+      f.emitPty("missed-while-roaming-2\n");
+
+      f.messages.length = 0;
+      f.frames.length = 0;
+
+      // Client reconnects on a new socket with its acknowledged offset
+      await f.subscribe(clientB, {
+        type: "subscribe_terminal_request",
+        terminalId: "resume-term",
+        requestId: "req-2",
+        restore: { mode: "full-snapshot", size: { rows: 24, cols: 80 } },
+        resume: { streamEpoch: "epoch-test", offset: ackOffset },
+      });
+      // Concurrent live output right after resume
+      f.emitPty("after-resume\n");
+      await waitForCoalescerFlush();
+
+      const subResp = f.messages.find((m) => m.type === "subscribe_terminal_response");
+      expect(subResp).toBeTruthy();
+      expect((subResp!.payload as Record<string, unknown>).resumed).toBe(true);
+      expect((subResp!.payload as Record<string, unknown>).streamEpoch).toBe("epoch-test");
+      expect((subResp!.payload as Record<string, unknown>).streamOffset).toBe(ackOffset);
+
+      // Must NOT send a full ReplayBegin/ReplayEnd snapshot
+      expect(f.frames.some((frame) => frame?.opcode === TerminalStreamOpcode.ReplayBegin)).toBe(false);
+      expect(f.frames.some((frame) => frame?.opcode === TerminalStreamOpcode.ReplayEnd)).toBe(false);
+
+      // Concatenated Output frames must match missed + live bytes with zero drops or duplicates
+      const outputText = Buffer.concat(
+        f.frames
+          .filter((frame) => frame?.opcode === TerminalStreamOpcode.Output)
+          .map((frame) => frame!.payload),
+      ).toString("utf8");
+      expect(outputText).toBe("missed-while-roaming-1\nmissed-while-roaming-2\nafter-resume\n");
+    } finally {
+      await f.delivery.close();
+    }
+  });
+
+  test("falls back cleanly to full snapshot on epoch mismatch or evicted offset", async () => {
+    const f = resumeFixture(16);
+    const client = {};
+    try {
+      f.emitPty("0123456789abcdef"); // 16 bytes
+      f.emitPty("overflow-evicts-start"); // evicts offset 0
+
+      await f.subscribe(client, {
+        type: "subscribe_terminal_request",
+        terminalId: "resume-term",
+        requestId: "req-miss",
+        restore: { mode: "full-snapshot", size: { rows: 24, cols: 80 } },
+        resume: { streamEpoch: "epoch-test", offset: 0 },
+      });
+      await waitForCoalescerFlush();
+
+      const subResp = f.messages.find((m) => m.type === "subscribe_terminal_response");
+      expect((subResp!.payload as Record<string, unknown>).resumed).toBe(false);
+      expect(f.frames.some((frame) => frame?.opcode === TerminalStreamOpcode.ReplayBegin)).toBe(true);
+      expect(f.frames.some((frame) => frame?.opcode === TerminalStreamOpcode.ReplayEnd)).toBe(true);
+    } finally {
+      await f.delivery.close();
+    }
+  });
 });

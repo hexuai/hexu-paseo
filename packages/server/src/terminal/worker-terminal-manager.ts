@@ -10,6 +10,11 @@ import { writtenDuringThisBoot } from "../server/pid-lock.js";
 import type { WorkerTerminalState } from "./terminal-worker-protocol.js";
 import type { TerminalActivity, TerminalActivityState } from "@getpaseo/protocol/terminal-activity";
 import { deriveTerminalActivityStatusBucket } from "@getpaseo/protocol/terminal-activity";
+import {
+  TerminalOutputRing,
+  type TerminalStreamCursor,
+  type TerminalStreamDelta,
+} from "./terminal-output-ring.js";
 import type {
   ClientMessage,
   ServerMessage,
@@ -102,6 +107,7 @@ interface WorkerTerminalRecord {
   // Cached input-mode preamble from the worker (the authoritative tracker lives
   // in the worker process). Updated with streamed output and snapshot responses.
   replayPreamble: string;
+  outputRing: TerminalOutputRing;
   exitInfo: TerminalExitInfo | null;
   messageListeners: Set<(msg: ServerMessage) => void>;
   exitListeners: Set<(info: TerminalExitInfo) => void>;
@@ -265,6 +271,7 @@ export function createWorkerTerminalManager(
       state: input.state,
       activity: input.info.activity,
       replayPreamble: "",
+      outputRing: new TerminalOutputRing(),
       exitInfo: null,
       messageListeners: new Set(),
       exitListeners: new Set(),
@@ -373,6 +380,15 @@ export function createWorkerTerminalManager(
       getDefaultColors() {
         return record.state.defaultColors;
       },
+      getStreamCursor(): TerminalStreamCursor {
+        return record.outputRing.getCursor();
+      },
+      offsetAtRevision(revision: number): number {
+        return record.outputRing.offsetAtRevision(revision);
+      },
+      readStreamSince(epoch: string, offset: number): TerminalStreamDelta | null {
+        return record.outputRing.readSince(epoch, offset);
+      },
       hasOutput(): boolean {
         return record.state.hasOutput;
       },
@@ -432,10 +448,20 @@ export function createWorkerTerminalManager(
     if (!record) {
       return;
     }
-    if (message.message.type === "output") record.state.hasOutput = true;
+    let forwarded = message.message;
+    if (message.message.type === "output") {
+      record.state.hasOutput = true;
+      const span = record.outputRing.append(message.message.data, message.message.revision);
+      forwarded = {
+        ...message.message,
+        streamEpoch: span.epoch,
+        startOffset: span.startOffset,
+        endOffset: span.endOffset,
+      };
+    }
     record.replayPreamble = message.replayPreamble;
     for (const listener of Array.from(record.messageListeners)) {
-      listener(message.message);
+      listener(forwarded);
     }
   }
 
@@ -679,6 +705,7 @@ export function createWorkerTerminalManager(
           // Output emitted without a controller is retained in the worker's screen. Existing
           // streams must fetch that screen before applying further live output.
           for (const record of recordsById.values()) {
+            record.outputRing.reset();
             handleTerminalMessageEvent({
               type: "terminalMessage",
               terminalId: record.info.id,
