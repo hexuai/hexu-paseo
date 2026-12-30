@@ -299,12 +299,20 @@ async function stopRelayProcess(relayProcess: ChildProcess): Promise<void> {
       // Client connects to relay as "client" role (must include connectionId)
       const clientWs = new WebSocket(
         `ws://127.0.0.1:${relayPort}/ws?serverId=${serverId}&role=client&connectionId=${connectionId}&v=2`,
+        "turbopaseo",
       );
+      let protocolVersion: string | string[] | undefined;
+      clientWs.on("upgrade", (response) => {
+        protocolVersion = response.headers["x-turbopaseo-protocol"];
+      });
 
       await new Promise<void>((resolve, reject) => {
         clientWs.on("open", resolve);
         clientWs.on("error", reject);
       });
+
+      expect(clientWs.protocol).toBe("turbopaseo");
+      expect(protocolVersion).toBe("1");
 
       await waitForClientSeen;
 

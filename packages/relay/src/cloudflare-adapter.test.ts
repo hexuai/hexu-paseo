@@ -515,4 +515,43 @@ describe("relay worker endpoint routing", () => {
     expect(idFromName).toHaveBeenCalledWith(`relay-v2:${routeId}`);
     expect(fetch).toHaveBeenCalledTimes(1);
   });
+
+  it("uses binary TP1 control frames for turbopaseo server-control sockets and JSON for legacy ones", () => {
+    const tpControl = createMockSocket({
+      version: "2",
+      role: "server",
+      connectionId: null,
+      serverId: "srv_test",
+      turbopaseo: true,
+      createdAt: Date.now(),
+    });
+    const legacyControl = createMockSocket({
+      version: "2",
+      role: "server",
+      connectionId: null,
+      serverId: "srv_test",
+      createdAt: Date.now(),
+    });
+    const { state, setTagSockets } = createMockState();
+    setTagSockets("server-control", [tpControl, legacyControl]);
+    const relay = new RelayDurableObject(state as unknown as DurableObjectStateArg);
+
+    // Binary TP1 ping (0x54, 0x04) on turbopaseo control socket -> binary TP1 pong (0x54, 0x05, ...)
+    const pingBuf = new Uint8Array([0x54, 0x04]).buffer;
+    relay.webSocketMessage(tpControl as unknown as WebSocket, pingBuf);
+    expect(tpControl.send).toHaveBeenCalledTimes(1);
+    const tpPong = tpControl.send.mock.calls[0]?.[0];
+    expect(tpPong instanceof ArrayBuffer || tpPong instanceof Uint8Array).toBe(true);
+    const tpPongBytes =
+      tpPong instanceof ArrayBuffer ? new Uint8Array(tpPong) : (tpPong as Uint8Array);
+    expect(tpPongBytes[0]).toBe(0x54);
+    expect(tpPongBytes[1]).toBe(0x05);
+
+    // Legacy JSON ping on legacy control socket -> legacy JSON pong
+    relay.webSocketMessage(legacyControl as unknown as WebSocket, JSON.stringify({ type: "ping" }));
+    expect(legacyControl.send).toHaveBeenCalledTimes(1);
+    const legacyPong = legacyControl.send.mock.calls[0]?.[0];
+    expect(typeof legacyPong).toBe("string");
+    expect(JSON.parse(legacyPong as string)).toMatchObject({ type: "pong" });
+  });
 });

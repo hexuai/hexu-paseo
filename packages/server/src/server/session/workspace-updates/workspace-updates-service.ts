@@ -1,5 +1,6 @@
 import equal from "fast-deep-equal";
 import type pino from "pino";
+import { stampWorkspaceDirtyMask } from "@getpaseo/protocol/turbopaseo";
 import type {
   SessionOutboundMessage,
   WorkspaceDescriptorPayload,
@@ -385,19 +386,19 @@ export function createWorkspaceUpdatesService(
         continue;
       }
 
-      const nextPayload: WorkspaceUpdatePayload = deps.directorySync.sequenceWorkspaceUpdate(
-        { kind: "upsert", workspace: nextWorkspace },
-        workspace ?? null,
-        workspaceId,
-        sub.syncEnabled,
-        sub.filter.includeBackground,
-      );
-
       if (lastEmitted?.kind === "upsert" && equal(lastEmitted.workspace, nextWorkspace)) {
         continue;
       }
 
       const previousWorkspace = lastEmitted?.kind === "upsert" ? lastEmitted.workspace : null;
+      const stampedWorkspace = stampWorkspaceDirtyMask(previousWorkspace, nextWorkspace);
+      const nextPayload: WorkspaceUpdatePayload = deps.directorySync.sequenceWorkspaceUpdate(
+        { kind: "upsert", workspace: stampedWorkspace },
+        workspace ?? null,
+        workspaceId,
+        sub.syncEnabled,
+        sub.filter.includeBackground,
+      );
       observationNotifications.push(() =>
         deps.observation.onDescriptorUpsert(previousWorkspace, nextWorkspace),
       );
