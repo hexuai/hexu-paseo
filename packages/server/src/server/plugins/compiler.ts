@@ -31,7 +31,11 @@ interface TaskResult {
 
 const IDLE_TIMEOUT_MS = 1_000;
 // Each worker holds a TypeScript heap and daemons run under a memory cap: do not scale with CPUs.
+// Native builds share one cache/build directory so Porffor reuses compiled SDK objects across
+// plugins, and Porffor already parallelizes across CPU cores, so native builds run one worker at
+// a time.
 const DEFAULT_POOL_SIZE = 2;
+const NATIVE_POOL_SIZE = 1;
 
 interface CompilerProcess {
   child: ChildProcess;
@@ -47,12 +51,13 @@ export class PluginCompiler {
   private readonly freeSlots: CompilerSlot[];
   private readonly accepted = new Set<Promise<unknown>>();
 
-  constructor(options: { forkWorker?: typeof fork; poolSize?: number } = {}) {
-    const poolSize = options.poolSize ?? DEFAULT_POOL_SIZE;
+  constructor(options: { forkWorker?: typeof fork; poolSize?: number; native?: boolean } = {}) {
+    const native = options.native ?? isNativeBuild();
+    const poolSize = options.poolSize ?? (native ? NATIVE_POOL_SIZE : DEFAULT_POOL_SIZE);
     this.limit = pLimit(poolSize);
     this.slots = Array.from(
       { length: poolSize },
-      () => new CompilerSlot(options.forkWorker ?? fork),
+      () => new CompilerSlot(options.forkWorker ?? fork, native),
     );
     this.freeSlots = [...this.slots];
   }
@@ -87,9 +92,28 @@ class CompilerSlot {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private stopping: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly forkWorker: typeof fork) {}
+  constructor(
+    private readonly forkWorker: typeof fork,
+    private readonly native: boolean,
+  ) {}
 
   async run<T extends CompilerTask>(task: T, onLog?: CompilerLog): Promise<TaskResult[T["kind"]]> {
+    try {
+      return await this.runOnce(task, onLog);
+    } catch (error) {
+      // Native compilation is idempotent and runs in a Porffor worker; retry once on a fresh
+      // worker if the compiler process crashes unexpectedly.
+      if (this.native && task.kind !== "prepare" && error instanceof CompilerWorkerExitError) {
+        return await this.runOnce(task, onLog);
+      }
+      throw error;
+    }
+  }
+
+  private async runOnce<T extends CompilerTask>(
+    task: T,
+    onLog?: CompilerLog,
+  ): Promise<TaskResult[T["kind"]]> {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
     await this.stopping;
@@ -100,10 +124,17 @@ class CompilerSlot {
       return await this.request<T>(worker, task, onLog);
     } finally {
       if (this.worker === worker) {
-        worker.child.unref();
-        worker.child.channel?.unref?.();
-        this.idleTimer = setTimeout(() => this.stopWorker(worker), IDLE_TIMEOUT_MS);
-        this.idleTimer.unref();
+        if (this.native) {
+          // Retire native compiler workers after each build so Porffor heap never accumulates
+          // across sequential plugin compilations on startup.
+          this.stopWorker(worker);
+          await this.stopping;
+        } else {
+          worker.child.unref();
+          worker.child.channel?.unref?.();
+          this.idleTimer = setTimeout(() => this.stopWorker(worker), IDLE_TIMEOUT_MS);
+          this.idleTimer.unref();
+        }
       } else {
         await this.stopping;
       }
@@ -189,14 +220,20 @@ class CompilerSlot {
   ): Promise<TaskResult[T["kind"]]> {
     let onMessage: (reply: CompilerReply) => void;
     let onError: (error: Error) => void;
-    let onExit: (code: number) => void;
+    let onExit: (code: number | null, signal: NodeJS.Signals | null) => void;
     let onDisconnect: () => void;
     const { child } = worker;
     try {
       return await new Promise<TaskResult[T["kind"]]>((resolve, reject) => {
         onError = reject;
-        onExit = (code) => reject(new Error(`Plugin compiler worker exited (code ${code})`));
-        onDisconnect = () => reject(new Error("Plugin compiler worker disconnected"));
+        onExit = (code, signal) =>
+          reject(
+            new CompilerWorkerExitError(
+              `Plugin compiler worker exited (${signal ? `signal ${signal}` : `code ${code}`})`,
+            ),
+          );
+        onDisconnect = () =>
+          reject(new CompilerWorkerExitError("Plugin compiler worker disconnected"));
         onMessage = (reply) => {
           if (reply.kind === "log") {
             onLog?.(reply.data, reply.message);
@@ -228,6 +265,8 @@ class CompilerSlot {
     }
   }
 }
+
+class CompilerWorkerExitError extends Error {}
 
 const compiler = new PluginCompiler();
 
