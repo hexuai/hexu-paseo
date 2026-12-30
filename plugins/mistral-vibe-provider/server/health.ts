@@ -73,7 +73,10 @@ async function readVibeVersion(
 
 type VibeAuthStatus = z.infer<typeof authStatusResultSchema>;
 
-async function probeVibeAuthStatus(launch: ProviderLaunch): Promise<VibeAuthStatus> {
+async function probeVibeAuthStatus(
+  launch: ProviderLaunch,
+  timeoutMs: number = VIBE_STARTUP_TIMEOUT_MS,
+): Promise<VibeAuthStatus> {
   const child = spawnProcess(launch.command, launch.args, {
     env: launch.env,
     stdio: "pipe",
@@ -92,7 +95,7 @@ async function probeVibeAuthStatus(launch: ProviderLaunch): Promise<VibeAuthStat
     const reader = createInterface({ input: stdout });
     const timer = setTimeout(() => {
       finish(new Error("Timed out checking Mistral Vibe sign-in status."));
-    }, VIBE_STARTUP_TIMEOUT_MS);
+    }, timeoutMs);
 
     function finish(error: Error | null, result?: VibeAuthStatus): void {
       if (settled) return;
@@ -164,7 +167,14 @@ export async function inspectVibeInstallation({
   return version ? { status: "installed", version } : { status: "installed" };
 }
 
-export async function checkVibeStatus({ launch }: ProviderStatusRequest): Promise<ProviderStatus> {
+export interface VibeStatusOptions {
+  authProbeTimeoutMs?: number;
+}
+
+export async function checkVibeStatus(
+  { launch }: ProviderStatusRequest,
+  { authProbeTimeoutMs = VIBE_STARTUP_TIMEOUT_MS }: VibeStatusOptions = {},
+): Promise<ProviderStatus> {
   if (!launch) {
     return {
       available: false,
@@ -188,7 +198,7 @@ export async function checkVibeStatus({ launch }: ProviderStatusRequest): Promis
   }
 
   try {
-    const auth = await probeVibeAuthStatus(launch);
+    const auth = await probeVibeAuthStatus(launch, authProbeTimeoutMs);
     if (auth.configError) {
       return {
         available: false,

@@ -100,6 +100,110 @@ const CodexLatestTurnPageSchema = z.object({
   data: z.array(z.object({ id: z.string().optional(), status: z.unknown().optional() })),
 });
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseThreadMetadata(value: unknown): z.infer<typeof CodexThreadMetadataSchema>["thread"] {
+  if (isPlainRecord(value) && isPlainRecord(value.thread)) {
+    const mode = value.thread.historyMode;
+    if (mode === undefined || mode === "legacy" || mode === "paginated") {
+      return value.thread as z.infer<typeof CodexThreadMetadataSchema>["thread"];
+    }
+  }
+  return CodexThreadMetadataSchema.parse(value).thread;
+}
+
+function normalizeLegacyTurns(turns: unknown[]): boolean {
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i];
+    if (
+      !isPlainRecord(turn) ||
+      (turn.id !== undefined && typeof turn.id !== "string") ||
+      (turn.items !== undefined && !Array.isArray(turn.items))
+    ) {
+      return false;
+    }
+    if (turn.items === undefined) {
+      turn.items = [];
+    }
+  }
+  return true;
+}
+
+function parseLegacyThreadRead(
+  value: unknown,
+): z.infer<typeof CodexLegacyThreadReadSchema>["thread"] {
+  if (isPlainRecord(value)) {
+    if (value.thread === undefined) {
+      return { turns: [] };
+    }
+    if (isPlainRecord(value.thread)) {
+      const turns = value.thread.turns;
+      if (turns === undefined) {
+        return { ...value.thread, turns: [] };
+      }
+      if (Array.isArray(turns) && normalizeLegacyTurns(turns)) {
+        return value.thread as z.infer<typeof CodexLegacyThreadReadSchema>["thread"];
+      }
+    }
+  }
+  return CodexLegacyThreadReadSchema.parse(value).thread;
+}
+
+function parseItemsPage(value: unknown): z.infer<typeof CodexItemsPageSchema> {
+  if (
+    isPlainRecord(value) &&
+    Array.isArray(value.data) &&
+    (value.nextCursor === undefined ||
+      value.nextCursor === null ||
+      typeof value.nextCursor === "string")
+  ) {
+    let valid = true;
+    for (let i = 0; i < value.data.length; i += 1) {
+      const row = value.data[i];
+      if (
+        !isPlainRecord(row) ||
+        typeof row.turnId !== "string" ||
+        (row.startedAtMs !== undefined &&
+          row.startedAtMs !== null &&
+          typeof row.startedAtMs !== "number") ||
+        (row.completedAtMs !== undefined &&
+          row.completedAtMs !== null &&
+          typeof row.completedAtMs !== "number")
+      ) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      return value as z.infer<typeof CodexItemsPageSchema>;
+    }
+  }
+  return CodexItemsPageSchema.parse(value);
+}
+
+function parseLatestTurnPage(value: unknown): z.infer<typeof CodexLatestTurnPageSchema> {
+  if (
+    isPlainRecord(value) &&
+    (value.threadId === undefined || typeof value.threadId === "string") &&
+    Array.isArray(value.data)
+  ) {
+    let valid = true;
+    for (let i = 0; i < value.data.length; i += 1) {
+      const row = value.data[i];
+      if (!isPlainRecord(row) || (row.id !== undefined && typeof row.id !== "string")) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      return value as z.infer<typeof CodexLatestTurnPageSchema>;
+    }
+  }
+  return CodexLatestTurnPageSchema.parse(value);
+}
+
 /** Codex builds before 0.143 report no history mode; their threads are legacy. */
 export async function readCodexThreadHistoryMode(
   client: CodexThreadHistoryClient,
@@ -109,9 +213,9 @@ export async function readCodexThreadHistoryMode(
 }
 
 async function readThreadMetadata(client: CodexThreadHistoryClient, threadId: string) {
-  return CodexThreadMetadataSchema.parse(
+  return parseThreadMetadata(
     await client.request("thread/read", { threadId, includeTurns: false }),
-  ).thread;
+  );
 }
 
 function readHistoryStatus(
@@ -172,7 +276,7 @@ export async function readCodexThreadHistory(
       `run \`codex migrate-rollouts --apply --thread ${threadId}\` (Codex 0.148 or newer), ` +
       `then unarchive the agent.`,
   );
-  const { thread } = CodexLegacyThreadReadSchema.parse(response);
+  const thread = parseLegacyThreadRead(response);
   const status = readHistoryStatus(thread.status, thread.turns.at(-1)?.status);
   return {
     rows: readLegacyRows(thread.turns, status, thread.id === undefined || thread.id === threadId),
@@ -193,7 +297,7 @@ async function readLatestTurnStatus(
       sortDirection: "desc",
       itemsView: "notLoaded",
     });
-    const page = CodexLatestTurnPageSchema.parse(response);
+    const page = parseLatestTurnPage(response);
     if (page.threadId !== undefined && page.threadId !== threadId) return null;
     if (expectedTurnId !== undefined && page.data[0]?.id !== expectedTurnId) return null;
     return {
@@ -322,7 +426,7 @@ async function* readPaginatedPages(client: CodexThreadHistoryClient, threadId: s
         "The rest of this Codex thread's history is too large to load.",
       );
     }
-    const page = CodexItemsPageSchema.parse(response);
+    const page = parseItemsPage(response);
     yield page;
     if (page.nextCursor == null) return;
     // Codex's own client guards against a cursor that does not advance.

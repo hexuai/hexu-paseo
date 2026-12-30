@@ -13,7 +13,6 @@ import type { PiAgentMessage, PiSessionStats } from "./rpc-types.js";
 function nonnegativeCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
-
 function nonEmptyLabel(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }

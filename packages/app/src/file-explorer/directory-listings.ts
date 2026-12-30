@@ -1,5 +1,5 @@
-import { shallow } from "zustand/shallow";
-import type { AgentFileExplorerState, ExplorerDirectory } from "@/stores/session-store";
+import type { AgentFileExplorerState, ExplorerDirectory, ExplorerEntry } from "@/stores/session-store";
+import type { WorkspaceExplorerCache } from "./workspace-cache";
 
 export const DIRECTORY_LISTING_INVALIDATED = Symbol("directory-listing-invalidated");
 export type DirectoryListingResult =
@@ -14,7 +14,51 @@ type UpdateExplorerState = (
   update: (state: AgentFileExplorerState) => AgentFileExplorerState,
 ) => AgentFileExplorerState | null;
 
-function reuseUnchangedEntries(
+function createExplorerState(): AgentFileExplorerState {
+  return {
+    listingGeneration: 0,
+    directories: new Map(),
+    isLoading: false,
+    lastError: null,
+    pendingRequest: null,
+    currentPath: ".",
+    history: ["."],
+    lastVisitedPath: ".",
+    selectedEntryPath: null,
+  };
+}
+
+export function updateExplorerWorkspaceEntry(
+  workspaces: WorkspaceExplorerCache,
+  key: string,
+  update: (state: AgentFileExplorerState) => AgentFileExplorerState,
+): WorkspaceExplorerCache {
+  const current = workspaces.get(key);
+  const next = update(current ?? createExplorerState());
+  return next === current ? workspaces : workspaces.with(key, next);
+}
+
+function shallowEqualEntry(before: ExplorerEntry, after: ExplorerEntry): boolean {
+  if (before === after) return true;
+  const beforeKeys = Object.keys(before);
+  const afterKeys = Object.keys(after);
+  if (beforeKeys.length !== afterKeys.length) return false;
+  for (let index = 0; index < beforeKeys.length; index++) {
+    const key = beforeKeys[index]!;
+    if (
+      !Object.prototype.hasOwnProperty.call(after, key) ||
+      !Object.is(
+        (before as unknown as Record<string, unknown>)[key],
+        (after as unknown as Record<string, unknown>)[key],
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function reuseUnchangedListing(
   previous: ExplorerDirectory | undefined,
   listing: ExplorerDirectory,
 ): ExplorerDirectory {
@@ -22,14 +66,18 @@ function reuseUnchangedEntries(
   if (
     !previous ||
     previous.path !== listing.path ||
+    previous.hasHiddenEntries !== listing.hasHiddenEntries ||
+    previous.sort?.by !== listing.sort?.by ||
+    previous.sort?.locale !== listing.sort?.locale ||
     previous.entries.length !== listing.entries.length
   )
     return listing;
-  const unchanged = listing.entries.every((entry, index) =>
-    shallow(entry, previous.entries[index]),
-  );
-  if (!unchanged) return listing;
-  return { ...listing, entries: previous.entries };
+  for (let index = 0; index < listing.entries.length; index++) {
+    const before = previous.entries[index]!;
+    const after = listing.entries[index]!;
+    if (!shallowEqualEntry(before, after)) return listing;
+  }
+  return previous;
 }
 
 export async function reloadExplorerDirectoryBatch({
@@ -50,6 +98,7 @@ export async function reloadExplorerDirectoryBatch({
   const generation = initial.listingGeneration;
   const initialDirectories = initial.directories;
   const loaded = new Map<string, ExplorerDirectory>();
+  const published = new Map<string, ExplorerDirectory>();
   let pendingError: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let next = 0;
@@ -65,14 +114,17 @@ export async function reloadExplorerDirectoryBatch({
       if (state.listingGeneration !== generation) return state;
       let directories = state.directories;
       for (const [path, listing] of loaded) {
-        const previous = initialDirectories.get(path);
-        if (state.directories.get(path) === previous) {
+        const previous = published.get(path) ?? initialDirectories.get(path);
+        const directory = reuseUnchangedListing(previous, listing);
+        if (directory !== previous && state.directories.get(path) === previous) {
           if (directories === state.directories) directories = new Map(directories);
-          const directory = reuseUnchangedEntries(previous, listing);
           directories.set(path, directory);
+          published.set(path, directory);
         }
       }
-      return { ...state, directories, lastError: state.lastError ?? pendingError };
+      const nextError = state.lastError ?? pendingError;
+      if (directories === state.directories && nextError === state.lastError) return state;
+      return { ...state, directories, lastError: nextError };
     });
     loaded.clear();
     pendingError = null;
@@ -83,6 +135,7 @@ export async function reloadExplorerDirectoryBatch({
       const path = paths[next++]!;
       try {
         const listing = await listDirectory(path);
+        if (getState()?.listingGeneration !== generation) return;
         loaded.set(listing.path, listing);
       } catch (error) {
         pendingError ??= error instanceof Error ? error.message : fallbackError;
@@ -135,7 +188,10 @@ export async function loadExplorerDirectory({
     updateState((state) => {
       if (state.listingGeneration !== generation) return state;
       accepted = true;
-      directory = reuseUnchangedEntries(state.directories.get(directory.path), directory);
+      const previous = state.directories.get(directory.path);
+      const reused = reuseUnchangedListing(previous, directory);
+      // Keep the reply identity so an older batch cannot overwrite this individual result.
+      if (reused !== directory) directory = { ...directory, entries: reused.entries };
       const directories = new Map(state.directories);
       directories.set(directory.path, directory);
       if (state.pendingRequest !== request) return { ...state, directories };
@@ -178,14 +234,21 @@ export function invalidateExplorerDirectoryListings(
 ): void {
   updateState((state) => {
     const directories = new Map<string, ExplorerDirectory>();
-    for (const path of retainedPaths) {
-      const listing = state.directories.get(path);
-      if (listing) directories.set(path, listing);
+    if (retainedPaths.length <= state.directories.size) {
+      for (const path of retainedPaths) {
+        const listing = state.directories.get(path);
+        if (listing) directories.set(path, listing);
+      }
+    } else {
+      const retained = new Set(retainedPaths);
+      for (const [path, listing] of state.directories) {
+        if (retained.has(path)) directories.set(path, listing);
+      }
     }
     return {
       ...state,
       listingGeneration: state.listingGeneration + 1,
-      directories,
+      directories: directories.size === state.directories.size ? state.directories : directories,
       isLoading: false,
       pendingRequest: null,
       lastError: null,

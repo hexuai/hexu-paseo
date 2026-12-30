@@ -36,6 +36,10 @@ export function createStub<T extends object>(stubs: { [K in keyof T]?: unknown }
     get(target, prop, receiver) {
       if (Reflect.has(target, prop)) return Reflect.get(target, prop, receiver);
       if (typeof prop === "symbol") return undefined;
+      // Differs from `listAgents` only in returning live objects, so one stub serves both.
+      if (prop === "listAgentsReadonly" && Reflect.has(target, "listAgents")) {
+        return target.listAgents;
+      }
       return (..._args: unknown[]): never => {
         throw new Error(`createStub: "${prop}" was called but not stubbed`);
       };

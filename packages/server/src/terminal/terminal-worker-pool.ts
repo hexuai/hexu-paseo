@@ -64,6 +64,10 @@ export interface TerminalWorkerPoolOptions {
   closeAll: () => Promise<void>;
   /** A draining worker's last terminal exited and the pool let it go. */
   onDrained?: (member: TerminalWorkerPoolMember) => void;
+  /** Start a current worker immediately in the background when none was adopted. */
+  eagerStart?: boolean;
+  onEagerStartError?: (error: unknown) => void;
+  onEagerStartPromise?: (ready: Promise<void>) => void;
 }
 
 export function createTerminalWorkerPool(
@@ -165,6 +169,18 @@ export function createTerminalWorkerPool(
     return starting.then((member) => member.manager);
   }
 
+  if (!current && options.eagerStart && options.startCurrent) {
+    const eagerReady = currentManager().then(
+      () => undefined,
+      (error) => {
+        if (!closePromise && !detached) {
+          options.onEagerStartError?.(error);
+        }
+      },
+    );
+    options.onEagerStartPromise?.(eagerReady);
+  }
+
   function closeTerminals(): Promise<void> {
     closePromise ??= (async () => {
       for (const member of members()) member.stopRecovery();
@@ -248,6 +264,25 @@ export function createTerminalWorkerPool(
 
     async captureTerminal(id, captureOptions): Promise<CaptureTerminalLinesResult> {
       return routed(id).captureTerminal(id, captureOptions);
+    },
+
+    listTerminalSessions(workspaceId?: string) {
+      return [
+        ...new Map(
+          members().flatMap((member) =>
+            member.manager
+              .listTerminalSessions(workspaceId)
+              .map((session) => [session.id, session] as const),
+          ),
+        ).values(),
+      ];
+    },
+
+    terminalSessionCount(): number {
+      return members().reduce(
+        (count, member) => count + (member.manager.terminalSessionCount?.() ?? Infinity),
+        0,
+      );
     },
 
     listDirectories() {

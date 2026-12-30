@@ -102,12 +102,13 @@ import {
   type WorkspaceSetupSnapshot,
   type WorkspaceDescriptorPayload,
 } from "./messages.js";
-import type {
-  TerminalManager,
-  TerminalWorkspaceContributionChangedEvent,
+import {
+  listAllTerminalSessions,
+  type TerminalManager,
+  type TerminalWorkspaceContributionChangedEvent,
 } from "../terminal/terminal-manager.js";
-import type { TerminalSession } from "../terminal/terminal.js";
 import { TerminalSessionController } from "../terminal/terminal-session-controller.js";
+import type { TerminalSession } from "../terminal/terminal.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import {
   type BinaryFrame,
@@ -120,7 +121,7 @@ import type { TurnDetectionProvider } from "./speech/turn-detection-provider.js"
 import {
   buildConfigOverrides,
   isStoredAgentProviderAvailable,
-  resolveStoredAgentUpdatedAt,
+  resolveStoredAgentUpdatedAtMs,
   toAgentPersistenceHandle,
   withStoredClaudePromptSnapshot,
 } from "./persistence-hooks.js";
@@ -185,7 +186,10 @@ import {
 } from "./workspace-labels/index.js";
 
 import { AgentManager, AgentRunCancellationError } from "./agent/agent-manager.js";
-import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
+import {
+  buildTimelinePromptIndex,
+  TIMELINE_PROMPT_PAGE_SIZE,
+} from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import type {
   AgentManagerEvent,
@@ -247,8 +251,10 @@ import { resolvePaseoWorktreesBaseRoot } from "../utils/worktree.js";
 import { listProjectSuggestions, ProjectSuggestionsRequestError } from "./project-suggestions.js";
 import { DaemonStateGuard } from "./daemon-state-guard.js";
 import { checkoutFromPersistedWorkspacePlacement } from "./workspace-registry-model.js";
-import { findWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
+import { resolveRegisteredWorkspaceIdForPath } from "./resolve-workspace-id-for-path.js";
 import {
+  listActiveWorkspacesForProject,
+  resolveActiveProjectWorkspaces,
   resolveProjectDisplayName,
   resolveWorkspaceDisplayName,
   resolveWorkspaceName,
@@ -332,6 +338,7 @@ import {
 import {
   createAgentUpdatesService,
   type AgentUpdatesService,
+  type AgentUpdatesFilter,
 } from "./session/agent-updates/agent-updates-service.js";
 import { createRealpathAwarePathMatcher, expandTilde, isPathInsideRoot } from "../utils/path.js";
 import {
@@ -355,9 +362,9 @@ import {
   projectWorkspaceDescriptorRecord,
   resolveWorkspaceDescriptorName,
   resolveWorkspaceRootAgent,
-  summarizeFetchWorkspacesEntries,
   WorkspaceDirectory,
 } from "./workspace-directory.js";
+import { groupClearableAgentIds } from "./agent-attention-policy.js";
 import {
   createPaseoWorktree,
   type CreatePaseoWorktreeInput,
@@ -508,6 +515,107 @@ export function resolveWaitForFinishError(options: {
   return typeof message === "string" && message.trim().length > 0 ? message : "Agent failed";
 }
 
+const DEFAULT_LOCALE_COLLATOR = new Intl.Collator();
+
+function isMarkUnreadCandidate(
+  agent: AgentSnapshotPayload,
+  workspaceId: string,
+  agentsById: ReadonlyMap<string, AgentSnapshotPayload>,
+  roots: Map<string, AgentSnapshotPayload | null>,
+): boolean {
+  if (agent.archivedAt || agent.background || agent.workspaceId !== workspaceId) {
+    return false;
+  }
+  if (agent.status !== "idle" && agent.status !== "closed" && agent.status !== "error") {
+    return false;
+  }
+  if (agent.requiresAttention === true || (agent.pendingPermissions?.length ?? 0) !== 0) {
+    return false;
+  }
+  return resolveWorkspaceRootAgent(agent, agentsById, roots)?.id === agent.id;
+}
+
+export function selectWorkspaceMarkUnreadCandidate(
+  agentsById: ReadonlyMap<string, AgentSnapshotPayload>,
+  workspaceId: string,
+): AgentSnapshotPayload | undefined {
+  const roots = new Map<string, AgentSnapshotPayload | null>();
+  let candidate: AgentSnapshotPayload | undefined;
+  for (const agent of agentsById.values()) {
+    if (!isMarkUnreadCandidate(agent, workspaceId, agentsById, roots)) {
+      continue;
+    }
+    if (!candidate) {
+      candidate = agent;
+      continue;
+    }
+    const updatedAtCmp =
+      candidate.updatedAt === agent.updatedAt
+        ? 0
+        : DEFAULT_LOCALE_COLLATOR.compare(candidate.updatedAt, agent.updatedAt);
+    if (
+      updatedAtCmp < 0 ||
+      (updatedAtCmp === 0 && DEFAULT_LOCALE_COLLATOR.compare(agent.id, candidate.id) < 0)
+    ) {
+      candidate = agent;
+    }
+  }
+  return candidate;
+}
+
+function siftDownMaxHeap<T>(
+  heap: T[],
+  startIndex: number,
+  size: number,
+  compare: (left: T, right: T) => number,
+): void {
+  let index = startIndex;
+  const value = heap[index]!;
+  while (true) {
+    const leftChild = (index << 1) + 1;
+    if (leftChild >= size) {
+      break;
+    }
+    const rightChild = leftChild + 1;
+    let largest = leftChild;
+    if (rightChild < size && compare(heap[rightChild]!, heap[leftChild]!) > 0) {
+      largest = rightChild;
+    }
+    if (compare(heap[largest]!, value) <= 0) {
+      break;
+    }
+    heap[index] = heap[largest]!;
+    index = largest;
+  }
+  heap[index] = value;
+}
+
+export function selectTopKEntries<T>(
+  items: readonly T[],
+  limit: number,
+  compare: (left: T, right: T) => number,
+): T[] {
+  if (limit <= 0 || items.length === 0) {
+    return [];
+  }
+  if (limit >= items.length) {
+    return [...items].sort(compare);
+  }
+  const heap = items.slice(0, limit);
+  for (let i = (limit >>> 1) - 1; i >= 0; i--) {
+    siftDownMaxHeap(heap, i, limit, compare);
+  }
+  for (let i = limit; i < items.length; i++) {
+    const item = items[i]!;
+    if (compare(item, heap[0]!) < 0) {
+      heap[0] = item;
+      siftDownMaxHeap(heap, 0, limit, compare);
+    }
+  }
+  heap.sort(compare);
+  return heap;
+}
+
 export interface SessionRuntimeMetrics {
   terminalDirectorySubscriptionCount: number;
   terminalSubscriptionCount: number;
@@ -533,14 +641,12 @@ function agentDirectorySearchQuery(request: AgentDirectoryRequestMessage): strin
   if (request.type !== "fetch_agent_history_request") return "";
   return request.search?.trim() ?? "";
 }
-type FetchAgentsRequestFilter = NonNullable<FetchAgentsRequestMessage["filter"]>;
 type FetchAgentsResponsePayload = Extract<
   SessionOutboundMessage,
   { type: "fetch_agents_response" }
 >["payload"];
 type FetchAgentsResponseEntry = FetchAgentsResponsePayload["entries"][number];
 type FetchAgentsResponsePageInfo = FetchAgentsResponsePayload["pageInfo"];
-type AgentUpdatesFilter = FetchAgentsRequestFilter;
 type CreateAgentRequestMessage = Extract<SessionInboundMessage, { type: "create_agent_request" }>;
 type AgentProviderSwitchRequest = Extract<
   SessionInboundMessage,
@@ -1034,6 +1140,7 @@ export class Session {
   private readonly worktreesRoot: string | undefined;
   private readonly daemonState: DaemonStateGuard;
   private readonly rewindInitiators = new Map<string, object | undefined>();
+  private readonly historySearches = new WeakMap<object, Map<string, AbortController>>();
 
   private agentManager: AgentManager;
   private readonly agentStorage: AgentStorage;
@@ -1069,6 +1176,10 @@ export class Session {
   private projectUpdateQueue: Promise<void> = Promise.resolve();
   private isCleanedUp = false;
   private readonly timelineSubscriptions = new Map<string, TimelineSubscription>();
+  private readonly timelineSubscriptionsByAgentId = new Map<
+    string,
+    Set<TimelineSubscription>
+  >();
   private readonly clientSources = new Map<
     object,
     {
@@ -1085,6 +1196,15 @@ export class Session {
   private readonly eventSubscriptions = new Map<
     string,
     { owner: OwnedSubscription; events: Set<SessionEventSubscription>; notifications: boolean }
+  >();
+  private readonly eventSubscribersByEvent = new Map<
+    SessionEventSubscription,
+    | { owner: OwnedSubscription; events: Set<SessionEventSubscription>; notifications: boolean }
+    | Set<{
+        owner: OwnedSubscription;
+        events: Set<SessionEventSubscription>;
+        notifications: boolean;
+      }>
   >();
   private readonly terminalManager: TerminalManager | null;
   private readonly providerSnapshotManager: ProviderSnapshotManager;
@@ -1759,11 +1879,17 @@ export class Session {
       projectRegistry: this.projectRegistry,
       workspaceRegistry: this.workspaceRegistry,
       listAgentPayloads: (workspaceIds) =>
-        this.listAgentPayloads({ workspaceIds, includeBackground: true, includeAncestors: true }),
+        this.listAgentPayloads({
+          workspaceIds,
+          includeBackground: true,
+          includeAncestors: true,
+        }),
       workspaceLastUserMessageTimes: (workspaceIds) =>
         this.agentDirectory.workspaceLastUserMessageTimes(workspaceIds),
-      listProviderSubagentActivity: async () => this.agentManager.listProviderSubagentActivity(),
-      listTerminalActivityContributions: () => this.listTerminalActivityContributions(),
+      listProviderSubagentActivity: (parentIds) =>
+        this.agentManager.listProviderSubagentActivity(parentIds),
+      listTerminalActivityContributions: (workspaceIds) =>
+        this.listTerminalActivityContributions(workspaceIds),
       isProviderVisibleToClient: (provider) => this.isProviderVisibleToClient(provider),
       resolveWorkspaceName: (workspace, nameOptions) =>
         this.resolveWorkspaceDescriptorName(workspace, nameOptions),
@@ -1771,7 +1897,9 @@ export class Session {
         this.workspaceRuntimeStore.get(workspace.cwd)?.git.currentBranch ??
         workspace.branch ??
         null,
+      workspacePagePreview: true,
       buildWorkspaceDescriptor: (input) => this.buildWorkspaceDescriptor(input),
+      workspaceScriptsSnapshot: (workspace) => this.workspaceScripts.buildSnapshot(workspace),
     });
     this.workspaceUpdates = createWorkspaceUpdatesService({
       workspaceRegistry: this.workspaceRegistry,
@@ -1892,10 +2020,16 @@ export class Session {
     source?: object,
   ): Promise<Record<string, "current" | "behind">> {
     const timelines: Record<string, "current" | "behind"> = {};
-    for (const agentId of agentIds) {
+    // Heads are independent per-agent reads; fetch concurrently, then compare.
+    const heads = await Promise.all(
+      agentIds.map((agentId) =>
+        cursors[agentId] ? this.agentManager.getLoadedTimelineHead(agentId) : Promise.resolve(null),
+      ),
+    );
+    for (const [index, agentId] of agentIds.entries()) {
       const cursor = cursors[agentId];
       if (!cursor) continue;
-      const head = await this.agentManager.getLoadedTimelineHead(agentId);
+      const head = heads[index] ?? null;
       // The client holds the epoch it was sent, which for a client that cannot apply rewinds
       // changes with every retirement.
       const epoch = head ? this.wireEpoch(head.epoch, head.retirementCount, source) : null;
@@ -1959,12 +2093,30 @@ export class Session {
     );
   }
 
+  private removeTimelineSubscription(id: string): void {
+    const existing = this.timelineSubscriptions.get(id);
+    if (!existing) {
+      return;
+    }
+    this.timelineSubscriptions.delete(id);
+    for (const agentId of existing.agentIds) {
+      const bucket = this.timelineSubscriptionsByAgentId.get(agentId);
+      if (!bucket) {
+        continue;
+      }
+      bucket.delete(existing);
+      if (bucket.size === 0) {
+        this.timelineSubscriptionsByAgentId.delete(agentId);
+      }
+    }
+  }
+
   private subscribeAgentTimelines(agentIds: string[]): TimelineSubscription {
     const owner = this.delivery.begin(
       "timelines",
       undefined,
       (id) => {
-        this.timelineSubscriptions.delete(id);
+        this.removeTimelineSubscription(id);
         this.refreshObservationProducers();
         this.workspaceObservation.scheduleReconcile();
       },
@@ -1975,12 +2127,23 @@ export class Session {
           agentIds.every((id) => this.scopeResolver.allowsAgentIdSync(id)),
       },
     );
+    if (this.timelineSubscriptions.has(owner.id)) {
+      this.removeTimelineSubscription(owner.id);
+    }
     const subscription: TimelineSubscription = {
       owner,
       agentIds: new Set(agentIds),
       sentAgentIds: new Set(),
     };
     this.timelineSubscriptions.set(owner.id, subscription);
+    for (const agentId of subscription.agentIds) {
+      let bucket = this.timelineSubscriptionsByAgentId.get(agentId);
+      if (!bucket) {
+        bucket = new Set();
+        this.timelineSubscriptionsByAgentId.set(agentId, bucket);
+      }
+      bucket.add(subscription);
+    }
     this.refreshObservationProducers();
     this.workspaceObservation.scheduleReconcile({ immediate: true });
     return subscription;
@@ -2004,6 +2167,40 @@ export class Session {
     else if (item.type === "provider_switch") capability = CLIENT_CAPS.timelineProviderSwitches;
     else return true;
     return source ? this.supportsForSource(capability, source) : this.supports(capability);
+  }
+
+  private deliverStreamToTimelineSubscriptions(
+    agentId: string,
+    attention: boolean,
+    serializedEvent: Extract<SessionOutboundMessage, { type: "agent_stream" }>["payload"]["event"],
+    messageFor: (source?: object) => SessionOutboundMessage,
+  ): Set<object> | undefined {
+    const matchingSubscriptions = this.timelineSubscriptionsByAgentId.get(agentId);
+    if (!matchingSubscriptions) {
+      return undefined;
+    }
+    let subscribedSources: Set<object> | undefined;
+    const trackSources = this.clientSources.size > 0;
+    for (const subscription of matchingSubscriptions) {
+      const source = subscription.owner.source;
+      if (trackSources && source !== undefined) {
+        subscribedSources ??= new Set();
+        subscribedSources.add(source);
+      }
+      if (
+        attention &&
+        (this.delivery.isModern(source) ||
+          this.supportsForSource(CLIENT_CAPS.selectiveAgentTimeline, source))
+      )
+        continue;
+      if (
+        serializedEvent.type === "timeline" &&
+        !this.supportsTimelineItem(serializedEvent.item, source)
+      )
+        continue;
+      this.sendToTimelineSubscription(subscription, agentId, messageFor(source));
+    }
+    return subscribedSources;
   }
 
   private forwardAgentStream(
@@ -2034,22 +2231,12 @@ export class Session {
               epoch: this.wireEpoch(payload.epoch, event.retirementCount ?? 0, source),
             },
     });
-    for (const subscription of this.timelineSubscriptions.values()) {
-      const source = subscription.owner.source;
-      if (!subscription.agentIds.has(event.agentId)) continue;
-      if (
-        attention &&
-        (this.delivery.isModern(source) ||
-          this.supportsForSource(CLIENT_CAPS.selectiveAgentTimeline, source))
-      )
-        continue;
-      if (
-        serializedEvent.type === "timeline" &&
-        !this.supportsTimelineItem(serializedEvent.item, source)
-      )
-        continue;
-      this.sendToTimelineSubscription(subscription, event.agentId, messageFor(source));
-    }
+    const subscribedSources = this.deliverStreamToTimelineSubscriptions(
+      event.agentId,
+      attention,
+      serializedEvent,
+      messageFor,
+    );
     // COMPAT(ownedSubscriptions): added in v0.8.0, remove implicit timeline delivery after 2027-03-09.
     for (const [source, { capabilities }] of this.clientSources) {
       if (this.delivery.isModern(source) || capabilities.has(CLIENT_CAPS.selectiveAgentTimeline))
@@ -2059,11 +2246,7 @@ export class Session {
         !this.supportsTimelineItem(serializedEvent.item, source)
       )
         continue;
-      const alreadyDelivered = [...this.timelineSubscriptions.values()].some(
-        (subscription) =>
-          subscription.owner.source === source && subscription.agentIds.has(event.agentId),
-      );
-      if (!alreadyDelivered) this.onMessageToSource?.(source, messageFor(source));
+      if (!subscribedSources?.has(source)) this.onMessageToSource?.(source, messageFor(source));
     }
     if (
       this.clientSources.size === 0 &&
@@ -4170,16 +4353,12 @@ export class Session {
         return this.handleProviderSubagentTimelineRequest(msg, source);
       case "session.events.set_subscription.request": {
         const owner = this.delivery.begin("events", undefined, async (id) => {
-          this.eventSubscriptions.delete(id);
+          this.removeEventSubscription(id);
           this.refreshObservationProducers();
           if (msg.events.includes("checkout_status_update"))
             await this.workspaceObservation.reconcileNow();
         });
-        this.eventSubscriptions.set(owner.id, {
-          owner,
-          events: new Set(msg.events),
-          notifications: msg.notifications === true,
-        });
+        this.addEventSubscription(owner, msg.events, msg.notifications === true);
         this.emitForSource(
           {
             type: "session.events.set_subscription.response",
@@ -4798,7 +4977,7 @@ export class Session {
     const preClosure = this.agentManager.capturePreClosureActiveState(agentId);
     const releaseTeardownGuard = this.agentManager.beginAgentArchive(agentId);
 
-    // File-backed storage still needs an early delete fence before closeAgent().
+    // Fence persistence before closeAgent() queues its final state.
     beginAgentDeleteIfSupported(this.agentStorage, agentId);
 
     try {
@@ -5087,8 +5266,7 @@ export class Session {
         return candidate;
       }
       const updatedDelta =
-        Date.parse(resolveStoredAgentUpdatedAt(candidate)) -
-        Date.parse(resolveStoredAgentUpdatedAt(latest));
+        resolveStoredAgentUpdatedAtMs(candidate) - resolveStoredAgentUpdatedAtMs(latest);
       if (updatedDelta !== 0) {
         return updatedDelta > 0 ? candidate : latest;
       }
@@ -5227,10 +5405,11 @@ export class Session {
 
       // Re-emit descriptors for every workspace under this project so the new
       // resolved name lands in the UI immediately.
-      const workspaces = await this.workspaceRegistry.listActive();
-      const affectedWorkspaceIds = workspaces
-        .filter((workspace) => workspace.projectId === existing.projectId)
-        .map((workspace) => workspace.workspaceId);
+      const workspaces = await listActiveWorkspacesForProject(
+        this.workspaceRegistry,
+        existing.projectId,
+      );
+      const affectedWorkspaceIds = workspaces.map((workspace) => workspace.workspaceId);
       if (affectedWorkspaceIds.length > 0) {
         await this.workspaceUpdates.emitForWorkspaceIds(affectedWorkspaceIds);
       }
@@ -5278,9 +5457,9 @@ export class Session {
       });
       await this.emitProjectUpdate({ kind: "upsert", project: updated });
 
-      const affectedWorkspaceIds = (await this.workspaceRegistry.listActive())
-        .filter((workspace) => workspace.projectId === projectId)
-        .map((workspace) => workspace.workspaceId);
+      const affectedWorkspaceIds = (
+        await listActiveWorkspacesForProject(this.workspaceRegistry, projectId)
+      ).map((workspace) => workspace.workspaceId);
       if (affectedWorkspaceIds.length > 0) {
         await this.workspaceUpdates.emitForWorkspaceIds(affectedWorkspaceIds);
       }
@@ -5326,8 +5505,9 @@ export class Session {
     try {
       const project = await this.projectRegistry.get(projectId);
       const resolvedProjectId = project?.projectId ?? projectId;
-      const projectWorkspaces = (await this.workspaceRegistry.listActive()).filter(
-        (workspace) => workspace.projectId === resolvedProjectId,
+      const projectWorkspaces = await listActiveWorkspacesForProject(
+        this.workspaceRegistry,
+        resolvedProjectId,
       );
       const activeWorkspaces = projectWorkspaces.filter((workspace) => !workspace.archivedAt);
 
@@ -6862,21 +7042,23 @@ export class Session {
       return;
     }
 
-    for (const subscription of this.timelineSubscriptions.values()) {
-      const source = subscription.owner.source;
-      if (!subscription.agentIds.has(agentId)) continue;
-      if (this.appliesRewinds(source)) {
-        this.sendToTimelineSubscription(subscription, agentId, rewind);
-        continue;
-      }
-      // COMPAT(timelineRewindOperations): added in v0.18.0, remove after 2027-05-25. An older
-      // client that started the rewind refetches its history when the rewind response arrives.
-      if (
-        this.delivery.isModern(source) ||
-        (source !== initiatingSource &&
-          this.supportsForSource(CLIENT_CAPS.timelineReplacementInvalidation, source))
-      ) {
-        this.sendToTimelineSubscription(subscription, agentId, replacement);
+    const matchingSubscriptions = this.timelineSubscriptionsByAgentId.get(agentId);
+    if (matchingSubscriptions) {
+      for (const subscription of matchingSubscriptions) {
+        const source = subscription.owner.source;
+        if (this.appliesRewinds(source)) {
+          this.sendToTimelineSubscription(subscription, agentId, rewind);
+          continue;
+        }
+        // COMPAT(timelineRewindOperations): added in v0.18.0, remove after 2027-05-25. An older
+        // client that started the rewind refetches its history when the rewind response arrives.
+        if (
+          this.delivery.isModern(source) ||
+          (source !== initiatingSource &&
+            this.supportsForSource(CLIENT_CAPS.timelineReplacementInvalidation, source))
+        ) {
+          this.sendToTimelineSubscription(subscription, agentId, replacement);
+        }
       }
     }
     // COMPAT(timelineReplacementInvalidation): added in v0.5.0, remove reconstructed replay after 2027-02-21.
@@ -7294,49 +7476,43 @@ export class Session {
     );
   }
 
-  private async listAllTerminals(): Promise<TerminalSession[]> {
-    const terminalManager = this.terminalManager;
-    if (!terminalManager) {
-      return [];
-    }
-    const directories = terminalManager.listDirectories();
-    const terminalsByDirectory = await Promise.all(
-      directories.map((cwd) => terminalManager.getTerminals(cwd)),
-    );
-    return terminalsByDirectory.flat();
-  }
-
-  // A terminal belongs to the workspace it carries, whatever its cwd. Needs-input stays: the
-  // terminal is still waiting on the user, like an agent's pending permission.
-  private async clearWorkspaceTerminalAttention(workspaceId: string): Promise<void> {
-    const terminalManager = this.terminalManager;
-    if (!terminalManager) {
-      return;
-    }
-    const finishedTerminals = (await this.listAllTerminals()).filter(
-      (terminal) =>
-        terminal.workspaceId === workspaceId &&
-        terminal.getActivity()?.attentionReason === "finished",
-    );
-    for (const terminal of finishedTerminals) {
-      await terminalManager.clearTerminalAttention(terminal.id);
-    }
-  }
-
-  private async listTerminalActivityContributions(): Promise<
-    Array<{ cwd: string; workspaceId?: string; activity: TerminalActivity | null }>
-  > {
-    return (await this.listAllTerminals()).map((session) => {
-      const contribution: { cwd: string; workspaceId?: string; activity: TerminalActivity | null } =
-        {
-          cwd: session.cwd,
-          activity: session.getActivity(),
-        };
-      if (session.workspaceId) {
-        contribution.workspaceId = session.workspaceId;
+  private async clearFinishedTerminalAttention(
+    manager: TerminalManager,
+    workspaceId: string,
+  ): Promise<void> {
+    for (const terminal of await listAllTerminalSessions(manager, workspaceId)) {
+      // A terminal waiting on the user still needs attention.
+      if (terminal.getActivity()?.attentionReason === "finished") {
+        await manager.clearTerminalAttention(terminal.id);
       }
-      return contribution;
-    });
+    }
+  }
+
+  private async listTerminalActivityContributions(workspaceIds?: ReadonlySet<string>) {
+    const manager = this.terminalManager;
+    if (!manager) return [];
+    const contributions: Array<{ cwd: string; workspaceId: string; activity: TerminalActivity }> =
+      [];
+    const append = (session: TerminalSession) => {
+      const workspaceId = session.workspaceId;
+      if (!workspaceId || (workspaceIds && !workspaceIds.has(workspaceId))) return;
+      const activity = session.getActivity();
+      if (activity) contributions.push({ cwd: session.cwd, workspaceId, activity });
+    };
+    const terminalCount = manager.terminalSessionCount?.();
+    if (terminalCount === 0) return contributions;
+    if (
+      workspaceIds &&
+      manager.listTerminalSessions &&
+      workspaceIds.size <= (terminalCount ?? Infinity)
+    ) {
+      for (const id of workspaceIds) {
+        for (const session of manager.listTerminalSessions(id)) append(session);
+      }
+    } else {
+      for (const session of await listAllTerminalSessions(manager)) append(session);
+    }
+    return contributions;
   }
 
   /**
@@ -7478,29 +7654,18 @@ export class Session {
   private async buildActiveProjectPlacementsByWorkspaceId(
     includeProjectless = true,
   ): Promise<Map<string, ProjectPlacementPayload | null>> {
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
-      this.workspaceRegistry.listActive(),
-      this.projectRegistry.list(),
-    ]);
-    const activeProjects = new Map(
-      persistedProjects
-        .filter((project) => !project.archivedAt)
-        .map((project) => [project.projectId, project] as const),
-    );
+    const persistedWorkspaces = await this.workspaceRegistry.listActive();
     const placementsByWorkspaceId = new Map<string, ProjectPlacementPayload | null>();
-
-    const pairs = persistedWorkspaces.flatMap((workspace) => {
-      if (workspace.archivedAt) return [];
-      if (workspace.projectId === null) {
-        if (includeProjectless) {
+    const pairs = [
+      ...(await resolveActiveProjectWorkspaces(persistedWorkspaces, this.projectRegistry)).values(),
+    ];
+    if (includeProjectless) {
+      for (const workspace of persistedWorkspaces) {
+        if (!workspace.archivedAt && workspace.projectId === null) {
           placementsByWorkspaceId.set(workspace.workspaceId, null);
         }
-        return [];
       }
-      const project = activeProjects.get(workspace.projectId);
-      if (!project) return [];
-      return [{ workspace, project }];
-    });
+    }
     const placements = await Promise.all(
       pairs.map(({ workspace, project }) =>
         this.buildProjectPlacementForWorkspace(workspace, project),
@@ -7551,7 +7716,7 @@ export class Session {
   private async listFetchAgentsEntries(
     request: AgentDirectoryRequestMessage,
     backgroundVisibility: BackgroundVisibility,
-    options?: { includeProjectless?: boolean },
+    options?: { includeProjectless?: boolean; signal?: AbortSignal },
   ): Promise<{
     entries: FetchAgentsResponseEntry[];
     pageInfo: FetchAgentsResponsePageInfo;
@@ -7567,6 +7732,8 @@ export class Session {
     );
     const limit = request.page?.limit ?? 200;
     const cursorToken = request.page?.cursor;
+    const signal = options?.signal;
+    signal?.throwIfAborted();
 
     try {
       if (request.type === "fetch_agent_history_request") {
@@ -7577,6 +7744,7 @@ export class Session {
           includeUnavailablePersisted: true,
           limit,
           cursor: cursorToken,
+          signal,
         });
         return {
           entries: result.entries,
@@ -7599,6 +7767,7 @@ export class Session {
         activePlacementsByWorkspaceId,
         limit,
         cursor: cursorToken,
+        signal,
       });
       return {
         entries: result.entries,
@@ -7645,6 +7814,7 @@ export class Session {
     workspace: PersistedWorkspaceRecord,
     projectRecord?: PersistedProjectRecord | null,
     includeGitData = false,
+    includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload> {
     const resolvedProjectRecord = await this.resolveWorkspaceProjectRecord(
       workspace,
@@ -7661,7 +7831,11 @@ export class Session {
       snapshot,
       includeGitData,
       setupStatus: this.workspaceSetupObservation.status(workspace),
-      scripts: await this.buildWorkspaceScriptPayloadSnapshot(workspace, resolvedProjectRecord),
+      scripts: await this.buildWorkspaceScriptPayloadSnapshot(
+        workspace,
+        resolvedProjectRecord,
+        includeScripts,
+      ),
       project,
     });
   }
@@ -7669,8 +7843,9 @@ export class Session {
   private describeWorkspaceRecordWithGitData(
     workspace: PersistedWorkspaceRecord,
     projectRecord?: PersistedProjectRecord | null,
+    includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload> {
-    return this.describeWorkspaceRecord(workspace, projectRecord, true);
+    return this.describeWorkspaceRecord(workspace, projectRecord, true, includeScripts);
   }
 
   private async describeCreatedWorktreeWorkspace(
@@ -7745,11 +7920,16 @@ export class Session {
     workspace: PersistedWorkspaceRecord;
     projectRecord?: PersistedProjectRecord | null;
     includeGitData: boolean;
+    includeScripts?: boolean;
   }): Promise<WorkspaceDescriptorPayload> {
     if (input.includeGitData && input.workspace.kind !== "directory") {
-      return this.describeWorkspaceRecordWithGitData(input.workspace, input.projectRecord);
+      return this.describeWorkspaceRecordWithGitData(
+        input.workspace,
+        input.projectRecord,
+        input.includeScripts,
+      );
     }
-    return this.describeWorkspaceRecord(input.workspace, input.projectRecord);
+    return this.describeWorkspaceRecord(input.workspace, input.projectRecord, input.includeScripts);
   }
 
   markWorkspaceArchiving(workspaceIds: Iterable<string>, archivingAt: string): void {
@@ -7773,7 +7953,7 @@ export class Session {
   // status/ownership attribution.
   private async findWorkspaceIdForCwd(cwd: string): Promise<string | null> {
     // Explicit archive administration must prefer an archived exact match to an active ancestor.
-    return findWorkspaceIdForPath(this.workspaceRegistry, cwd);
+    return resolveRegisteredWorkspaceIdForPath(this.workspaceRegistry, cwd);
   }
 
   private async listFetchWorkspacesEntries(
@@ -7958,12 +8138,14 @@ export class Session {
 
     if (!existingWorkspace.archivedAt) {
       const activeSiblings =
-        existingWorkspace.projectId !== null
-          ? (await this.workspaceRegistry.listActive()).filter(
-              (workspace) =>
-                workspace.projectId === existingWorkspace.projectId && !workspace.archivedAt,
-            )
-          : [];
+        existingWorkspace.projectId === null
+          ? []
+          : (
+              await listActiveWorkspacesForProject(
+                this.workspaceRegistry,
+                existingWorkspace.projectId,
+              )
+            ).filter((workspace) => !workspace.archivedAt);
       this.sessionLogger.info(
         {
           workspaceId,
@@ -8032,14 +8214,6 @@ export class Session {
       const payload = synced
         ? synced.payload
         : await this.listFetchAgentsEntries(request, backgroundVisibility);
-      const snapshotAgentIds = resolveAgentSubscriptionSnapshotIds(synced, payload, request);
-      const snapshotUpdatedAtByAgentId = new Map<string, number>();
-      for (const entry of payload.entries) {
-        const parsedUpdatedAt = Date.parse(entry.agent.updatedAt);
-        if (!Number.isNaN(parsedUpdatedAt)) {
-          snapshotUpdatedAtByAgentId.set(entry.agent.id, parsedUpdatedAt);
-        }
-      }
 
       this.emit({
         type: "fetch_agents_response",
@@ -8051,6 +8225,14 @@ export class Session {
       });
 
       if (subscriptionId) {
+        const snapshotAgentIds = resolveAgentSubscriptionSnapshotIds(synced, payload, request);
+        const snapshotUpdatedAtByAgentId = new Map<string, number>();
+        for (const entry of payload.entries) {
+          const parsedUpdatedAt = Date.parse(entry.agent.updatedAt);
+          if (!Number.isNaN(parsedUpdatedAt)) {
+            snapshotUpdatedAtByAgentId.set(entry.agent.id, parsedUpdatedAt);
+          }
+        }
         this.agentUpdates.flushBootstrapped(owner!.id, {
           snapshotUpdatedAtByAgentId,
           snapshotAgentIds,
@@ -8078,11 +8260,30 @@ export class Session {
   private async handleFetchAgentHistory(
     request: Extract<SessionInboundMessage, { type: "fetch_agent_history_request" }>,
   ): Promise<void> {
+    const source = this.delivery.currentSource;
+    const sourceSignal = this.delivery.requestSignal;
+    const { searchGroup } = request;
+    let searches = source && this.historySearches.get(source);
+    let cancellation: AbortController | undefined;
+    if (source && searchGroup) {
+      if (!searches) {
+        searches = new Map();
+        this.historySearches.set(source, searches);
+      }
+      searches.get(searchGroup)?.abort();
+      cancellation = new AbortController();
+      searches.set(searchGroup, cancellation);
+    }
+    const signal = cancellation
+      ? AbortSignal.any([sourceSignal, cancellation.signal])
+      : sourceSignal;
     try {
       const payload = await this.listFetchAgentsEntries(
         request,
         this.resolveBackgroundVisibility(request.filter?.includeBackground),
+        { signal },
       );
+      signal.throwIfAborted();
       this.emit({
         type: "fetch_agent_history_response",
         payload: {
@@ -8091,18 +8292,22 @@ export class Session {
         },
       });
     } catch (error) {
+      if (sourceSignal.aborted) return;
       const code = error instanceof SessionRequestError ? error.code : "fetch_agent_history_failed";
       const message = error instanceof Error ? error.message : "Failed to fetch agent history";
-      this.sessionLogger.error({ err: error }, "Failed to handle fetch_agent_history_request");
+      if (!signal.aborted)
+        this.sessionLogger.error({ err: error }, "Failed to handle fetch_agent_history_request");
       this.emit({
         type: "rpc_error",
         payload: {
           requestId: request.requestId,
           requestType: request.type,
           error: message,
-          code,
+          code: signal.aborted ? "fetch_agent_history_cancelled" : code,
         },
       });
+    } finally {
+      if (searchGroup && searches?.get(searchGroup) === cancellation) searches?.delete(searchGroup);
     }
   }
 
@@ -8200,7 +8405,8 @@ export class Session {
           requestId: request.requestId,
           subscriptionId,
           pageInfo: payload.pageInfo,
-          payload: summarizeFetchWorkspacesEntries(payload.entries),
+          entryCount: payload.entries.length,
+          emptyProjectCount: payload.emptyProjects.length,
         },
         "fetch_workspaces_response_ready",
       );
@@ -8552,7 +8758,7 @@ export class Session {
         ...result,
         entries: result.entries.filter(matchesVisibility),
       },
-      clientWorkspaces: allWorkspaces.filter(matchesVisibility),
+      clientWorkspaces: request.subscribe ? allWorkspaces.filter(matchesVisibility) : [],
     };
   }
 
@@ -9205,8 +9411,11 @@ export class Session {
   private buildWorkspaceScriptPayloadSnapshot(
     workspace: PersistedWorkspaceRecord,
     project: PersistedProjectRecord | null,
+    includeScripts = true,
   ): Promise<WorkspaceDescriptorPayload["scripts"]> {
-    return this.workspaceScripts.buildSnapshot(workspace, project);
+    return includeScripts
+      ? this.workspaceScripts.buildSnapshot(workspace, project)
+      : Promise.resolve([]);
   }
 
   private handleStartWorkspaceScriptRequest(request: StartWorkspaceScriptRequest): Promise<void> {
@@ -9733,6 +9942,8 @@ export class Session {
       });
       return;
     }
+    const clearableAgentIdsByWorkspace = groupClearableAgentIds(agents);
+    const terminalManager = this.terminalManager;
     const results: Array<{
       workspaceId: string;
       clearedAgentIds: string[];
@@ -9748,18 +9959,7 @@ export class Session {
           throw new Error(`Workspace not found: ${requestedWorkspaceId}`);
         }
 
-        // Clearing attention is scoped to the workspace that OWNS the agent, by
-        // workspaceId — never by comparing cwd strings. A sibling workspace
-        // sharing the same directory keeps its own agents' attention.
-        const clearableAgentIds = agents
-          .filter((agent) => !agent.archivedAt)
-          .filter((agent) => agent.workspaceId === workspace.workspaceId)
-          .filter((agent) => agent.requiresAttention === true)
-          .filter((agent) => (agent.pendingPermissions?.length ?? 0) === 0)
-          .filter((agent) => agent.attentionReason !== "permission")
-          .map((agent) => agent.id);
-
-        for (const agentId of clearableAgentIds) {
+        for (const agentId of clearableAgentIdsByWorkspace.get(workspace.workspaceId) ?? []) {
           const liveAgent = this.agentManager.getAgent(agentId);
           if (liveAgent) {
             await this.agentManager.clearAgentAttention(agentId);
@@ -9779,7 +9979,9 @@ export class Session {
           await this.agentManager.clearAgentAttention(agentId);
           clearedAgentIds.push(agentId);
         }
-        await this.clearWorkspaceTerminalAttention(workspace.workspaceId);
+        if (terminalManager) {
+          await this.clearFinishedTerminalAttention(terminalManager, workspace.workspaceId);
+        }
 
         await this.emitWorkspaceUpdateForWorkspaceId(workspace.workspaceId);
         results.push({
@@ -9835,29 +10037,18 @@ export class Session {
         throw new Error(`Workspace not found: ${workspaceId}`);
       }
 
-      const agents = (
-        await this.listAgentPayloads({
-          workspaceIds: [workspaceId],
-          includeBackground: true,
-          includeAncestors: true,
-        })
-      ).filter((agent) => this.isProviderVisibleToClient(agent.provider));
-      const agentsById = new Map(agents.map((agent) => [agent.id, agent] as const));
-      const candidates = agents
-        .filter((agent) => !agent.archivedAt && !agent.background)
-        .filter((agent) => agent.workspaceId === workspace.workspaceId)
-        .filter((agent) => resolveWorkspaceRootAgent(agent, agentsById)?.id === agent.id)
-        .filter(
-          (agent) =>
-            agent.status === "idle" || agent.status === "closed" || agent.status === "error",
-        )
-        .filter((agent) => agent.requiresAttention !== true)
-        .filter((agent) => (agent.pendingPermissions?.length ?? 0) === 0)
-        .sort(
-          (left, right) =>
-            right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id),
-        );
-      const candidate = candidates[0];
+      const rawAgents = await this.listAgentPayloads({
+        workspaceIds: [workspaceId],
+        includeBackground: true,
+        includeAncestors: true,
+      });
+      const agentsById = new Map<string, AgentSnapshotPayload>();
+      for (const agent of rawAgents) {
+        if (this.isProviderVisibleToClient(agent.provider)) {
+          agentsById.set(agent.id, agent);
+        }
+      }
+      const candidate = selectWorkspaceMarkUnreadCandidate(agentsById, workspace.workspaceId);
       if (!candidate) {
         throw new Error(`Workspace has no read agent to mark unread: ${workspaceId}`);
       }
@@ -10100,7 +10291,9 @@ export class Session {
     msg: Extract<SessionInboundMessage, { type: "agent.timeline.search.request" }>,
     source?: object,
   ): Promise<void> {
+    const signal = this.delivery.requestSignal;
     try {
+      signal.throwIfAborted();
       await this.loadAgentHistoryPayload(msg.agentId);
       const result = await this.agentManager.searchTimeline(msg.agentId, {
         query: msg.query,
@@ -10122,6 +10315,7 @@ export class Session {
         source,
       );
     } catch (error) {
+      if (signal.aborted) return;
       this.emitForSource(
         {
           type: "agent.timeline.search.response",
@@ -10145,7 +10339,15 @@ export class Session {
   ): Promise<void> {
     try {
       await this.loadAgentHistoryPayload(msg.agentId);
-      const { head, rows } = await this.agentManager.getTimelinePrompts(msg.agentId);
+      const { head, rows } = await this.agentManager.getTimelinePrompts(
+        msg.agentId,
+        msg.page && { ...msg.page, limit: TIMELINE_PROMPT_PAGE_SIZE + 1 },
+      );
+      const more = msg.page && rows.length > TIMELINE_PROMPT_PAGE_SIZE;
+      if (more) {
+        if (msg.page?.direction === "before") rows.shift();
+        else rows.pop();
+      }
       const index = buildTimelinePromptIndex(
         this.wireEpoch(head.epoch, head.retirementCount, source),
         rows,
@@ -10157,6 +10359,7 @@ export class Session {
             requestId: msg.requestId,
             agentId: msg.agentId,
             ...index,
+            ...(more === undefined ? {} : { more }),
             error: null,
           },
         },
@@ -11466,6 +11669,63 @@ export class Session {
   /**
    * Emit a message to the client
    */
+  private addEventSubscription(
+    owner: OwnedSubscription,
+    events: readonly SessionEventSubscription[],
+    notifications: boolean,
+  ): void {
+    const record = { owner, events: new Set(events), notifications };
+    this.eventSubscriptions.set(owner.id, record);
+    for (const eventName of record.events) {
+      const existing = this.eventSubscribersByEvent.get(eventName);
+      if (!existing) {
+        this.eventSubscribersByEvent.set(eventName, record);
+      } else if (existing instanceof Set) {
+        existing.add(record);
+      } else {
+        this.eventSubscribersByEvent.set(eventName, new Set([existing, record]));
+      }
+    }
+  }
+
+  private removeEventSubscription(id: string): void {
+    const removed = this.eventSubscriptions.get(id);
+    if (!removed) return;
+    this.eventSubscriptions.delete(id);
+    for (const eventName of removed.events) {
+      const bucket = this.eventSubscribersByEvent.get(eventName);
+      if (bucket === removed) {
+        this.eventSubscribersByEvent.delete(eventName);
+      } else if (bucket instanceof Set) {
+        bucket.delete(removed);
+        if (bucket.size === 1) {
+          const remaining = bucket.values().next().value;
+          if (remaining) this.eventSubscribersByEvent.set(eventName, remaining);
+        } else if (bucket.size === 0) {
+          this.eventSubscribersByEvent.delete(eventName);
+        }
+      }
+    }
+  }
+
+  private hasMatchingEventSubscriber(event: SessionEventSubscription, source?: object): boolean {
+    const bucket = this.eventSubscribersByEvent.get(event);
+    if (!bucket) return false;
+    const isAllowed = (subscriptionSource: object) =>
+      (!source || subscriptionSource === source) &&
+      !(
+        event === "workspace_setup_progress" &&
+        this.supportsForSource(CLIENT_CAPS.workspaceSetupObservation, subscriptionSource)
+      );
+    if (!(bucket instanceof Set)) {
+      return isAllowed(bucket.owner.source);
+    }
+    for (const subscription of bucket) {
+      if (isAllowed(subscription.owner.source)) return true;
+    }
+    return false;
+  }
+
   // COMPAT(explicitEventSubscriptions): added in v0.8.0, remove legacy broadcasts after 2027-03-08.
   private wantsEvent(event: SessionEventSubscription, source?: object): boolean {
     // COMPAT(workspaceSetupObservation): added in v0.12.0, remove global setup delivery after 2027-04-19 once client floor >= v0.12.0.
@@ -11475,16 +11735,8 @@ export class Session {
       this.supportsForSource(CLIENT_CAPS.workspaceSetupObservation, source)
     )
       return false;
-    for (const subscription of this.eventSubscriptions.values()) {
-      if (
-        (!source || subscription.owner.source === source) &&
-        subscription.events.has(event) &&
-        !(
-          event === "workspace_setup_progress" &&
-          this.supportsForSource(CLIENT_CAPS.workspaceSetupObservation, subscription.owner.source)
-        )
-      )
-        return true;
+    if (this.hasMatchingEventSubscriber(event, source)) {
+      return true;
     }
     if (!source && this.clientSources.size > 0) {
       return [...this.clientSources.keys()].some((candidate) => this.wantsEvent(event, candidate));
@@ -11501,7 +11753,7 @@ export class Session {
   private emitEventToOwner(
     subscription: { owner: OwnedSubscription; notifications: boolean },
     message: SessionOutboundMessage,
-    notified: Set<object>,
+    notified: Set<object> | null,
   ): void {
     if (
       message.type !== "agent_attention_required" &&
@@ -11514,7 +11766,7 @@ export class Session {
     const shouldNotify =
       message.payload.shouldNotify &&
       subscription.notifications &&
-      !notified.has(subscription.owner.source);
+      !(notified !== null && notified.has(subscription.owner.source));
     if (message.type === "agent_attention_required") {
       subscription.owner.emit({ ...message, payload: { ...message.payload, shouldNotify } });
     } else if (message.type === "terminal_attention_required") {
@@ -11522,7 +11774,7 @@ export class Session {
     } else {
       subscription.owner.emit({ ...message, payload: { ...message.payload, shouldNotify } });
     }
-    if (shouldNotify) notified.add(subscription.owner.source);
+    if (shouldNotify) notified?.add(subscription.owner.source);
   }
 
   private hasAnyLegacyProjectlessSource(): boolean {
@@ -11585,7 +11837,8 @@ export class Session {
     event: SessionEventSubscription,
     message: SessionOutboundMessage,
     deliveredCount: number,
-    delivered: ReadonlySet<object>,
+    delivered: ReadonlySet<object> | null,
+    deliveredSingleSource: object | undefined,
     isProjectlessAgent: boolean,
     onlySource?: object,
   ): void {
@@ -11594,7 +11847,8 @@ export class Session {
       for (const source of this.clientSources.keys()) {
         if (
           (onlySource && source !== onlySource) ||
-          delivered.has(source) ||
+          source === deliveredSingleSource ||
+          (delivered !== null && delivered.has(source)) ||
           this.delivery.isModern(source) ||
           !this.shouldDeliverSubscribedEventToSource(event, source, isProjectlessAgent) ||
           !this.wantsEvent(event, source)
@@ -11635,11 +11889,53 @@ export class Session {
       isProjectlessAgent = state === true;
     }
 
+    const bucket = this.eventSubscribersByEvent.get(event);
+    if (!bucket) {
+      this.deliverSubscribedEventToLegacySources(
+        event,
+        message,
+        0,
+        null,
+        undefined,
+        isProjectlessAgent,
+        onlySource,
+      );
+      return true;
+    }
+
+    if (!(bucket instanceof Set)) {
+      if (
+        (!onlySource || bucket.owner.source === onlySource) &&
+        this.shouldDeliverSubscribedEventToSource(event, bucket.owner.source, isProjectlessAgent)
+      ) {
+        this.emitEventToOwner(bucket, message, null);
+        this.deliverSubscribedEventToLegacySources(
+          event,
+          message,
+          1,
+          null,
+          bucket.owner.source,
+          isProjectlessAgent,
+          onlySource,
+        );
+      } else {
+        this.deliverSubscribedEventToLegacySources(
+          event,
+          message,
+          0,
+          null,
+          undefined,
+          isProjectlessAgent,
+          onlySource,
+        );
+      }
+      return true;
+    }
+
     const delivered = new Set<object>();
     const notified = new Set<object>();
-    for (const subscription of this.eventSubscriptions.values()) {
+    for (const subscription of bucket) {
       if (
-        !subscription.events.has(event) ||
         (onlySource && subscription.owner.source !== onlySource) ||
         !this.shouldDeliverSubscribedEventToSource(
           event,
@@ -11656,6 +11952,7 @@ export class Session {
       message,
       delivered.size,
       delivered,
+      undefined,
       isProjectlessAgent,
       onlySource,
     );
@@ -11820,6 +12117,8 @@ export class Session {
     this.isCleanedUp = true;
     this.unsubscribeSetupObservation();
     await this.delivery.close();
+    this.timelineSubscriptions.clear();
+    this.timelineSubscriptionsByAgentId.clear();
 
     if (this.unsubscribeAgentEvents) {
       this.unsubscribeAgentEvents();

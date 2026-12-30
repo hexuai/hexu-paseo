@@ -15,7 +15,15 @@ import { describe, expect, test } from "vitest";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import type { AgentSnapshotPayload, WorkspaceDescriptorPayload } from "./messages.js";
-import { createWorkspaceRootResolver, WorkspaceDirectory } from "./workspace-directory.js";
+import {
+  compareWorkspaceObservationPriority,
+  createWorkspaceRootResolver,
+  matchesWorkspaceFilterFields,
+  prepareWorkspaceFilter,
+  prepareWorkspaceObservationTargets,
+  sortWorkspaceObservationTargets,
+  WorkspaceDirectory,
+} from "./workspace-directory.js";
 import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "./workspace-registry.js";
 import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import type { ProviderSubagentWorkspaceActivity } from "./workspace-directory.js";
@@ -28,7 +36,7 @@ function projectRegistry(projects: PersistedProjectRecord[], reads?: string[]) {
     list: async () => projects,
     get: async (id: string) => {
       reads?.push(id);
-      return projects.find((project) => project.projectId === id) ?? null;
+      return projects.find((record) => record.projectId === id) ?? null;
     },
   };
 }
@@ -89,49 +97,97 @@ class WorkspaceStatus {
     workspaceId?: string;
     activity: TerminalActivity | null;
   }> = [];
-  private readonly directory = new WorkspaceDirectory({
-    getArchivingAt: () => null,
-    logger: createTestLogger(),
-    projectRegistry: projectRegistry([this.project]),
-    workspaceRegistry: {
-      listActive: async () => this.workspaces.filter((w) => !w.archivedAt),
-      get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
-    },
-    listAgentPayloads: async () => this.agents,
-    workspaceLastUserMessageTimes: async () => {
-      const times = new Map<string, string>();
-      for (const agent of this.agents) {
-        if (!agent.workspaceId || !agent.lastUserMessageAt) continue;
-        const previous = times.get(agent.workspaceId);
-        if (!previous || agent.lastUserMessageAt > previous)
-          times.set(agent.workspaceId, agent.lastUserMessageAt);
-      }
-      return times;
-    },
-    listProviderSubagentActivity: async () => this.providerSubagents,
-    listTerminalActivityContributions: async () => this.terminals,
-    isProviderVisibleToClient: () => true,
-    resolveWorkspaceName: (workspace) => resolveWorkspaceDisplayName(workspace),
-    buildWorkspaceDescriptor: async ({ workspace }) => ({
-      id: workspace.workspaceId,
-      projectId: workspace.projectId,
-      projectDisplayName: "project",
-      projectCustomName: null,
-      projectRootPath: this.project.rootPath,
-      workspaceDirectory: workspace.cwd,
-      projectKind: "git",
-      workspaceKind: workspace.kind,
-      background: workspace.background,
-      name: workspace.displayName,
-      archivingAt: null,
-      status: "done",
-      activityAt: null,
-      diffStat: null,
-      scripts: [],
-      gitRuntime: null,
-      githubRuntime: null,
-    }),
-  });
+  readonly scriptReads: string[] = [];
+  readonly descriptorReads: string[] = [];
+  readonly nameReads: string[] = [];
+  readonly promptReads: Array<string[] | undefined> = [];
+  readonly archiveReads: string[] = [];
+  readonly hydratedWorkspaceIds: string[] = [];
+  private readonly directory: WorkspaceDirectory;
+
+  constructor(preview = false, projectProjection = false) {
+    this.directory = new WorkspaceDirectory({
+      workspacePagePreview: preview,
+      getArchivingAt: (id) => {
+        this.archiveReads.push(id);
+        return null;
+      },
+      logger: createTestLogger(),
+      projectRegistry: {
+        list: async () => [this.project],
+        get: async (id) => (id === this.project.projectId ? this.project : null),
+      },
+      workspaceRegistry: {
+        listActive: async () => this.workspaces.filter((w) => !w.archivedAt),
+        get: async (id) => this.workspaces.find((w) => w.workspaceId === id) ?? null,
+        getMany: async (ids) => {
+          this.hydratedWorkspaceIds.push(...ids);
+          return ids.flatMap((id) => {
+            const workspace = this.workspaces.find((row) => row.workspaceId === id);
+            return workspace ? [workspace] : [];
+          });
+        },
+        listColdProjectActivity: projectProjection
+          ? (requestedProjectId) =>
+              this.workspaces
+                .filter((row) => row.projectId === requestedProjectId && !row.archivedAt)
+                .map(({ workspaceId, projectId, background, createdAt, updatedAt }) => ({
+                  workspaceId,
+                  projectId,
+                  background,
+                  createdAt,
+                  updatedAt,
+                }))
+          : undefined,
+      },
+      listAgentPayloads: async () => this.agents,
+      workspaceLastUserMessageTimes: async (workspaceIds) => {
+        this.promptReads.push(workspaceIds === undefined ? undefined : [...workspaceIds]);
+        const times = new Map<string, string>();
+        for (const agent of this.agents) {
+          if (!agent.workspaceId || !agent.lastUserMessageAt) continue;
+          const previous = times.get(agent.workspaceId);
+          if (!previous || agent.lastUserMessageAt > previous)
+            times.set(agent.workspaceId, agent.lastUserMessageAt);
+        }
+        return times;
+      },
+      listProviderSubagentActivity: async () => this.providerSubagents,
+      listTerminalActivityContributions: async () => this.terminals,
+      isProviderVisibleToClient: () => true,
+      resolveWorkspaceName: (workspace) => {
+        this.nameReads.push(workspace.workspaceId);
+        return resolveWorkspaceDisplayName(workspace);
+      },
+      workspaceScriptsSnapshot: async (workspace) => {
+        this.scriptReads.push(workspace.workspaceId);
+        return [];
+      },
+      buildWorkspaceDescriptor: async ({ workspace, includeScripts = true }) => {
+        this.descriptorReads.push(workspace.workspaceId);
+        if (includeScripts) this.scriptReads.push(workspace.workspaceId);
+        return {
+          id: workspace.workspaceId,
+          projectId: workspace.projectId,
+          projectDisplayName: "project",
+          projectCustomName: null,
+          projectRootPath: this.project.rootPath,
+          workspaceDirectory: workspace.cwd,
+          projectKind: "git",
+          workspaceKind: workspace.kind,
+          background: workspace.background,
+          name: workspace.displayName,
+          archivingAt: null,
+          status: "done",
+          activityAt: null,
+          diffStat: null,
+          scripts: [],
+          gitRuntime: null,
+          githubRuntime: null,
+        };
+      },
+    });
+  }
 
   hasRootAgent(input: AgentState): void {
     this.agents.push(
@@ -197,6 +253,23 @@ class WorkspaceStatus {
 
   hasWorktreeWorkspace(): void {
     this.workspaces.push(this.worktreeWorkspace);
+  }
+
+  addNamedWorkspace(id: string, name: string): void {
+    this.workspaces.push({ ...this.workspace, workspaceId: id, displayName: name });
+  }
+
+  addBackgroundWorkspace(id: string): void {
+    this.workspaces.push({ ...this.workspace, workspaceId: id, background: true });
+  }
+
+  projectActivityPage(cursor?: string, includeBackground = false) {
+    return this.directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "project-activity",
+      filter: { projectId: this.project.projectId, includeBackground },
+      page: { limit: 1, cursor },
+    });
   }
 
   hasDelegatedAgentInWorktree(input: AgentState): void {
@@ -297,6 +370,20 @@ class WorkspaceStatus {
     return (await this.workspaceDescriptor()).heartbeatCount;
   }
 
+  workspacePage(
+    cursor?: string,
+    key: "name" | "status_priority" | "activity_at" = "name",
+    query?: string,
+  ) {
+    return this.directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "workspace-page",
+      sort: [{ key, direction: "asc" }],
+      ...(query === undefined ? {} : { filter: { query } }),
+      page: { limit: 1, cursor },
+    });
+  }
+
   async workspaceDescriptor(): Promise<WorkspaceDescriptorPayload> {
     const entries = await this.directory.listFetchEntries({
       type: "fetch_workspaces_request",
@@ -309,6 +396,121 @@ class WorkspaceStatus {
     return entry;
   }
 }
+
+test("paginates large previews across tied sort keys without repeats", async () => {
+  const scenario = new WorkspaceStatus(true);
+  for (const id of ["z", "a", "f", "c", "b"]) scenario.addNamedWorkspace(id, "duplicate");
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < 6; i++) {
+    const page = await scenario.workspacePage(cursor);
+    expect(page.entries).toHaveLength(1);
+    ids.push(page.entries[0]!.id);
+    expect(page.pageInfo.hasMore).toBe(i < 5);
+    cursor = page.pageInfo.nextCursor ?? undefined;
+  }
+  expect(ids).toEqual(["a", "b", "c", "f", "z", "workspace-1"]);
+});
+
+test("only materializes selected previews for the activity cursor", async () => {
+  const scenario = new WorkspaceStatus(true);
+  for (const id of ["z", "a", "f", "c", "b"]) scenario.addNamedWorkspace(id, "duplicate");
+  const first = await scenario.workspacePage(undefined, "activity_at");
+  expect(first.entries.map(({ id }) => id)).toEqual(["a"]);
+  scenario.hasStampedRootAgent({
+    id: "off-page-agent",
+    workspaceId: "b",
+    status: "running",
+    updatedAt: "2026-03-01T12:01:00.000Z",
+  });
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "activity_at");
+  expect(second.entries.map(({ id }) => id)).toEqual(["b"]);
+  expect(second.entries[0]?.status).toBe("running");
+  expect(second.entries[0]?.statusEnteredAt).toBe("2026-03-01T12:00:00.000Z");
+  expect(scenario.archiveReads).toEqual(["a", "b"]);
+  expect(scenario.descriptorReads).toEqual(["a", "b"]);
+});
+
+test("cold project activity pages hydrate only the returned records", async () => {
+  const projected = new WorkspaceStatus(true, true);
+  const full = new WorkspaceStatus(true);
+  for (const scenario of [projected, full]) {
+    scenario.addBackgroundWorkspace("a");
+    scenario.addNamedWorkspace("b", "foreground");
+  }
+  const first = await projected.projectActivityPage();
+  expect(first).toEqual(await full.projectActivityPage());
+  expect(first.entries.map(({ id }) => id)).toEqual(["b"]);
+  const cursor = first.pageInfo.nextCursor!;
+  expect(await projected.projectActivityPage(cursor)).toEqual(
+    await full.projectActivityPage(cursor),
+  );
+  expect(await projected.projectActivityPage(undefined, true)).toEqual(
+    await full.projectActivityPage(undefined, true),
+  );
+  expect(projected.hydratedWorkspaceIds).toEqual(["b", "workspace-1", "a"]);
+});
+
+test("reads workspace scripts only for the selected page", async () => {
+  const scenario = new WorkspaceStatus();
+  scenario.hasWorktreeWorkspace();
+  const first = await scenario.workspacePage();
+  expect(first.entries).toHaveLength(1);
+  expect(scenario.scriptReads).toEqual([first.entries[0].id]);
+  expect(first.pageInfo.nextCursor).toBeTruthy();
+
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!);
+  expect(second.entries).toHaveLength(1);
+  expect(scenario.scriptReads).toEqual([first.entries[0].id, second.entries[0].id]);
+});
+
+test.each(["agent", "terminal", "provider subagent"] as const)(
+  "hydrates only the selected workspace and preserves its %s activity",
+  async (source) => {
+    const scenario = new WorkspaceStatus(true);
+    scenario.hasWorktreeWorkspace();
+    const updatedAt = "2026-03-01T12:01:00.000Z";
+    if (source === "agent") {
+      scenario.hasRootAgent({
+        id: "running-agent",
+        status: "running",
+        lastUserMessageAt: updatedAt,
+      });
+    } else if (source === "terminal") {
+      scenario.hasWorkingTerminal(Date.parse(updatedAt));
+    } else {
+      scenario.hasRootAgent({ id: "parent", status: "idle" });
+      scenario.hasProviderSubagent({ parentAgentId: "parent", status: "running", updatedAt });
+    }
+    const first = await scenario.workspacePage(undefined, "status_priority");
+    expect(first.entries).toHaveLength(1);
+    expect(first.entries[0].status).toBe("running");
+    expect(first.entries[0].name).toBe("main");
+    expect(first.entries[0].lastUserMessageAt).toBe(source === "agent" ? updatedAt : null);
+    expect(scenario.nameReads).toEqual([]);
+    if (source !== "agent") expect(first.entries[0].statusEnteredAt).toBe(updatedAt);
+    expect(first.entries[0].workspaceDirectory).toBeTruthy();
+    expect(scenario.descriptorReads).toEqual([first.entries[0].id]);
+    expect(scenario.scriptReads).toEqual(scenario.descriptorReads);
+    expect(scenario.promptReads).toEqual([[first.entries[0].id]]);
+
+    const second = await scenario.workspacePage(first.pageInfo.nextCursor!, "status_priority");
+    expect(second.entries[0].status).toBe("done");
+    expect(scenario.descriptorReads).toEqual([first.entries[0].id, second.entries[0].id]);
+    expect(scenario.promptReads).toEqual([[first.entries[0].id], [second.entries[0].id]]);
+  },
+);
+
+test("uses workspace names for ordering, cursors, and query matches", async () => {
+  const scenario = new WorkspaceStatus(true);
+  scenario.hasWorktreeWorkspace();
+  const first = await scenario.workspacePage();
+  expect(first.entries[0].name).toBe("feature");
+  const second = await scenario.workspacePage(first.pageInfo.nextCursor!);
+  expect(second.entries[0].name).toBe("main");
+  const filtered = await scenario.workspacePage(undefined, "status_priority", "feature");
+  expect(filtered.entries.map(({ name }) => name)).toEqual(["feature"]);
+});
 
 interface AgentState {
   id: string;
@@ -1038,12 +1240,27 @@ describe("WorkspaceDirectory empty projects", () => {
       }),
     ];
 
+    const projectScopedReads: string[] = [];
+    let fullReads = 0;
     const directory = new WorkspaceDirectory({
       getArchivingAt: () => null,
       logger: createTestLogger(),
-      projectRegistry: projectRegistry(projects),
+      projectRegistry: {
+        ...projectRegistry(projects),
+        get: async (id) => {
+          projectScopedReads.push(`project:${id}`);
+          return projects.find((record) => record.projectId === id) ?? null;
+        },
+      },
       workspaceRegistry: {
-        listActive: async () => workspaces.filter((w) => !w.archivedAt),
+        listActive: async () => {
+          fullReads++;
+          return workspaces.filter((w) => !w.archivedAt);
+        },
+        listActiveForProject: async (id) => {
+          projectScopedReads.push(`workspaces:${id}`);
+          return workspaces.filter((w) => !w.archivedAt && w.projectId === id);
+        },
         get: async (id) => workspaces.find((w) => w.workspaceId === id) ?? null,
       },
       listAgentPayloads: async (workspaceIds) => {
@@ -1108,14 +1325,29 @@ describe("WorkspaceDirectory empty projects", () => {
 
     // 3. projectId filter: builds ONLY visible workspaces in that project and scopes emptyProjects.
     builtWorkspaceIds.length = 0;
+    fullReads = 0;
     const byProject = await directory.listFetchEntries({
       type: "fetch_workspaces_request",
       requestId: "r-project",
-      filter: { projectId: "prj_alpha" },
+      filter: { projectId: " prj_alpha " },
     });
     expect(byProject.entries.map((e) => e.id)).toEqual(["wks_alpha_1"]);
     expect(builtWorkspaceIds).toEqual(["wks_alpha_1"]);
     expect(byProject.emptyProjects).toEqual([]);
+    const emptyProject = await directory.listFetchEntries({
+      type: "fetch_workspaces_request",
+      requestId: "r-empty-project",
+      filter: { projectId: "prj_empty" },
+    });
+    expect(emptyProject.entries).toEqual([]);
+    expect(emptyProject.emptyProjects.map((record) => record.projectId)).toEqual(["prj_empty"]);
+    expect(fullReads).toBe(0);
+    expect(projectScopedReads).toEqual([
+      "workspaces:prj_alpha",
+      "project:prj_alpha",
+      "workspaces:prj_empty",
+      "project:prj_empty",
+    ]);
 
     // 4. Default listing (no includeBackground): skips building hidden background workspaces.
     builtWorkspaceIds.length = 0;
@@ -1239,6 +1471,40 @@ test("Git observation targets exclude archived records without hydrating app des
   ]);
 });
 
+test("memoized workspace observation ordering preserves ties and invalid dates", () => {
+  const targets = Array.from({ length: 600 }, (_, index) => ({
+    id: index,
+    background: index % 7 === 0,
+    pinnedAt: index % 5 === 0 ? NOW : null,
+    status: index % 3 === 0 ? ("running" as const) : ("done" as const),
+    activityAt: index % 2 === 0 ? "invalid" : NOW,
+    createdAt: index % 11 === 0 ? "2026-02-01T01:00:00.000+01:00" : null,
+  }));
+  expect(sortWorkspaceObservationTargets(targets.slice())).toEqual(
+    targets.slice().sort(compareWorkspaceObservationPriority),
+  );
+});
+
+test("cooperative observation ranking preserves signed dates and mixed priorities", async () => {
+  const targets = Array.from({ length: 35_000 }, (_, index) => ({
+    id: index,
+    status: index % 4 === 0 ? ("running" as const) : ("done" as const),
+    background: index % 11 === 0,
+    pinnedAt: index % 5 === 0 ? NOW : null,
+    updatedAt:
+      index % 7 === 0
+        ? "invalid"
+        : new Date((Math.imul(index, 2_654_435_761) | 0) * 3_000_000).toISOString(),
+  }));
+  const expected = targets.slice().sort(compareWorkspaceObservationPriority);
+  expect(await prepareWorkspaceObservationTargets(targets)).toEqual(expected);
+
+  const controller = new AbortController();
+  const ranking = prepareWorkspaceObservationTargets(targets, controller.signal);
+  controller.abort();
+  await expect(ranking).rejects.toMatchObject({ name: "AbortError" });
+});
+
 test("listObservationTargets orders non-background, pinned, and most recently updated workspaces first without hydrating app data", async () => {
   const workspace = (
     id: string,
@@ -1318,7 +1584,7 @@ test("listObservationTargets orders non-background, pinned, and most recently up
     isProviderVisibleToClient: () => true,
   });
 
-  expect((await directory.listObservationTargets()).map((target) => target.id)).toEqual([
+  expect(Array.from(await directory.listObservationTargets(), (target) => target.id)).toEqual([
     "pinned-older",
     "newest",
     "middle",
@@ -2079,6 +2345,413 @@ describe("WorkspaceDirectory.queryWorkspaces and getWorkspace", () => {
     expect(page2.entries.map((e) => e.id)).toEqual(["wks_running"]);
     expect(page2.pageInfo).toMatchObject({ hasMore: true, totalCount: 3 });
     expect(builtIds).toEqual(["wks_running"]);
+  });
+
+  test("prepareWorkspaceFilter matches matchesWorkspaceFilterFields across query, cwd, project, and background filters", () => {
+    const home = homedir();
+    const rows = [
+      {
+        id: "wks_word",
+        projectId: "prj_alpha",
+        cwd: join(home, "dev", "paseo", "relay"),
+        background: false,
+        fields: ["relay-worker", "feat/relay", "alpha", "wks_word"],
+      },
+      {
+        id: "wks_inside",
+        projectId: "prj_alpha",
+        cwd: join(home, "dev", "paseo", "sub", "unrelayed"),
+        background: false,
+        fields: ["unrelayed-job", "feat/unrelayed", "alpha", "wks_inside"],
+      },
+      {
+        id: "wks_scattered",
+        projectId: "prj_alpha",
+        cwd: join(home, "dev", "paseo"),
+        background: false,
+        fields: ["r-e-l-a-y-x", "alpha", "wks_scattered"],
+      },
+      {
+        id: "wks_bg_exact",
+        projectId: "prj_alpha",
+        cwd: join(home, "dev", "paseo", "bg"),
+        background: true,
+        fields: ["background-task", "wks_bg_exact"],
+      },
+      {
+        id: "wks_sibling_cwd",
+        projectId: "prj_alpha",
+        cwd: join(home, "dev", "paseo-other", "relay"),
+        background: false,
+        fields: ["relay", "wks_sibling_cwd"],
+      },
+      {
+        id: "wks_other_project",
+        projectId: "prj_beta",
+        cwd: join(home, "dev", "paseo", "relay"),
+        background: false,
+        fields: ["relay", "wks_other_project"],
+      },
+    ];
+
+    const filters = [
+      undefined,
+      { query: "relay" },
+      { query: "  relay  ", cwd: "~/dev/paseo" },
+      { query: "wks_bg_exact" },
+      { query: "relay", projectId: "prj_alpha", cwd: "~/dev/paseo" },
+      { includeBackground: true, cwd: "~/dev/paseo" },
+      { projectId: "prj_beta" },
+      { cwd: "   " },
+    ];
+
+    for (const filter of filters) {
+      const prepared = prepareWorkspaceFilter(filter);
+      for (const row of rows) {
+        const baseline = matchesWorkspaceFilterFields({
+          id: row.id,
+          projectId: row.projectId,
+          cwd: row.cwd,
+          background: row.background,
+          searchFields: () => row.fields,
+          filter,
+        });
+        const optimized = matchesWorkspaceFilterFields({
+          id: row.id,
+          projectId: row.projectId,
+          cwd: row.cwd,
+          background: row.background,
+          searchFields: () => row.fields,
+          filter,
+          preparedFilter: prepared,
+        });
+        expect(optimized).toEqual(baseline);
+      }
+    }
+  });
+
+  test("queryFromLoadedRecords cursor paging preserves exact order, totalCount, hasMore, and tie-breaking across ties and query classes", async () => {
+    const timestamps = [
+      "2026-06-01T10:00:00.000Z",
+      "2026-06-02T10:00:00.000Z",
+      "2026-06-03T10:00:00.000Z",
+      "2026-06-04T10:00:00.000Z",
+    ];
+    const names = ["relay-core", "unrelayed-task", "r1e2l3a4y5", "unrelated-other"];
+    const workspaces: PersistedWorkspaceRecord[] = [];
+    const lastUserMessageTimes = new Map<string, string>();
+    for (let i = 0; i < 48; i++) {
+      const id = `wks_${String((i * 17) % 48).padStart(2, "0")}_${i % 2 === 0 ? "a" : "B"}`;
+      const ts = timestamps[i % timestamps.length]!;
+      workspaces.push(
+        createPersistedWorkspaceRecord({
+          workspaceId: id,
+          projectId: prjAlpha.projectId,
+          cwd: i % 5 === 0 ? "/repo/alpha-other/wt" : `/repo/alpha/wt-${i}`,
+          kind: "worktree",
+          displayName: names[i % names.length]!,
+          background: i % 11 === 0,
+          createdAt: ts,
+          updatedAt: ts,
+        }),
+      );
+      if (i % 3 === 0) {
+        lastUserMessageTimes.set(id, timestamps[(i + 1) % timestamps.length]!);
+      }
+    }
+
+    const directory = makeQueryWorkspaceHarness({
+      projects: [prjAlpha],
+      workspaces,
+      lastUserMessageTimes,
+    });
+
+    const cases = [
+      { filter: undefined, limits: [1, 5, 13, 48, 60] },
+      { filter: { query: "relay" }, limits: [1, 4, 10, 50] },
+      { filter: { query: "relay", cwd: "/repo/alpha" }, limits: [1, 3, 7, 40] },
+      { filter: { cwd: "/repo/alpha", includeBackground: true }, limits: [1, 6, 40] },
+    ];
+
+    for (const { filter, limits } of cases) {
+      const fullResult = await directory.queryWorkspaces({
+        query: filter?.query,
+        cwd: filter?.cwd,
+        includeBackground: filter?.includeBackground,
+      });
+      const expectedIds = fullResult.workspaces.map((w) => w.id);
+      expect(fullResult.totalCount).toBe(expectedIds.length);
+      expect(fullResult.hasMore).toBe(false);
+
+      // Verify limit = 0 edge case
+      const zeroPage = await directory.listFetchEntries({
+        type: "fetch_workspaces_request",
+        requestId: "req-zero",
+        filter,
+        page: { limit: 0 },
+      });
+      expect(zeroPage.entries).toEqual([]);
+      expect(zeroPage.pageInfo.totalCount).toBe(expectedIds.length);
+      expect(zeroPage.pageInfo.hasMore).toBe(expectedIds.length > 0);
+      expect(zeroPage.pageInfo.nextCursor).toBeNull();
+
+      for (const limit of limits) {
+        const collectedIds: string[] = [];
+        let cursor: string | undefined;
+        let offset = 0;
+        while (true) {
+          const page = await directory.listFetchEntries({
+            type: "fetch_workspaces_request",
+            requestId: `req-limit-${limit}-${offset}`,
+            filter,
+            page: { limit, cursor },
+          });
+          const expectedSlice = expectedIds.slice(offset, offset + limit);
+          const expectedHasMore = offset + expectedSlice.length < expectedIds.length;
+          expect(page.entries.map((e) => e.id)).toEqual(expectedSlice);
+          expect(page.pageInfo.totalCount).toBe(expectedIds.length);
+          expect(page.pageInfo.hasMore).toBe(expectedHasMore);
+          expect(page.pageInfo.nextCursor !== null).toBe(expectedHasMore);
+          collectedIds.push(...page.entries.map((e) => e.id));
+          offset += expectedSlice.length;
+          if (!page.pageInfo.hasMore) break;
+          cursor = page.pageInfo.nextCursor!;
+        }
+        expect(collectedIds).toEqual(expectedIds);
+      }
+    }
+  });
+
+  test("listSortedRecordsPage cursor paging preserves exact order across single and multi-key sorts with ties", async () => {
+    const prjSortedBeta: PersistedProjectRecord = {
+      projectId: "prj_beta",
+      rootPath: "/repo/beta",
+      kind: "git",
+      displayName: "Beta",
+      customName: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+      archivedAt: null,
+    };
+    const timestamps = [
+      "2026-06-01T10:00:00.000Z",
+      "2026-06-02T10:00:00.000Z",
+      "2026-06-03T10:00:00.000Z",
+    ];
+    const displayNames = ["alpha", "Beta", "alpha", "gamma", "delta"];
+    const workspaces: PersistedWorkspaceRecord[] = [];
+    const agents: AgentSnapshotPayload[] = [];
+    for (let i = 0; i < 36; i++) {
+      const id = `wks_s_${String((i * 13) % 36).padStart(2, "0")}`;
+      const project = i % 2 === 0 ? prjAlpha : prjSortedBeta;
+      const ts = timestamps[i % timestamps.length]!;
+      workspaces.push(
+        createPersistedWorkspaceRecord({
+          workspaceId: id,
+          projectId: project.projectId,
+          cwd: `${project.rootPath}/wt-${i}`,
+          kind: "worktree",
+          displayName: displayNames[i % displayNames.length]!,
+          createdAt: ts,
+          updatedAt: ts,
+        }),
+      );
+      if (i % 4 === 0) {
+        agents.push({
+          id: `ag_${id}`,
+          provider: "codex",
+          cwd: `${project.rootPath}/wt-${i}`,
+          workspaceId: id,
+          status: i % 8 === 0 ? "running" : "idle",
+          requiresAttention: i % 8 !== 0,
+          attentionReason: i % 8 !== 0 ? "permission" : null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        } as AgentSnapshotPayload);
+      }
+    }
+
+    const directory = makeQueryWorkspaceHarness({
+      projects: [prjAlpha, prjSortedBeta],
+      workspaces,
+      agents,
+    });
+
+    const sorts: Array<
+      Array<{
+        key: "status_priority" | "activity_at" | "name" | "project_id";
+        direction: "asc" | "desc";
+      }>
+    > = [
+      [{ key: "activity_at", direction: "desc" }],
+      [{ key: "name", direction: "asc" }],
+      [{ key: "project_id", direction: "desc" }],
+      [
+        { key: "status_priority", direction: "asc" },
+        { key: "activity_at", direction: "desc" },
+      ],
+      [
+        { key: "project_id", direction: "asc" },
+        { key: "name", direction: "asc" },
+      ],
+    ];
+
+    for (const sort of sorts) {
+      const fullPage = await directory.listFetchEntries({
+        type: "fetch_workspaces_request",
+        requestId: "req-sorted-full",
+        sort,
+        page: { limit: 100 },
+      });
+      const expectedIds = fullPage.entries.map((e) => e.id);
+      expect(expectedIds).toHaveLength(workspaces.length);
+      expect(fullPage.pageInfo.hasMore).toBe(false);
+
+      for (const limit of [1, 5, 11, 36]) {
+        const collected: string[] = [];
+        let cursor: string | undefined;
+        let offset = 0;
+        while (true) {
+          const page = await directory.listFetchEntries({
+            type: "fetch_workspaces_request",
+            requestId: `req-sorted-${limit}-${offset}`,
+            sort,
+            page: { limit, cursor },
+          });
+          const expectedSlice = expectedIds.slice(offset, offset + limit);
+          const expectedHasMore = offset + expectedSlice.length < expectedIds.length;
+          expect(page.entries.map((e) => e.id)).toEqual(expectedSlice);
+          expect(page.pageInfo.totalCount).toBe(expectedIds.length);
+          expect(page.pageInfo.hasMore).toBe(expectedHasMore);
+          expect(page.pageInfo.nextCursor !== null).toBe(expectedHasMore);
+          collected.push(...page.entries.map((e) => e.id));
+          offset += expectedSlice.length;
+          if (!page.pageInfo.hasMore) break;
+          cursor = page.pageInfo.nextCursor!;
+        }
+        expect(collected).toEqual(expectedIds);
+      }
+    }
+  });
+
+  test("readColdProjectActivityPage matches full listFetchEntries across multi-page cursor pagination and ties", async () => {
+    const timestamps = [
+      "2026-06-01T10:00:00.000Z",
+      "2026-06-02T10:00:00.000Z",
+      "2026-06-03T10:00:00.000Z",
+    ];
+    const workspaces: PersistedWorkspaceRecord[] = [];
+    const lastUserMessageTimes = new Map<string, string>();
+    for (let i = 0; i < 35; i++) {
+      const id = `wks_cold_${String((i * 11) % 35).padStart(2, "0")}`;
+      const ts = timestamps[i % timestamps.length]!;
+      workspaces.push(
+        createPersistedWorkspaceRecord({
+          workspaceId: id,
+          projectId: prjAlpha.projectId,
+          cwd: `/repo/alpha/cold-${i}`,
+          kind: "worktree",
+          displayName: `cold-${i}`,
+          background: i % 6 === 0,
+          createdAt: ts,
+          updatedAt: ts,
+        }),
+      );
+      if (i % 4 === 0) {
+        lastUserMessageTimes.set(id, timestamps[(i + 2) % timestamps.length]!);
+      }
+    }
+
+    const workspaceById = new Map(workspaces.map((w) => [w.workspaceId, w] as const));
+    const hydratedColdIds: string[] = [];
+    const makeDirectory = (cold: boolean) =>
+      new WorkspaceDirectory({
+        workspacePagePreview: true,
+        getArchivingAt: () => null,
+        logger: createTestLogger(),
+        projectRegistry: {
+          list: async () => [prjAlpha],
+          get: async (id) => (id === prjAlpha.projectId ? prjAlpha : null),
+        },
+        workspaceRegistry: {
+          listActive: async () => workspaces,
+          get: async (id) => workspaceById.get(id) ?? null,
+          getMany: async (ids) => {
+            if (cold) hydratedColdIds.push(...ids);
+            const result: PersistedWorkspaceRecord[] = [];
+            for (const id of ids) {
+              const found = workspaceById.get(id);
+              if (found) result.push(found);
+            }
+            return result;
+          },
+          listColdProjectActivity: cold
+            ? (projectId) =>
+                workspaces
+                  .filter((w) => w.projectId === projectId && !w.archivedAt)
+                  .map(({ workspaceId, projectId: pid, background, createdAt, updatedAt }) => ({
+                    workspaceId,
+                    projectId: pid,
+                    background,
+                    createdAt,
+                    updatedAt,
+                  }))
+            : undefined,
+        },
+        listAgentPayloads: async () => [],
+        workspaceLastUserMessageTimes: async () => lastUserMessageTimes,
+        listProviderSubagentActivity: async () => [],
+        listTerminalActivityContributions: async () => [],
+        isProviderVisibleToClient: () => true,
+        resolveWorkspaceName: (workspace) => resolveWorkspaceDisplayName(workspace),
+        buildWorkspaceDescriptor: async ({ workspace }) => ({
+          id: workspace.workspaceId,
+          projectId: workspace.projectId,
+          projectDisplayName: prjAlpha.displayName,
+          projectCustomName: null,
+          projectRootPath: prjAlpha.rootPath,
+          workspaceDirectory: workspace.cwd,
+          projectKind: "git",
+          workspaceKind: workspace.kind,
+          background: workspace.background,
+          name: workspace.displayName,
+          archivingAt: null,
+          status: "done",
+          activityAt: null,
+          diffStat: null,
+          scripts: [],
+          gitRuntime: null,
+          githubRuntime: null,
+        }),
+      });
+
+    const coldDir = makeDirectory(true);
+    const fullDir = makeDirectory(false);
+
+    for (const includeBackground of [false, true]) {
+      for (const limit of [1, 7, 35]) {
+        hydratedColdIds.length = 0;
+        let cursor: string | undefined;
+        let expectedHydrated: string[] = [];
+        while (true) {
+          const req = {
+            type: "fetch_workspaces_request" as const,
+            requestId: `req-cold-${includeBackground}-${limit}`,
+            filter: { projectId: prjAlpha.projectId, includeBackground },
+            page: { limit, cursor },
+          };
+          const [coldPage, fullPage] = await Promise.all([
+            coldDir.listFetchEntries(req),
+            fullDir.listFetchEntries(req),
+          ]);
+          expect(coldPage).toEqual(fullPage);
+          expectedHydrated.push(...coldPage.entries.map((e) => e.id));
+          if (!coldPage.pageInfo.hasMore) break;
+          cursor = coldPage.pageInfo.nextCursor!;
+        }
+        expect(hydratedColdIds).toEqual(expectedHydrated);
+      }
+    }
   });
 });
 

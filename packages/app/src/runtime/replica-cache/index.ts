@@ -105,7 +105,13 @@ export interface CachedTimeline {
   unsettledTurn?: UnsettledTurn;
 }
 
+export interface TimelineCacheUpdate extends CachedTimeline {
+  /** Live items captured separately so persistence can read the tail without copying history. */
+  liveHead?: readonly StreamItem[];
+}
+
 const PERSIST_DELAY_MS = 1_000;
+const OPEN_TURN_PERSIST_DELAY_MS = 5_500;
 const MAX_TIMELINE_ITEMS = 200;
 // UTF-8 bytes of one chat's stored payload. A chat that outgrows the host budget would evict every
 // other row of its host.
@@ -481,7 +487,7 @@ type StructuredReplicaUpsert =
   | { serverId: string; kind: "agent"; id: string; value: Agent }
   | { serverId: string; kind: "workspace"; id: string; value: WorkspaceDescriptor }
   | { serverId: string; kind: "project"; id: string; value: ProjectDescriptor }
-  | { serverId: string; kind: "timeline"; id: string; value: CachedTimeline }
+  | { serverId: string; kind: "timeline"; id: string; value: TimelineCacheUpdate; readyAt?: number }
   | { serverId: string; kind: "accounts"; id: string; value: readonly AccessAccountSummary[] }
   | { serverId: string; kind: "sync"; id: string; value: CachedSyncEntry }
   | { serverId: string; kind: "checkpoint"; id: string; value: DirectoryCheckpoint };
@@ -1035,23 +1041,49 @@ function encodeTimelineEnvelope(
 }
 
 /** Encodes items from the newest back, until the row or byte budget is spent. */
-function encodeNewestItems(items: StreamItem[], maxBytes: number) {
+function encodeNewestItems(
+  history: readonly StreamItem[],
+  liveHead: readonly StreamItem[] | undefined,
+  maxBytes: number,
+) {
   const encoded: Array<{ item: StoredTimelineItem; json: string }> = [];
+  const keptItems: StreamItem[] = [];
   let bytes = 0;
-  let start = items.length;
+  let start = history.length + (liveHead?.length ?? 0);
+  let canonicalCount = 0;
+  const itemAt = (index: number) =>
+    index < history.length ? history[index]! : liveHead![index - history.length]!;
   while (start > 0 && encoded.length < MAX_TIMELINE_ITEMS) {
-    const item = serializeTimelineItem(items[start - 1]);
+    const raw = itemAt(start - 1);
+    if (raw.kind === "user_message" && isUnreconciledLocalUserMessage(raw)) {
+      start -= 1;
+      continue;
+    }
+    const item = serializeTimelineItem(raw);
     if (item) {
       const json = JSON.stringify(item);
       const separatorBytes = encoded.length > 0 ? 1 : 0;
       const itemBytes = replicaPayloadBytes(json) + separatorBytes;
       if (bytes + itemBytes > maxBytes) break;
       encoded.push({ item, json });
+      keptItems.push(raw);
       bytes += itemBytes;
     }
+    canonicalCount += 1;
     start -= 1;
   }
-  return { encoded: encoded.toReversed(), bytes, reachesOldest: start === 0 };
+  while (start > 0) {
+    const raw = itemAt(start - 1);
+    if (raw.kind !== "user_message" || !isUnreconciledLocalUserMessage(raw)) break;
+    start -= 1;
+  }
+  return {
+    encoded: encoded.toReversed(),
+    keptItems: keptItems.toReversed(),
+    canonicalCount,
+    bytes,
+    reachesOldest: start === 0,
+  };
 }
 
 function encodeTimeline(
@@ -1065,17 +1097,18 @@ function encodeTimeline(
 }
 
 /** Null when not even the newest item fits the per-chat budget. */
-function serializeTimeline(timeline: CachedTimeline): EncodedTimeline | null {
-  const items = timeline.items.filter(
-    (item) => item.kind !== "user_message" || !isUnreconciledLocalUserMessage(item),
-  );
+function serializeTimeline(timeline: TimelineCacheUpdate): EncodedTimeline | null {
   // A copy without its oldest items claims no range, and there is history before it.
   const trimmed = encodeTimelineEnvelope(timeline, { range: null, hasOlder: true });
-  const newest = encodeNewestItems(items, MAX_TIMELINE_BYTES - trimmed.bytes);
+  const newest = encodeNewestItems(
+    timeline.items,
+    timeline.liveHead,
+    MAX_TIMELINE_BYTES - trimmed.bytes,
+  );
   if (newest.reachesOldest) {
-    const storedEveryItem = newest.encoded.length === items.length;
+    const storedEveryItem = newest.encoded.length === newest.canonicalCount;
     const whole = encodeTimelineEnvelope(timeline, {
-      range: storedEveryItem ? storableRange(timeline, items) : null,
+      range: storedEveryItem ? storableRange(timeline, newest.keptItems) : null,
       hasOlder: timeline.hasOlder,
     });
     if (whole.bytes + newest.bytes <= MAX_TIMELINE_BYTES) {
@@ -1274,6 +1307,7 @@ export class ReplicaCache {
   private readonly syncResources: ReadonlyMap<string, SyncPersistenceResourceSpec>;
   private totalBytes = 0;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistTimerDue = Infinity;
   private writeQueue: Promise<void> = Promise.resolve();
   private preparePromise: Promise<void> | null = null;
   private storePrepared = false;
@@ -1509,7 +1543,7 @@ export class ReplicaCache {
     }
   }
 
-  private parsePendingTimeline(timeline: CachedTimeline): CachedTimeline | null | undefined {
+  private parsePendingTimeline(timeline: TimelineCacheUpdate): CachedTimeline | null | undefined {
     try {
       return deserializeTimeline(serializeTimeline(timeline)?.stored ?? null);
     } catch {
@@ -1704,11 +1738,19 @@ export class ReplicaCache {
     this.schedulePersist();
   }
 
-  commitTimeline(serverId: string, agentId: string, timeline: CachedTimeline): void {
+  commitTimeline(serverId: string, agentId: string, timeline: TimelineCacheUpdate): void {
     if (!this.activeServerIds.has(serverId)) return;
     if (timeline.agentId !== agentId) throw new Error("Timeline cache key does not match payload");
-    this.queueUpsert({ serverId, kind: "timeline", id: agentId, value: timeline });
-    this.schedulePersist();
+    const key = { serverId, kind: "timeline", id: agentId } as const;
+    let readyAt: number | undefined;
+    if (timeline.unsettledTurn) {
+      const previous = this.pending.upserts.get(pendingRowKey(key));
+      // Keep the first open-turn checkpoint deadline during a continuous stream.
+      const pendingDeadline = previous?.kind === "timeline" ? previous.readyAt : undefined;
+      readyAt = pendingDeadline ?? performance.now() + OPEN_TURN_PERSIST_DELAY_MS;
+    }
+    this.queueUpsert({ ...key, value: timeline, readyAt });
+    this.schedulePersist(readyAt);
   }
 
   commitAccounts(serverId: string, accounts: readonly AccessAccountSummary[]): void {
@@ -1861,17 +1903,19 @@ export class ReplicaCache {
   }
 
   private async flushPending(): Promise<void> {
-    await this.persist();
+    await this.persist(true);
   }
 
-  private async persist(): Promise<boolean> {
+  private async persist(scheduled = false): Promise<boolean> {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
+      this.persistTimerDue = Infinity;
     }
     if (!this.hasPendingChanges()) return true;
     return this.enqueueWrite(async () => {
-      const batch = this.drainPendingChanges();
+      const batch = this.drainPendingChanges(scheduled ? performance.now() : Infinity);
+      if (isPendingBatchEmpty(batch)) return true;
       this.inFlightBatch = batch;
       try {
         await this.prepareStore();
@@ -1998,9 +2042,27 @@ export class ReplicaCache {
     return hasBatchHostChanges(this.pending, serverId);
   }
 
-  private drainPendingChanges(): PendingReplicaBatch {
-    const batch = this.pending;
-    this.pending = createPendingBatch();
+  private drainPendingChanges(now = Infinity): PendingReplicaBatch {
+    if (now === Infinity) {
+      const batch = this.pending;
+      this.pending = createPendingBatch();
+      return batch;
+    }
+    const batch = createPendingBatch();
+    const deferred = new Map<string, StructuredReplicaUpsert>();
+    let nextDue = Infinity;
+    for (const [key, row] of this.pending.upserts) {
+      if (row.kind === "timeline" && row.readyAt !== undefined && row.readyAt > now) {
+        deferred.set(key, row);
+        nextDue = Math.min(nextDue, row.readyAt);
+        continue;
+      }
+      batch.upserts.set(key, row);
+    }
+    batch.deletes = this.pending.deletes;
+    batch.baselines = this.pending.baselines;
+    this.pending = { upserts: deferred, deletes: new Map(), baselines: new Set() };
+    if (nextDue !== Infinity) this.schedulePersist(nextDue);
     return batch;
   }
 
@@ -2397,11 +2459,17 @@ export class ReplicaCache {
     }).catch(() => undefined);
   }
 
-  private schedulePersist(): void {
-    if (this.persistTimer) return;
-    this.persistTimer = setTimeout(() => {
-      this.persistTimer = null;
-      void this.flushPending();
-    }, PERSIST_DELAY_MS);
+  private schedulePersist(due = performance.now() + PERSIST_DELAY_MS): void {
+    if (this.persistTimer && this.persistTimerDue <= due) return;
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimerDue = due;
+    this.persistTimer = setTimeout(
+      () => {
+        this.persistTimer = null;
+        this.persistTimerDue = Infinity;
+        void this.flushPending();
+      },
+      Math.ceil(due - performance.now()),
+    );
   }
 }

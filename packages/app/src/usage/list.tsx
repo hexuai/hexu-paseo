@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useState } from "react";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
+import { isWeb } from "@/constants/platform";
 import { SortableList, type SortableListRenderItemInfo } from "@/dnd";
 import { useRevealsWithoutHover } from "@/hooks/hover-reveal";
 import { settingsStyles } from "@/styles/settings";
@@ -8,6 +9,13 @@ import { UsageCard } from "./card";
 import type { UsageDisplay } from "./display";
 import { useUsageInSidebar } from "./in-sidebar";
 import type { UsageReportEntry } from "./types";
+
+const HOVER_TARGET = { usageHoverTarget: "true" };
+const REVEAL_HANDLE = `
+  [data-usage-hover-target]:is(:hover, :focus-within) [data-testid="usage-card-drag-handle"] {
+    opacity: 1;
+  }
+`;
 
 function reportKey(entry: UsageReportEntry): string {
   return entry.id;
@@ -27,6 +35,13 @@ export function UsageList({
   display: UsageDisplay;
 }) {
   const { inSidebar } = useUsageInSidebar();
+  useLayoutEffect(() => {
+    if (!isWeb) return;
+    const style = document.createElement("style");
+    style.textContent = REVEAL_HANDLE;
+    document.head.append(style);
+    return () => style.remove();
+  }, []);
   const { arrangeCards } = display;
   const handleReorder = useCallback(
     (next: UsageReportEntry[], moved: string) =>
@@ -93,10 +108,11 @@ function UsageListCard({
   return (
     <View
       style={styles.hoverTarget}
-      onPointerEnter={handlePointerEnter}
-      onPointerLeave={handlePointerLeave}
-      onFocus={handleFocus}
-      onBlur={handleBlur}
+      dataSet={isWeb ? HOVER_TARGET : undefined}
+      onPointerEnter={isWeb ? undefined : handlePointerEnter}
+      onPointerLeave={isWeb ? undefined : handlePointerLeave}
+      onFocus={isWeb ? undefined : handleFocus}
+      onBlur={isWeb ? undefined : handleBlur}
     >
       <View style={settingsStyles.card}>
         <UsageCard

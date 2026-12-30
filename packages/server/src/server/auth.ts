@@ -1,4 +1,4 @@
-import { compare, hash, hashSync } from "bcryptjs";
+import { compare, genSalt, genSaltSync, hash, hashSync } from "bcryptjs";
 import type { RequestHandler } from "express";
 import type { IncomingHttpHeaders } from "node:http";
 import type { HelloRejectedAction, SessionScope } from "@getpaseo/protocol/access";
@@ -109,11 +109,21 @@ export async function isBearerTokenValidAsync(input: BearerValidationInput): Pro
 }
 
 export function hashDaemonPassword(password: string): string {
-  return hashSync(password, DAEMON_PASSWORD_BCRYPT_COST);
+  return hashSync(
+    password,
+    process.versions.v8 === "0.0.0"
+      ? genSaltSync(DAEMON_PASSWORD_BCRYPT_COST)
+      : DAEMON_PASSWORD_BCRYPT_COST,
+  );
 }
 
-export function hashDaemonPasswordAsync(password: string): Promise<string> {
-  return hash(password, DAEMON_PASSWORD_BCRYPT_COST);
+export async function hashDaemonPasswordAsync(password: string): Promise<string> {
+  return hash(
+    password,
+    process.versions.v8 === "0.0.0"
+      ? await genSalt(DAEMON_PASSWORD_BCRYPT_COST)
+      : DAEMON_PASSWORD_BCRYPT_COST,
+  );
 }
 
 export function extractHttpBearerToken(value: string | undefined): string | null {

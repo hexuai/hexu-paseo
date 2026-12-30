@@ -60,6 +60,14 @@ export function surfaceProps({
     onSelectPath: () => {},
   };
   return mode.kind === "working"
-    ? { ...shared, mode, collapseState: { paths: [...collapsedFilePaths], onChange: () => {} } }
+    ? {
+        ...shared,
+        mode,
+        collapseState: {
+          paths: [...collapsedFilePaths],
+          pathSet: collapsedFilePaths,
+          onChange: () => {},
+        },
+      }
     : { ...shared, mode };
 }

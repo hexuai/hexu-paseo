@@ -290,6 +290,9 @@ CREATE INDEX IF NOT EXISTS idx_agents_history
 // `idx_agents_history` avoids duplicate index writes while older daemons still plan onto it.
 const SCHEMA_V3 = `
 DROP INDEX IF EXISTS idx_agents_history;
+-- Replace the old TurboPaseo index with the V3 expression and ID tie-breaker.
+DROP INDEX IF EXISTS idx_agents_created;
+DROP INDEX IF EXISTS idx_agents_listed;
 
 CREATE INDEX IF NOT EXISTS idx_agents_updated
   ON agents (${UPDATED_AT_MS_SQL} DESC, id ASC)
@@ -508,9 +511,11 @@ function appendCwdCondition(
     // On Windows, `path.resolve(".", "/foo")` prepends the current drive letter to drive-relative
     // rooted paths (single leading slash, not UNC `//`). Mirror that when `drivePrefix` is given
     // so SQLite matches JS `expandUserPath(candidateCwd)` on stored POSIX-shaped paths.
+    // Porffor's node:sqlite shim lacks custom functions; fall back to SQLite's built-in LOWER().
+    const sqlLower = process.versions.v8 === "0.0.0" ? "lower" : "unicode_lower";
     const normalizedCwd = drivePrefix
-      ? `unicode_lower(rtrim(CASE WHEN substr(${slashed}, 1, 1) = '/' AND substr(${slashed}, 1, 2) <> '//' THEN ? || ${slashed} ELSE ${slashed} END, '/'))`
-      : `unicode_lower(CASE WHEN substr(${slashed}, -1) = '/' THEN substr(${slashed}, 1, length(${slashed}) - 1) ELSE ${slashed} END)`;
+      ? `${sqlLower}(rtrim(CASE WHEN substr(${slashed}, 1, 1) = '/' AND substr(${slashed}, 1, 2) <> '//' THEN ? || ${slashed} ELSE ${slashed} END, '/'))`
+      : `${sqlLower}(CASE WHEN substr(${slashed}, -1) = '/' THEN substr(${slashed}, 1, length(${slashed}) - 1) ELSE ${slashed} END)`;
     conditions.push(`(${normalizedCwd} = ? OR substr(${normalizedCwd}, 1, length(?)) = ?)`);
     if (drivePrefix) {
       params.push(drivePrefix, base, drivePrefix, prefix, prefix);

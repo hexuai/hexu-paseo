@@ -41,9 +41,11 @@ import {
   type WorkflowIR,
 } from "../ir.js";
 import {
+  cloneJsonStripUndefined,
   evaluateExpression,
   evaluateStringExpression,
   isJsonObject,
+  jsonEquals,
   type ExpressionContext,
 } from "./expression.js";
 import { buildExpressionContext } from "./expression-context.js";
@@ -190,7 +192,7 @@ export function createWorkflowEngineImpl(options: WorkflowEngineOptions): Workfl
   const advancingRuns = new Set<string>();
 
   const registerWorkflow = (workflow: WorkflowIR): void => {
-    const validated = validateWorkflowIR(JSON.parse(JSON.stringify(workflow)), {
+    const validated = validateWorkflowIR(cloneJsonStripUndefined(workflow), {
       integrations: registry,
     });
     // A limit the store would ignore is refused here rather than run without it.
@@ -1811,7 +1813,18 @@ function matchPayloadField(actual: JsonValue | undefined, expected: JsonValue): 
   if (Array.isArray(actual)) {
     return actual.includes(expected);
   }
-  return JSON.stringify(actual) === JSON.stringify(expected);
+  return jsonEquals(actual, expected);
+}
+
+const patternCacheStore = new Map<string, RegExp>();
+function patternCache(source: string): RegExp {
+  let re = patternCacheStore.get(source);
+  if (!re) {
+    re = new RegExp(source, "u");
+    if (patternCacheStore.size >= 128) patternCacheStore.clear();
+    patternCacheStore.set(source, re);
+  }
+  return re;
 }
 
 function matchSingleFilter(
@@ -1831,7 +1844,7 @@ function matchSingleFilter(
     return !extractEventText(event).includes(expected);
   }
   if (key === "pattern" && typeof expected === "string") {
-    return new RegExp(expected, "u").test(extractEventText(event));
+    return patternCache(expected).test(extractEventText(event));
   }
   return matchPayloadField(event.payload[key], expected);
 }

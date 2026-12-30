@@ -13,6 +13,7 @@ import { daemonLogPath } from "../src/server/daemon-instance.js";
 import { withDefaultThreadpoolSize } from "../src/server/daemon-threadpool.js";
 import { PRIVATE_FILE_MODE } from "../src/server/private-files.js";
 import { loadPersistedConfig } from "../src/server/persisted-config.js";
+import { terminateAgentProcesses } from "../src/server/agent/agent-process/leftover-processes.js";
 import { reapTerminalWorkers } from "../src/terminal/terminal-worker-reaper.js";
 import { sourceLoaderExecArgv } from "../src/server/source-loader.js";
 import { runSupervisor } from "./supervisor.js";
@@ -102,8 +103,19 @@ function resolvePackagedNodeEntrypointRunnerPath(currentScriptPath: string): str
 
 async function main(): Promise<void> {
   const config = parseConfig(process.argv.slice(2));
-  const workerEntry = config.devMode ? resolveDevWorkerEntry() : resolveWorkerEntry();
-  const workerExecArgv = resolveWorkerExecArgv(workerEntry, config.devMode);
+  const nativeWorker =
+    process.versions.v8 === "0.0.0"
+      ? path.join(
+          path.dirname(process.execPath),
+          process.platform === "win32" ? "paseo-worker.exe" : "paseo-worker",
+        )
+      : null;
+  if (nativeWorker && !existsSync(nativeWorker)) {
+    throw new Error(`Paseo daemon worker is missing: ${nativeWorker}`);
+  }
+  const workerEntry =
+    nativeWorker ?? (config.devMode ? resolveDevWorkerEntry() : resolveWorkerEntry());
+  const workerExecArgv = nativeWorker ? [] : resolveWorkerExecArgv(workerEntry, config.devMode);
   const workerEnv = withDefaultThreadpoolSize({ env: process.env });
   const packagedNodeEntrypointRunner =
     process.env.ELECTRON_RUN_AS_NODE === "1"
@@ -148,6 +160,25 @@ async function main(): Promise<void> {
     });
   };
 
+  let resolveWorkerSpawnSpec: Parameters<typeof runSupervisor>[0]["resolveWorkerSpawnSpec"];
+  if (nativeWorker) {
+    resolveWorkerSpawnSpec = () => ({ command: nativeWorker, args: config.workerArgs });
+  } else if (packagedNodeEntrypointRunner) {
+    resolveWorkerSpawnSpec = (resolvedWorkerEntry) => ({
+      command: process.execPath,
+      args: [
+        packagedNodeEntrypointRunner,
+        "node-script",
+        resolvedWorkerEntry,
+        ...config.workerArgs,
+      ],
+      env: {
+        ...workerEnv,
+        ELECTRON_RUN_AS_NODE: "1",
+      },
+    });
+  }
+
   const supervisor = runSupervisor({
     name: "DaemonRunner",
     startupMessage: "Starting daemon worker (IPC restart and crash restart enabled)",
@@ -155,21 +186,7 @@ async function main(): Promise<void> {
     workerArgs: config.workerArgs,
     workerEnv,
     workerExecArgv,
-    resolveWorkerSpawnSpec: packagedNodeEntrypointRunner
-      ? (resolvedWorkerEntry) => ({
-          command: process.execPath,
-          args: [
-            packagedNodeEntrypointRunner,
-            "node-script",
-            resolvedWorkerEntry,
-            ...config.workerArgs,
-          ],
-          env: {
-            ...workerEnv,
-            ELECTRON_RUN_AS_NODE: "1",
-          },
-        })
-      : undefined,
+    resolveWorkerSpawnSpec,
     restartOnCrash: true,
     logFile: supervisorLogFile,
     onWorkerReady: async ({ listen, serverId, ownerEndpoint }) => {
@@ -189,6 +206,10 @@ async function main(): Promise<void> {
     cleanupTerminals: async (log) => {
       const result = await reapTerminalWorkers({ paseoHome, log });
       log("Terminal worker cleanup result", { ...result });
+    },
+    cleanupAgents: async (log) => {
+      const ended = await terminateAgentProcesses(paseoHome);
+      if (ended > 0) log("Ended agent processes the worker left running", { ended });
     },
   });
   requestSupervisorShutdown = supervisor.requestShutdown;

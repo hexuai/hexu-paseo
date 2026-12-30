@@ -100,19 +100,52 @@ type DiscoveredAccount = z.infer<typeof DiscoveredAccountSchema>;
 const DiscoveredAccountsSchema = z.array(DiscoveredAccountSchema);
 const DISCOVERY_CACHE_MAX = 256;
 
+function compareCodeUnits(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 function stableJsonStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => (item === undefined ? "null" : stableJsonStringify(item))).join(",")}]`;
+    if (value.length === 0) return "[]";
+    let out = "[";
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) out += ",";
+      const item = value[i];
+      out += item === undefined ? "null" : stableJsonStringify(item);
+    }
+    return `${out}]`;
   }
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, entryValue]) => entryValue !== undefined)
-    .sort(([left], [right]) => left.localeCompare(right));
-  return `{${entries
-    .map(([key, entryValue]) => `${JSON.stringify(key)}:${stableJsonStringify(entryValue)}`)
-    .join(",")}}`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 0) return "{}";
+  if (keys.length > 1) {
+    let sorted = true;
+    for (let i = 1; i < keys.length; i += 1) {
+      if (keys[i - 1]! > keys[i]!) {
+        sorted = false;
+        break;
+      }
+    }
+    if (!sorted) {
+      keys.sort(compareCodeUnits);
+    }
+  }
+  let out = "{";
+  let wrote = false;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    const entryValue = record[key];
+    if (entryValue === undefined) continue;
+    if (wrote) out += ",";
+    out += `${JSON.stringify(key)}:${stableJsonStringify(entryValue)}`;
+    wrote = true;
+  }
+  return `${out}}`;
 }
 
 interface DiscoverOptions {
@@ -1703,25 +1736,46 @@ function scheduledBackoff(
   return Number.isFinite(earliest) ? { reason, retryAt: earliest } : null;
 }
 
-function compareTargetReports(a: TargetUsageReport, b: TargetUsageReport): number {
-  const rank = (report: TargetUsageReport): number => {
-    if (report.status === "pending") return 0;
-    switch (report.entry.report.status) {
-      case "available":
-        return report.stale ? 4 : 5;
-      case "error":
-        return report.entry.lastSuccessful ? 3 : 1;
-      case "unavailable":
-        return 2;
-      case "not_fetched":
-        return 1;
-    }
-  };
-  const difference = rank(a) - rank(b);
+const localeCollator = new Intl.Collator();
+const canonicalTargetReportJsonCache = new WeakMap<TargetUsageReport, string>();
+
+function compareLocaleStrings(a: string, b: string): number {
+  return a === b ? 0 : localeCollator.compare(a, b);
+}
+
+function targetReportRank(report: TargetUsageReport): number {
+  if (report.status === "pending") return 0;
+  switch (report.entry.report.status) {
+    case "available":
+      return report.stale ? 4 : 5;
+    case "error":
+      return report.entry.lastSuccessful ? 3 : 1;
+    case "unavailable":
+      return 2;
+    case "not_fetched":
+      return 1;
+  }
+}
+
+function cachedCanonicalTargetReportJson(report: TargetUsageReport): string {
+  let json = canonicalTargetReportJsonCache.get(report);
+  if (json === undefined) {
+    json = canonicalJson(report);
+    canonicalTargetReportJsonCache.set(report, json);
+  }
+  return json;
+}
+
+export function compareTargetReports(a: TargetUsageReport, b: TargetUsageReport): number {
+  if (a === b) return 0;
+  const difference = targetReportRank(a) - targetReportRank(b);
   if (difference) return difference;
   const timeA = a.status === "ready" ? (a.entry.successfulAt ?? a.entry.fetchedAt) : "";
   const timeB = b.status === "ready" ? (b.entry.successfulAt ?? b.entry.fetchedAt) : "";
-  return timeA.localeCompare(timeB) || canonicalJson(a).localeCompare(canonicalJson(b));
+  return (
+    compareLocaleStrings(timeA, timeB) ||
+    compareLocaleStrings(cachedCanonicalTargetReportJson(a), cachedCanonicalTargetReportJson(b))
+  );
 }
 
 // The legacy RPC has only an error string; the current app owns its own presentation.
@@ -1831,10 +1885,72 @@ function mergeObservedReport(
   };
 }
 
+function isJsonOmitted(value: unknown): boolean {
+  return value === undefined || typeof value === "function" || typeof value === "symbol";
+}
+
+function isJsonNullLike(value: unknown, inArray: boolean): boolean {
+  if (value === null) return true;
+  if (typeof value === "number") return !Number.isFinite(value);
+  return inArray && isJsonOmitted(value);
+}
+
+function canonicalJsonArraysEqual(arrA: unknown[], arrB: unknown[]): boolean {
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i += 1) {
+    if (!canonicalJsonEqual(arrA[i], arrB[i], true)) return false;
+  }
+  return true;
+}
+
+function canonicalJsonObjectsEqual(
+  objA: Record<string, unknown>,
+  objB: Record<string, unknown>,
+): boolean {
+  let countA = 0;
+  for (const key in objA) {
+    if (!Object.hasOwn(objA, key)) continue;
+    const valA = objA[key];
+    if (isJsonOmitted(valA)) continue;
+    countA += 1;
+    if (!Object.hasOwn(objB, key)) return false;
+    const valB = objB[key];
+    if (isJsonOmitted(valB) || !canonicalJsonEqual(valA, valB, false)) return false;
+  }
+  let countB = 0;
+  for (const key in objB) {
+    if (!Object.hasOwn(objB, key)) continue;
+    if (isJsonOmitted(objB[key])) continue;
+    countB += 1;
+    if (countB > countA) return false;
+  }
+  return countB === countA;
+}
+
+function canonicalJsonEqual(a: unknown, b: unknown, inArray: boolean): boolean {
+  if (a === b) return true;
+  if (isJsonNullLike(a, inArray) && isJsonNullLike(b, inArray)) return true;
+  if (isJsonOmitted(a) && isJsonOmitted(b)) return true;
+  const aIsObj = typeof a === "object" && a !== null;
+  const bIsObj = typeof b === "object" && b !== null;
+  if (
+    (aIsObj && typeof (a as { toJSON?: unknown }).toJSON === "function") ||
+    (bIsObj && typeof (b as { toJSON?: unknown }).toJSON === "function")
+  ) {
+    return canonicalJson(a) === canonicalJson(b);
+  }
+  if (!aIsObj || !bIsObj) return false;
+  const aIsArr = Array.isArray(a);
+  if (aIsArr !== Array.isArray(b)) return false;
+  return aIsArr
+    ? canonicalJsonArraysEqual(a, b as unknown[])
+    : canonicalJsonObjectsEqual(a as Record<string, unknown>, b as Record<string, unknown>);
+}
+
 // Inputs are opaque JSON locators. Canonical equality deduplicates discovery across scopes.
 // The harness only names a login, so the scope that finds it first decides what it is called.
 function sameLogin(a: Login, b: Login): boolean {
-  return canonicalJson(a.input) === canonicalJson(b.input);
+  return canonicalJsonEqual(a.input, b.input, false);
 }
 
 function loginReportKey(sourceId: string, input: unknown): string {
@@ -1846,11 +1962,33 @@ function agentSessionIdentity(session: AgentUsageSession): string {
 }
 
 function canonicalJson(value: unknown): string {
-  return JSON.stringify(value, (_key, nested) =>
-    nested !== null && typeof nested === "object" && !Array.isArray(nested)
-      ? Object.fromEntries(Object.entries(nested).sort(([a], [b]) => a.localeCompare(b)))
-      : nested,
-  );
+  return JSON.stringify(value, (_key, nested) => {
+    if (nested === null || typeof nested !== "object" || Array.isArray(nested)) {
+      return nested;
+    }
+    const record = nested as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (keys.length <= 1) {
+      return record;
+    }
+    let sorted = true;
+    for (let i = 1; i < keys.length; i += 1) {
+      if (compareLocaleStrings(keys[i - 1]!, keys[i]!) > 0) {
+        sorted = false;
+        break;
+      }
+    }
+    if (sorted) {
+      return record;
+    }
+    keys.sort(compareLocaleStrings);
+    const result: Record<string, unknown> = {};
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i]!;
+      result[key] = record[key];
+    }
+    return result;
+  });
 }
 
 // Account identity groups cards; the ordered login set identifies a fetch result. A manual

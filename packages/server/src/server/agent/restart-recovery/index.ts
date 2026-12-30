@@ -5,13 +5,21 @@ import type { AgentMessageDelivery } from "../agent-messages/index.js";
 import { AgentTurnBusyError, sendPromptToAgent } from "../agent-prompt.js";
 import { isMidTurn, type AgentStorage, type StoredAgentRecord } from "../agent-storage.js";
 
+/** The provider processes an earlier daemon left running. */
+export interface InterruptedProcesses {
+  agentIds(): string[];
+  /** Reopen the agent on its running process. False when it had to start another one. */
+  takeOver(agentId: string): Promise<boolean>;
+  discard(agentId: string): Promise<void>;
+}
+
 const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_SLOT_LEASE_MS = 30_000;
 /** The longest delay a Node timer honours. */
 const MAX_TIMER_MS = 2_147_483_647;
-
 interface Dependencies {
   storage: AgentStorage;
+  processes?: InterruptedProcesses;
   settings(): { enabled: boolean; prompt: string };
   eligible(record: StoredAgentRecord): Promise<boolean>;
   /** Start the resume turn. Resolves without one if the agent already has a turn. */
@@ -90,13 +98,40 @@ export function createRestartRecovery(deps: Dependencies) {
 
   const eligible = async (record: StoredAgentRecord) =>
     !record.archivedAt && !record.internal && !record.owner && (await deps.eligible(record));
+  const running = new Set<string>();
+
+  /** A process that went on without the daemon needs no prompt to continue. */
+  async function takeOver(agentId: string): Promise<boolean> {
+    if (!deps.processes || !running.delete(agentId)) return false;
+    try {
+      return await deps.processes.takeOver(agentId);
+    } catch (error) {
+      deps.report(agentId, error);
+      await deps.processes.discard(agentId);
+      return false;
+    }
+  }
+
+  async function selectRunning(processes: InterruptedProcesses) {
+    for (const agentId of processes.agentIds()) {
+      const record = await deps.storage.get(agentId);
+      if (record && !record.archivedAt && (await deps.eligible(record))) running.add(agentId);
+      else void processes.discard(agentId);
+    }
+  }
 
   async function send(agentId: string, resume: PendingResume) {
     // A shutdown or a takeover can arrive during any of these awaits.
     const dropped = () => closed || pending.get(agentId) !== resume;
     if (dropped()) return;
+    const continued = await takeOver(agentId);
+    if (dropped()) return;
     // Cleared only now that the resume has a slot, so a shutdown leaves queued agents marked.
     await deps.storage.clearResumeOnStartup(agentId);
+    if (continued) {
+      resume.sent = true;
+      return;
+    }
     const record = await deps.storage.get(agentId);
     if (!record || !deps.settings().enabled || !(await eligible(record)) || dropped()) return;
     resume.sent = true;
@@ -155,6 +190,7 @@ export function createRestartRecovery(deps: Dependencies) {
   return {
     /** Choose candidates before anything else reads or repairs persisted running status. */
     async prepareStartup() {
+      if (deps.processes) await selectRunning(deps.processes);
       // Startup recovery repairs persisted running status once before agents are restored.
       const records = [
         ...(await deps.storage.listActive()),
@@ -172,6 +208,9 @@ export function createRestartRecovery(deps: Dependencies) {
         }
         if (resumes) pending.set(record.id, createPendingResume());
       }
+      for (const agentId of running) {
+        if (!pending.has(agentId)) pending.set(agentId, createPendingResume());
+      }
     },
     async captureRunningAgents() {
       await deps.storage.flush();
@@ -185,7 +224,7 @@ export function createRestartRecovery(deps: Dependencies) {
           await deps.storage.upsert({ ...record, resumeOnStartup });
       }
     },
-    /** Resume every candidate in the background, a few at a time. */
+    /** Take over or resume every candidate in the background, a few at a time. */
     resumePending() {
       if (closed) return;
       for (const [agentId, resume] of pending) {

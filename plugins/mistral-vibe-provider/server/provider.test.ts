@@ -31,6 +31,8 @@ interface FakeVibeScriptOptions {
   failVersion?: boolean;
   /** Exit when launched as an ACP agent, after `--version` has answered. */
   exitOnStartup?: boolean;
+  /** Never answer `_auth/status`, as a hung binary does. */
+  silentAuthStatus?: boolean;
   pauseOn?: "initialize" | "_auth/status";
   modes?: unknown;
   configOptions?: unknown;
@@ -88,6 +90,7 @@ function createFakeVibeScript(options: FakeVibeScriptOptions = {}): string {
           },
         });
       } else if (message.method === "_auth/status") {
+        if (${JSON.stringify(Boolean(options.silentAuthStatus))}) return;
         send({
           jsonrpc: "2.0",
           id: message.id,
@@ -787,6 +790,17 @@ describe("createMistralVibeProvider", () => {
     const status = await createMistralVibeProvider().status!({ launch });
     expect(status.available).toBe(false);
     expect(status.diagnostic).toContain("exited before reporting sign-in status");
+  });
+
+  it("reports an auth probe that never answers within the timeout", async () => {
+    const { launch } = await launchAgent(
+      createFakeVibeScript({ versionOutput: "vibe-acp 3.2.7", silentAuthStatus: true }),
+    );
+    const status = await createMistralVibeProvider({ authProbeTimeoutMs: 200 }).status!({
+      launch,
+    });
+    expect(status.available).toBe(false);
+    expect(status.diagnostic).toContain("Timed out checking Mistral Vibe sign-in status");
   });
 
   async function waitForPausedProbe(directory: string) {

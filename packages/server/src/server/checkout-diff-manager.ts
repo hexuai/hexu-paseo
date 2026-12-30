@@ -59,12 +59,53 @@ export class CheckoutDiffManager {
   readCommitFile(input: CommitFileRead) {
     return this.streams.readCommitFile(input);
   }
+  private buildCompare(cwd: string, baseRef: string, compare: CheckoutDiffCompareInput) {
+    return {
+      cwd,
+      base: { kind: "rev" as const, rev: baseRef },
+      checkoutBase:
+        compare.mode === "uncommitted" ? undefined : { compare, paseoHome: this.paseoHome },
+      head:
+        compare.mode === "base"
+          ? ({ kind: "rev" as const, rev: "HEAD" } as const)
+          : ({ kind: "worktree" as const } as const),
+      mergeBase: compare.mode !== "uncommitted",
+      ignoreWhitespace: compare.ignoreWhitespace,
+    };
+  }
   async read(
     params: Omit<CheckoutDiffSubscriptionRequest, "signal">,
   ): Promise<CheckoutDiffSnapshotPayload> {
-    const subscription = await this.subscribe(params, () => {});
-    await subscription.unsubscribe();
-    return subscription.initial;
+    const cwd = expandTilde(params.cwd);
+    try {
+      const baseRef = await resolveCheckoutDiffBase(cwd, params.compare, {
+        paseoHome: this.paseoHome,
+      });
+      if (!baseRef) return { cwd, files: [], error: null };
+      const result = await this.streams.readOnce(this.buildCompare(cwd, baseRef, params.compare), {
+        preResolvedCheckoutBase: true,
+      });
+      if (result.kind === "active_target") {
+        const subscription = await this.subscribe(params, () => {});
+        await subscription.unsubscribe();
+        return subscription.initial;
+      }
+      if (result.kind === "error") {
+        return {
+          cwd,
+          files: [],
+          error: toCheckoutError(new Error(result.error.message)),
+          diffTooLarge: result.diffTooLarge,
+        };
+      }
+      return legacySnapshotOneShot(cwd, result.files);
+    } catch (error) {
+      const checkoutError =
+        error instanceof DiffReadError && error.code === "NOT_GIT_REPO"
+          ? { code: error.code, message: error.message }
+          : toCheckoutError(error);
+      return { cwd, files: [], error: checkoutError };
+    }
   }
   async subscribe(
     params: CheckoutDiffSubscriptionRequest,
@@ -76,7 +117,8 @@ export class CheckoutDiffManager {
       resolveInitial = resolve;
     });
     let delivered = false;
-    let deliveredFingerprint = "";
+    let deliveredSnapshot: CheckoutDiffSnapshotPayload | null = null;
+    let fileByteCache = new Map<string, { file: ParsedDiffFile; bytes: number }>();
     let pending: DiffBegin | null = null;
     let files = new Map<string, ParsedDiffFile>();
     let bodies = new Map<string, DiffBody>();
@@ -92,6 +134,7 @@ export class CheckoutDiffManager {
         for (const body of frame.files) bodies.set(body.path, body);
         return;
       }
+      if (frame.opcode !== DiffOpcode.End) return;
       let payload: CheckoutDiffSnapshotPayload;
       if (frame.error) {
         const message = frame.error.message;
@@ -102,6 +145,7 @@ export class CheckoutDiffManager {
           diffTooLarge: frame.diffTooLarge,
         };
         files.clear();
+        fileByteCache.clear();
       } else {
         const next = new Map<string, ParsedDiffFile>();
         const omitted = new Set(frame.omitted);
@@ -115,14 +159,15 @@ export class CheckoutDiffManager {
         }
         files = next;
         // Stream omissions remain file placeholders; the JSON budget rejects a legacy snapshot.
-        payload = legacySnapshot(cwd, [...next.values()]);
+        const nextByteCache = new Map<string, { file: ParsedDiffFile; bytes: number }>();
+        payload = legacySnapshot(cwd, [...next.values()], fileByteCache, nextByteCache);
+        fileByteCache = nextByteCache;
       }
       pending = null;
       // The engine commits a revision per observed input change, including ones that only move the
       // resolved SHAs this snapshot omits. Old clients get a snapshot only when it differs.
-      const fingerprint = JSON.stringify(payload);
-      if (fingerprint === deliveredFingerprint) return;
-      deliveredFingerprint = fingerprint;
+      if (deliveredSnapshot !== null && snapshotsEqual(deliveredSnapshot, payload)) return;
+      deliveredSnapshot = payload;
       if (delivered) listener(payload);
       else {
         delivered = true;
@@ -135,18 +180,7 @@ export class CheckoutDiffManager {
       });
       if (!baseRef) return { initial: { cwd, files: [], error: null }, unsubscribe() {} };
       const subscription = await this.streams.subscribe(
-        {
-          cwd,
-          base: { kind: "rev", rev: baseRef },
-          checkoutBase:
-            params.compare.mode === "uncommitted"
-              ? undefined
-              : { compare: params.compare, paseoHome: this.paseoHome },
-          head:
-            params.compare.mode === "base" ? { kind: "rev", rev: "HEAD" } : { kind: "worktree" },
-          mergeBase: params.compare.mode !== "uncommitted",
-          ignoreWhitespace: params.compare.ignoreWhitespace,
-        },
+        this.buildCompare(cwd, baseRef, params.compare),
         receive,
       );
       const unsubscribe = async () => {
@@ -193,10 +227,66 @@ export class CheckoutDiffManager {
   }
 }
 
-function legacySnapshot(cwd: string, files: ParsedDiffFile[]): CheckoutDiffSnapshotPayload {
+function lineJsonUpperBound(line: ParsedDiffFile["hunks"][number]["lines"][number]): number {
+  let upper = 64 + 6 * line.content.length;
+  const tokens = line.tokens;
+  if (!tokens) return upper;
+  for (let t = 0; t < tokens.length; t++) {
+    const token = tokens[t]!;
+    upper += 36 + 6 * (token.text.length + (token.style?.length ?? 0));
+  }
+  return upper;
+}
+
+// Sound upper bound on UTF-8 JSON bytes (every UTF-16 code unit encodes to <= 6 JSON bytes).
+function exceedsStructuredJsonUpperBound(files: ParsedDiffFile[]): boolean {
+  let upper = 2;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i]!;
+    upper += 200 + 6 * (file.path.length + (file.oldPath?.length ?? 0));
+    const hunks = file.hunks;
+    for (let h = 0; h < hunks.length; h++) {
+      upper += 160;
+      const lines = hunks[h]!.lines;
+      for (let l = 0; l < lines.length; l++) {
+        upper += lineJsonUpperBound(lines[l]!);
+      }
+    }
+    if (upper > CHECKOUT_DIFF_MAX_STRUCTURED_BYTES) return true;
+  }
+  return false;
+}
+
+function legacySnapshotOneShot(cwd: string, files: ParsedDiffFile[]): CheckoutDiffSnapshotPayload {
+  if (!exceedsStructuredJsonUpperBound(files)) {
+    return { cwd, files, error: null };
+  }
   let bytes = 2;
   for (let index = 0; index < files.length; index++) {
-    bytes += Buffer.byteLength(JSON.stringify(files[index])) + Number(index > 0);
+    bytes += Buffer.byteLength(JSON.stringify(files[index]!)) + Number(index > 0);
+    if (bytes > CHECKOUT_DIFF_MAX_STRUCTURED_BYTES) {
+      return legacyTooLarge(cwd);
+    }
+  }
+  return { cwd, files, error: null };
+}
+
+function legacySnapshot(
+  cwd: string,
+  files: ParsedDiffFile[],
+  prevByteCache: Map<string, { file: ParsedDiffFile; bytes: number }>,
+  nextByteCache: Map<string, { file: ParsedDiffFile; bytes: number }>,
+): CheckoutDiffSnapshotPayload {
+  let bytes = 2;
+  for (let index = 0; index < files.length; index++) {
+    const file = files[index]!;
+    const cached = prevByteCache.get(file.path);
+    const fileBytes =
+      cached && diffFilesEqual(cached.file, file)
+        ? cached.bytes
+        : Buffer.byteLength(JSON.stringify(file));
+    nextByteCache.set(file.path, { file, bytes: fileBytes });
+    bytes += fileBytes + Number(index > 0);
     if (bytes > CHECKOUT_DIFF_MAX_STRUCTURED_BYTES) {
       return legacyTooLarge(cwd);
     }
@@ -211,4 +301,87 @@ function legacyTooLarge(cwd: string): CheckoutDiffSnapshotPayload {
     diffTooLarge: true,
     error: toCheckoutError(new Error("Diff too large to display")),
   };
+}
+
+function snapshotsEqual(a: CheckoutDiffSnapshotPayload, b: CheckoutDiffSnapshotPayload): boolean {
+  if (a.cwd !== b.cwd) return false;
+  if (Boolean(a.diffTooLarge) !== Boolean(b.diffTooLarge)) return false;
+  if (a.diffTooLarge !== b.diffTooLarge) return false;
+  if (a.error !== b.error) {
+    if (!a.error || !b.error) return false;
+    if (a.error.code !== b.error.code || a.error.message !== b.error.message) return false;
+  }
+  const filesA = a.files;
+  const filesB = b.files;
+  if (filesA === filesB) return true;
+  if (filesA.length !== filesB.length) return false;
+  for (let i = 0; i < filesA.length; i += 1) {
+    if (!diffFilesEqual(filesA[i]!, filesB[i]!)) return false;
+  }
+  return true;
+}
+
+function diffFilesEqual(a: ParsedDiffFile, b: ParsedDiffFile): boolean {
+  if (a === b) return true;
+  if (
+    a.path !== b.path ||
+    a.oldPath !== b.oldPath ||
+    a.isNew !== b.isNew ||
+    a.isDeleted !== b.isDeleted ||
+    a.additions !== b.additions ||
+    a.deletions !== b.deletions ||
+    a.status !== b.status
+  ) {
+    return false;
+  }
+  return hunksEqual(a.hunks, b.hunks);
+}
+
+function hunksEqual(hunksA: ParsedDiffFile["hunks"], hunksB: ParsedDiffFile["hunks"]): boolean {
+  if (hunksA === hunksB) return true;
+  if (hunksA.length !== hunksB.length) return false;
+  for (let i = 0; i < hunksA.length; i += 1) {
+    const ha = hunksA[i]!;
+    const hb = hunksB[i]!;
+    if (ha === hb) continue;
+    if (
+      ha.oldStart !== hb.oldStart ||
+      ha.oldCount !== hb.oldCount ||
+      ha.newStart !== hb.newStart ||
+      ha.newCount !== hb.newCount ||
+      !linesEqual(ha.lines, hb.lines)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function linesEqual(
+  linesA: ParsedDiffFile["hunks"][number]["lines"],
+  linesB: ParsedDiffFile["hunks"][number]["lines"],
+): boolean {
+  if (linesA === linesB) return true;
+  if (linesA.length !== linesB.length) return false;
+  for (let j = 0; j < linesA.length; j += 1) {
+    const la = linesA[j]!;
+    const lb = linesB[j]!;
+    if (la === lb) continue;
+    if (la.type !== lb.type || la.content !== lb.content || !tokensEqual(la.tokens, lb.tokens)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function tokensEqual(
+  ta: ParsedDiffFile["hunks"][number]["lines"][number]["tokens"],
+  tb: ParsedDiffFile["hunks"][number]["lines"][number]["tokens"],
+): boolean {
+  if (ta === tb) return true;
+  if (!ta || !tb || ta.length !== tb.length) return false;
+  for (let k = 0; k < ta.length; k += 1) {
+    if (ta[k]!.text !== tb[k]!.text || ta[k]!.style !== tb[k]!.style) return false;
+  }
+  return true;
 }

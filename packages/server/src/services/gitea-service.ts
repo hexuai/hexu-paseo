@@ -99,6 +99,7 @@ const reviewCommentsLimit = pLimit(REVIEW_COMMENTS_FAN_OUT_CONCURRENCY);
 // short cache, each poll re-derives the PR head SHA from scratch (branch name +
 // PR lookup + PR view). The TTL keeps a new push visible within one poll cycle.
 const CURRENT_PR_HEAD_SHA_CACHE_TTL_MS = 30_000;
+const CURRENT_PR_HEAD_SHA_CACHE_MAX_ENTRIES = 512;
 // PullRequestFlowAGit in forgejo models/issues/pull.go
 const GITEA_PULL_REQUEST_FLOW_AGIT = 1;
 
@@ -442,11 +443,11 @@ export function parseGiteaHostFromRemoteUrl(url: string): string | null {
  * missing/non-numeric value so callers can decide on a fallback.
  */
 function parseGiteaInt(value: string | undefined): number | null {
-  if (value === undefined || value.trim() === "") {
+  if (value === undefined || !/^-?\d+$/.test(value.trim())) {
     return null;
   }
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) ? parsed : null;
+  const parsed = Number(value.trim());
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 function parseGiteaBool(value: string | undefined): boolean {
@@ -780,6 +781,16 @@ function isGiteaRunAwaitingApproval(run: z.infer<typeof GiteaActionRunMetadataSc
 function deriveGiteaActionRequiredRunIds(runs: unknown[], sha: string): Set<number> {
   const runIds = new Set<number>();
   for (const raw of runs) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const candidate = raw as { head_sha?: unknown; commit_sha?: unknown; id?: unknown };
+    if (typeof candidate.id !== "number") continue;
+    let runSha: string | undefined;
+    if (typeof candidate.head_sha === "string") {
+      runSha = candidate.head_sha;
+    } else if (typeof candidate.commit_sha === "string") {
+      runSha = candidate.commit_sha;
+    }
+    if (runSha !== sha) continue;
     const parsed = GiteaActionRunMetadataSchema.safeParse(raw);
     if (!parsed.success) continue;
     const run = parsed.data;
@@ -808,27 +819,31 @@ function combineGiteaChecks(
   actionTasks: GiteaActionTask[],
   actionRequiredRunIds: ReadonlySet<number> = new Set(),
 ): PullRequestCheck[] {
-  const nativeOrigins = new Set(
-    actionTasks
-      .map((task) => getUrlOrigin(task.url))
-      .filter((origin): origin is string => !!origin),
-  );
+  const nativeOrigins = new Set<string>();
   // Shadow target_urls and task urls both embed run.ID (run.Link() upstream);
   // run_number is the unrelated per-repo run.Index, so only URL-derived ids can
   // match here.
-  const nativeRunIds = new Set(
-    actionTasks
-      .map((task) => getGiteaActionRunIdFromUrl(task.url))
-      .filter((runId): runId is number => runId !== null),
-  );
-  const checks = commitStatuses
-    .filter((status) => !isGiteaActionShadowStatus(status, nativeOrigins, nativeRunIds))
-    .map((status) => toGiteaPullRequestCheck(status, actionRequiredRunIds));
+  const nativeRunIds = new Set<number>();
   const seenTaskIds = new Set<number>();
+  const taskChecks: PullRequestCheck[] = [];
   for (const task of actionTasks) {
-    if (seenTaskIds.has(task.id)) continue;
-    checks.push(toGiteaActionTaskCheck(task));
-    seenTaskIds.add(task.id);
+    const origin = getUrlOrigin(task.url);
+    if (origin) nativeOrigins.add(origin);
+    const runId = getGiteaActionRunIdFromUrl(task.url);
+    if (runId !== null) nativeRunIds.add(runId);
+    if (!seenTaskIds.has(task.id)) {
+      seenTaskIds.add(task.id);
+      taskChecks.push(toGiteaActionTaskCheck(task));
+    }
+  }
+  const checks: PullRequestCheck[] = [];
+  for (const status of commitStatuses) {
+    if (!isGiteaActionShadowStatus(status, nativeOrigins, nativeRunIds)) {
+      checks.push(toGiteaPullRequestCheck(status, actionRequiredRunIds));
+    }
+  }
+  for (const check of taskChecks) {
+    checks.push(check);
   }
   return checks;
 }
@@ -1263,6 +1278,13 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     { repositoryKey: string; result: Promise<string>; expiresAt: number }
   >();
   const currentPrHeadShaCache = new Map<string, { sha: string; expiresAt: number }>();
+  function pruneCurrentPrHeadShaCache(): void {
+    while (currentPrHeadShaCache.size > CURRENT_PR_HEAD_SHA_CACHE_MAX_ENTRIES) {
+      const oldestKey = currentPrHeadShaCache.keys().next().value;
+      if (!oldestKey) return;
+      currentPrHeadShaCache.delete(oldestKey);
+    }
+  }
 
   function clearSharedStatusReadsForRepository(repositoryKey: string): void {
     for (const [readKey, entry] of sharedStatusReads) {
@@ -1951,6 +1973,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       sha: pr.headSha,
       expiresAt: nowMs + CURRENT_PR_HEAD_SHA_CACHE_TTL_MS,
     });
+    pruneCurrentPrHeadShaCache();
     return pr.headSha;
   }
 
@@ -1977,6 +2000,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       sha: pr.headSha,
       expiresAt: nowMs + CURRENT_PR_HEAD_SHA_CACHE_TTL_MS,
     });
+    pruneCurrentPrHeadShaCache();
     return pr.headSha;
   }
 

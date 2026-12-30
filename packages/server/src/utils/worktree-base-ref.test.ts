@@ -4,9 +4,12 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runGitCommand } from "./run-git-command.js";
 import {
   refreshRemoteBaseRef,
   resolveBaseRefInput,
+  resolveCheckoutBase,
+  resolveRepositoryDefaultBranch,
   resolveRepositoryDefaultBaseRef,
 } from "./worktree-base-ref.js";
 
@@ -55,6 +58,65 @@ describe("worktree base refs", () => {
     expect(await resolveBaseRefInput(repo, commit.slice(0, 12))).toBe(commit);
     git(repo, "branch", "v1");
     expect(await resolveBaseRefInput(repo, "v1")).toBe("refs/heads/v1");
+  });
+
+  it("checks qualified branch refs without listing repository refs", async () => {
+    git(repo, "update-ref", "refs/remotes/team/upstream/main", "HEAD");
+    const commands: string[] = [];
+    for (const ref of ["refs/heads/main", "refs/remotes/team/upstream/main"]) {
+      expect(
+        await resolveBaseRefInput(repo, ref, (args, options) => {
+          commands.push(args[0]);
+          return runGitCommand(args, options);
+        }),
+      ).toBe(ref);
+    }
+    expect(commands).toEqual(["show-ref", "show-ref"]);
+  });
+
+  it("reads upstream metadata only for the named local branch", async () => {
+    const listed: string[] = [];
+    expect(
+      await resolveBaseRefInput(repo, "main", (args, options) => {
+        if (args[0] === "for-each-ref") listed.push(...args.slice(1));
+        return runGitCommand(args, options);
+      }),
+    ).toBe("refs/heads/main");
+    expect(listed).toEqual([
+      "--count=1",
+      "--format=%(refname)%00%(upstream)%00%(upstream:remoteref)",
+      "refs/heads/main",
+    ]);
+  });
+
+  it("uses narrow default-branch reads and preserves the checkout comparison snapshot", async () => {
+    for (const remote of ["origin", "company"]) {
+      git(repo, "remote", "add", remote, repo);
+      git(repo, "update-ref", `refs/remotes/${remote}/main`, "HEAD");
+    }
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    git(repo, "branch", "--set-upstream-to=company/main", "main");
+    const listPatterns: string[] = [];
+    const runner: typeof runGitCommand = (args, options) => {
+      if (args[0] === "for-each-ref") listPatterns.push(args.at(-1)!);
+      return runGitCommand(args, options);
+    };
+    expect(await resolveRepositoryDefaultBaseRef(repo, runner)).toBe("refs/remotes/company/main");
+    expect(await resolveRepositoryDefaultBranch(repo, runner)).toBe("main");
+    expect(listPatterns).toEqual(["refs/heads/main", "refs/heads/main"]);
+    expect(
+      await resolveCheckoutBase(
+        repo,
+        { storedBaseRef: "refs/remotes/company/main", currentBranch: "main" },
+        runner,
+      ),
+    ).toMatchObject({
+      comparisonBaseRef: "refs/remotes/company/main",
+      defaultBaseRef: "refs/remotes/company/main",
+      baseRef: "refs/remotes/company/main",
+      baseRefBranch: { remote: "company", branch: "main", isCurrent: true },
+    });
+    expect(listPatterns).toHaveLength(3);
   });
 
   it("requires a base instead of choosing one", async () => {
@@ -251,7 +313,6 @@ describe("worktree base refs", () => {
 
   it("resolves fully qualified refs/tags/* inputs without listing all refs", async () => {
     git(repo, "tag", "v1.0.0");
-    const { runGitCommand } = await import("./run-git-command.js");
     const tagOnlyRunGit: typeof runGitCommand = async (args, opts) => {
       if (args[0] === "for-each-ref") {
         const res = await runGitCommand(args, opts);

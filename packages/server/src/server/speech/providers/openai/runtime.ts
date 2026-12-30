@@ -180,3 +180,75 @@ export function initializeOpenAiSpeechServices(params: {
     dictationSttService,
   };
 }
+
+function computeOpenAiNeeds(
+  providers: RequestedSpeechProviders,
+  existing: SpeechServices,
+  availability: OpenAiSpeechAvailability,
+): { stt: boolean; tts: boolean; dictation: boolean } {
+  return {
+    stt:
+      !existing.sttService &&
+      providers.voiceStt.enabled !== false &&
+      providers.voiceStt.provider === "openai" &&
+      availability.stt,
+    tts:
+      !existing.ttsService &&
+      providers.voiceTts.enabled !== false &&
+      providers.voiceTts.provider === "openai" &&
+      availability.tts,
+    dictation:
+      !existing.dictationSttService &&
+      providers.dictationStt.enabled !== false &&
+      providers.dictationStt.provider === "openai" &&
+      availability.dictationStt,
+  };
+}
+
+export async function initializeOpenAiSpeechServicesAsync(params: {
+  providers: RequestedSpeechProviders;
+  openaiConfig: OpenAiSpeechProviderConfig | undefined;
+  existing: SpeechServices;
+  logger: Logger;
+}): Promise<SpeechServices> {
+  const { providers, openaiConfig, existing, logger } = params;
+  const availability = getOpenAiSpeechAvailability(openaiConfig);
+  const needs = computeOpenAiNeeds(providers, existing, availability);
+  if (!needs.stt && !needs.tts && !needs.dictation) {
+    return { ...existing };
+  }
+
+  const [sttMod, ttsMod] = await Promise.all([
+    needs.stt || needs.dictation ? import("./stt.js") : null,
+    needs.tts ? import("./tts.js") : null,
+  ]);
+  logger.info("OpenAI speech provider initialized");
+
+  const sttService =
+    needs.stt && sttMod
+      ? new sttMod.OpenAISTT(openaiConfig?.stt ?? {}, logger)
+      : existing.sttService;
+  const ttsService =
+    needs.tts && ttsMod
+      ? new ttsMod.OpenAITTS(
+          {
+            voice: "alloy",
+            model: DEFAULT_OPENAI_TTS_MODEL,
+            responseFormat: "pcm",
+            ...openaiConfig?.tts,
+          },
+          logger,
+        )
+      : existing.ttsService;
+  const dictationSttService =
+    needs.dictation && sttMod
+      ? new sttMod.OpenAISTT(openaiConfig?.dictationStt ?? {}, logger)
+      : existing.dictationSttService;
+
+  return {
+    turnDetectionService: existing.turnDetectionService,
+    sttService,
+    ttsService,
+    dictationSttService,
+  };
+}

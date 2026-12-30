@@ -4,11 +4,11 @@ import {
   type TerminalReplayMetadata,
   type TerminalReplayOptions,
 } from "./terminal-replay.js";
-import {
-  createTerminal,
-  type LocalTerminalSession,
-  type TerminalActivityTransition,
-  type TerminalSession,
+import { TerminalWorkspaceIndex } from "./terminal-workspace-index.js";
+import type {
+  LocalTerminalSession,
+  TerminalActivityTransition,
+  TerminalSession,
 } from "./terminal.js";
 import { createTerminalId } from "@getpaseo/protocol/terminal-id";
 import { TerminalIdInUseError } from "./terminal-id-in-use-error.js";
@@ -21,6 +21,13 @@ import type { TerminalActivity, TerminalActivityState } from "@getpaseo/protocol
 import { deriveTerminalActivityStatusBucket } from "@getpaseo/protocol/terminal-activity";
 import type { DaemonCaller } from "../server/authorization/index.js";
 
+let terminalModulePromise: Promise<typeof import("./terminal.js")> | undefined;
+
+function loadTerminalModule(): Promise<typeof import("./terminal.js")> {
+  terminalModulePromise ??= import("./terminal.js");
+  return terminalModulePromise;
+}
+
 export interface TerminalListItem {
   id: string;
   name: string;
@@ -32,6 +39,7 @@ export interface TerminalListItem {
 
 export interface TerminalsChangedEvent {
   cwd: string;
+  workspaceId?: string;
   terminals: TerminalListItem[];
 }
 
@@ -116,6 +124,8 @@ export interface TerminalManager {
     options?: { start?: number; end?: number; stripAnsi?: boolean },
   ): Promise<CaptureTerminalLinesResult>;
   listDirectories(): string[];
+  listTerminalSessions?(workspaceId?: string): TerminalSession[];
+  terminalSessionCount?(): number;
   killAll(): void;
   subscribeTerminalsChanged(listener: TerminalsChangedListener): () => void;
   subscribeTerminalActivity(listener: TerminalActivityListener): () => void;
@@ -138,6 +148,21 @@ export interface LocalTerminalManager extends TerminalManager {
   getTerminalActivityToken(id: string): string | null;
 }
 
+/** Enumerate each terminal once, including terminals in nested directories. */
+export async function listAllTerminalSessions(
+  manager: Pick<TerminalManager, "listTerminalSessions" | "listDirectories" | "getTerminals">,
+  workspaceId?: string,
+): Promise<TerminalSession[]> {
+  if (manager.listTerminalSessions) return manager.listTerminalSessions(workspaceId);
+  const lists = await Promise.all(
+    manager.listDirectories().map((cwd) => manager.getTerminals(cwd)),
+  );
+  const sessions = lists
+    .flat()
+    .filter((session) => workspaceId === undefined || session.workspaceId === workspaceId);
+  return [...new Map(sessions.map((session) => [session.id, session])).values()];
+}
+
 function createActivityToken(): string {
   return randomBytes(32).toString("base64url");
 }
@@ -147,6 +172,7 @@ export function createTerminalManager(
 ): LocalTerminalManager {
   const terminalsByCwd = new Map<string, TerminalSession[]>();
   const terminalsById = new Map<string, LocalTerminalSession>();
+  const terminalsByWorkspace = new TerminalWorkspaceIndex();
   const terminalExitUnsubscribeById = new Map<string, () => void>();
   const terminalTitleUnsubscribeById = new Map<string, () => void>();
   const terminalActivityUnsubscribeById = new Map<string, () => void>();
@@ -180,6 +206,7 @@ export function createTerminalManager(
     }
 
     terminalsById.delete(id);
+    terminalsByWorkspace.delete(session);
     terminalActivityTokenById.delete(id);
 
     const terminals = terminalsByCwd.get(session.cwd);
@@ -207,7 +234,16 @@ export function createTerminalManager(
       });
     }
 
-    emitTerminalsChanged({ cwd: session.cwd });
+    emitTerminalsChanged({ cwd: session.cwd, workspaceId: session.workspaceId });
+  }
+
+  // Re-fetch the bucket at insert time: a concurrent create for this cwd may
+  // have installed its own array while this one was spawning, and pushing
+  // into a pre-await array would silently drop that terminal.
+  function addSessionToBucket(cwd: string, session: LocalTerminalSession): void {
+    const terminals = terminalsByCwd.get(cwd) ?? [];
+    terminals.push(session);
+    terminalsByCwd.set(cwd, terminals);
   }
 
   function resolveDefaultEnvForCwd(cwd: string): Record<string, string> | undefined {
@@ -239,15 +275,16 @@ export function createTerminalManager(
 
   function registerSession(session: LocalTerminalSession): LocalTerminalSession {
     terminalsById.set(session.id, session);
+    terminalsByWorkspace.add(session);
     const unsubscribeExit = session.onExit(() => {
       removeSessionById(session.id, { kill: false });
     });
     const unsubscribeTitle = session.onTitleChange(() => {
-      emitTerminalsChanged({ cwd: session.cwd });
+      emitTerminalsChanged({ cwd: session.cwd, workspaceId: session.workspaceId });
     });
     const unsubscribeActivity = session.onActivityChange((transition) => {
       emitTerminalActivityTransition({ session, transition });
-      emitTerminalsChanged({ cwd: session.cwd });
+      emitTerminalsChanged({ cwd: session.cwd, workspaceId: session.workspaceId });
       const previousBucket = deriveTerminalActivityStatusBucket(transition.previous);
       const nextBucket = deriveTerminalActivityStatusBucket(transition.activity);
       if (previousBucket !== nextBucket) {
@@ -275,7 +312,7 @@ export function createTerminalManager(
     };
   }
 
-  function emitTerminalsChanged(input: { cwd: string }): void {
+  function emitTerminalsChanged(input: { cwd: string; workspaceId?: string }): void {
     if (terminalsChangedListeners.size === 0) {
       return;
     }
@@ -284,7 +321,7 @@ export function createTerminalManager(
       toTerminalListItem({ session }),
     );
     const event: TerminalsChangedEvent = {
-      cwd: input.cwd,
+      ...input,
       terminals,
     };
 
@@ -339,6 +376,11 @@ export function createTerminalManager(
       options?: { workspaceId?: string },
     ): Promise<TerminalSession[]> {
       assertAbsolutePath(cwd);
+      if (options?.workspaceId !== undefined) {
+        return terminalsByWorkspace
+          .list(options.workspaceId)
+          .filter((session) => isSameOrDescendantPath(cwd, session.cwd));
+      }
 
       // Terminals are bucketed by exact cwd, but an agent can open a terminal in
       // a subdirectory of the workspace. A query for the workspace root must
@@ -350,12 +392,6 @@ export function createTerminalManager(
         }
       }
 
-      // When the query carries a workspaceId, two workspaces sharing a cwd must
-      // not see each other's terminals. A missing owner is not workspace
-      // membership; unscoped callers can still list those legacy terminals.
-      if (options?.workspaceId !== undefined) {
-        return sessions.filter((session) => session.workspaceId === options.workspaceId);
-      }
       return sessions;
     },
 
@@ -397,6 +433,7 @@ export function createTerminalManager(
       terminalActivityTokenById.set(terminalId, activityToken);
       let session: LocalTerminalSession;
       try {
+        const { createTerminal } = await loadTerminalModule();
         session = registerSession(
           await createTerminal({
             id: terminalId,
@@ -420,9 +457,8 @@ export function createTerminalManager(
         throw error;
       }
 
-      terminals.push(session);
-      terminalsByCwd.set(options.cwd, terminals);
-      emitTerminalsChanged({ cwd: options.cwd });
+      addSessionToBucket(options.cwd, session);
+      emitTerminalsChanged({ cwd: options.cwd, workspaceId: session.workspaceId });
 
       return session;
     },
@@ -520,6 +556,16 @@ export function createTerminalManager(
         };
       }
       return session.captureLines(options);
+    },
+
+    listTerminalSessions(workspaceId?: string): TerminalSession[] {
+      return workspaceId === undefined
+        ? [...terminalsById.values()]
+        : terminalsByWorkspace.list(workspaceId);
+    },
+
+    terminalSessionCount(): number {
+      return terminalsById.size;
     },
 
     listDirectories(): string[] {

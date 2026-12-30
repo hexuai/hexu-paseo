@@ -64,7 +64,6 @@ test("serializes outputSchema to draft-2020-12 JSON Schema when present and unde
     required: ["profiles"],
   });
 });
-
 test("serializes ZodType discriminatedUnion outputSchema with root type object", () => {
   const schema = z.discriminatedUnion("ok", [
     z.object({ ok: z.literal(true), value: z.string() }),

@@ -21,7 +21,7 @@ export interface ResolvedCellStyle {
 export interface TerminalCellStyleResolver {
   readonly backgroundColor: number;
   readonly cursorColor: number;
-  resolve(cell: TerminalCell): ResolvedCellStyle;
+  resolve(cell: TerminalCell, into?: ResolvedCellStyle): ResolvedCellStyle;
 }
 
 export const NATIVE_TERMINAL_SELECTION_COLORS = {
@@ -59,33 +59,25 @@ function withDimAlpha(color: number): number {
   return (((Math.round(alpha * DIM_ALPHA) & 0xff) << 24) | (color & 0xffffff)) >>> 0;
 }
 
-function resolveColor(input: {
-  value: number | undefined;
-  mode: number | undefined;
-  fallback: number;
-  palette: number[];
-}): number {
-  const mode = input.mode ?? DEFAULT_COLOR_MODE;
-  const value = input.value ?? 0;
+function resolveColor(
+  value: number | undefined,
+  mode: number | undefined,
+  fallback: number,
+  palette: number[],
+): number {
+  const resolvedMode = mode ?? DEFAULT_COLOR_MODE;
+  const resolvedValue = value ?? 0;
 
-  if (mode === ANSI_COLOR_MODE || mode === INDEXED_COLOR_MODE) {
-    return input.palette[value] ?? input.fallback;
+  if (resolvedMode === ANSI_COLOR_MODE || resolvedMode === INDEXED_COLOR_MODE) {
+    return palette[resolvedValue] ?? fallback;
   }
-  if (mode === RGB_COLOR_MODE) {
-    return rgbColor(value);
+  if (resolvedMode === RGB_COLOR_MODE) {
+    return rgbColor(resolvedValue);
   }
-  return input.fallback;
+  return fallback;
 }
 
-function cellFlags(cell: TerminalCell): number {
-  let flags = 0;
-  if (cell.bold) flags |= PASEO_TERMINAL_STYLE_FLAGS.bold;
-  if (cell.italic) flags |= PASEO_TERMINAL_STYLE_FLAGS.italic;
-  if (cell.underline) flags |= PASEO_TERMINAL_STYLE_FLAGS.underline;
-  if (cell.strikethrough) flags |= PASEO_TERMINAL_STYLE_FLAGS.strikethrough;
-  if (cell.dim) flags |= PASEO_TERMINAL_STYLE_FLAGS.dim;
-  return flags;
-}
+// cellFlags inlined into resolve(): the frame builder calls resolve once per cell.
 
 export function createTerminalCellStyleResolver(theme: TerminalTheme): TerminalCellStyleResolver {
   const colors = resolveTerminalThemeColors(theme);
@@ -95,27 +87,27 @@ export function createTerminalCellStyleResolver(theme: TerminalTheme): TerminalC
   return {
     backgroundColor,
     cursorColor,
-    resolve(cell: TerminalCell): ResolvedCellStyle {
-      const foreground = resolveColor({
-        value: cell.fg,
-        mode: cell.fgMode,
-        fallback: foregroundColor,
-        palette,
-      });
-      const background = resolveColor({
-        value: cell.bg,
-        mode: cell.bgMode,
-        fallback: backgroundColor,
-        palette,
-      });
-      const resolvedForeground = cell.inverse ? background : foreground;
-      const resolvedBackground = cell.inverse ? foreground : background;
-      const flags = cellFlags(cell);
-      return {
-        foreground: cell.dim ? withDimAlpha(resolvedForeground) : resolvedForeground,
-        background: resolvedBackground === backgroundColor ? 0 : resolvedBackground,
-        flags,
-      };
+    resolve(cell: TerminalCell, into?: ResolvedCellStyle): ResolvedCellStyle {
+      const foreground = resolveColor(cell.fg, cell.fgMode, foregroundColor, palette);
+      const background = resolveColor(cell.bg, cell.bgMode, backgroundColor, palette);
+      const style = into ?? { foreground: 0, background: 0, flags: 0 };
+      // cellFlags reads only the attribute fields; inline it here so the per-cell
+      // path pays no extra call when the caller reuses one style record.
+      let flags = 0;
+      if (cell.bold) flags |= PASEO_TERMINAL_STYLE_FLAGS.bold;
+      if (cell.italic) flags |= PASEO_TERMINAL_STYLE_FLAGS.italic;
+      if (cell.underline) flags |= PASEO_TERMINAL_STYLE_FLAGS.underline;
+      if (cell.strikethrough) flags |= PASEO_TERMINAL_STYLE_FLAGS.strikethrough;
+      if (cell.dim) flags |= PASEO_TERMINAL_STYLE_FLAGS.dim;
+      if (cell.inverse) {
+        style.foreground = cell.dim ? withDimAlpha(background) : background;
+        style.background = foreground === backgroundColor ? 0 : foreground;
+      } else {
+        style.foreground = cell.dim ? withDimAlpha(foreground) : foreground;
+        style.background = background === backgroundColor ? 0 : background;
+      }
+      style.flags = flags;
+      return style;
     },
   };
 }

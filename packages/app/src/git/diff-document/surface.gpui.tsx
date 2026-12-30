@@ -25,7 +25,7 @@ import { lineNumberGutterWidth } from "@/components/code-insets";
 import { buildUnifiedDiffLines, type UnifiedDiffDisplayLine } from "@/utils/diff-layout";
 import { compactHighlightTokens, formatDiffContentText } from "@/utils/diff-rendering";
 import { DocumentFileHeader } from "./document-file-header";
-import { retainHorizontalOffsetsForPaths, horizontalOffsetForPath } from "./horizontal-offsets";
+import { retainHorizontalOffsetMapForPaths } from "./horizontal-offsets";
 import { FILE_HEADER_HEIGHT } from "./model";
 import type { FileRowWindow } from "./row-window";
 import { DiffSourceContextMenu, useCopySourceText } from "./source-context-menu";
@@ -51,18 +51,43 @@ interface CodeStyle {
   lineHeight: number;
 }
 
+interface CompactToken {
+  text: string;
+  style: string | null;
+}
+
+interface PreparedLineEntry {
+  entry: UnifiedDiffDisplayLine;
+  tokens: readonly CompactToken[];
+  displayText: string;
+}
+
+interface BodyStyles {
+  bodyStyle: ViewStyle;
+  statusStyle: ViewStyle;
+  statusTextStyle: TextStyle;
+  selectionStyle: ViewStyle;
+  rowStyles: Record<LineType, ViewStyle>;
+  headerTextStyle: TextStyle;
+  bodyTextStyle: TextStyle;
+  gutterStyles: Record<Exclude<LineType, "header">, TextStyle>;
+  defaultTokenStyle: TextStyle;
+  syntaxStyles: Map<string, TextStyle>;
+}
+
 /** What one file's body shows. A collapsed file has neither a notice nor lines. */
 interface FileBodySource {
   file: ParsedDiffFile;
   isCollapsed: boolean;
   /** Set when a message stands in for the source, which then has no lines. */
   notice: "binary" | "too_large" | null;
-  lines: UnifiedDiffDisplayLine[];
+  lines: PreparedLineEntry[];
   maxLineNumber: number;
   /** The longest code line and hunk header, which set the width of an unwrapped file. */
-  widest: UnifiedDiffDisplayLine[];
+  widest: PreparedLineEntry[];
 }
 
+const EMPTY_TOKENS: readonly CompactToken[] = Object.freeze([]);
 const MONOSPACE = "monospace";
 const CODE_PADDING = 8;
 const STATUS_PADDING = 12;
@@ -128,25 +153,36 @@ export function DiffSurface(props: DiffSurfaceProps) {
     scrollToFile: focusFile,
   });
 
-  const horizontalOffsetsRef = useRef({ ...scrollStateRef?.current.horizontalOffsets });
+  const horizontalOffsetsRef = useRef<Map<string, number> | null>(null);
+  if (horizontalOffsetsRef.current === null) {
+    horizontalOffsetsRef.current = new Map(
+      Object.entries(scrollStateRef?.current.horizontalOffsets ?? {}),
+    );
+  }
   useLayoutEffect(() => {
-    horizontalOffsetsRef.current = retainHorizontalOffsetsForPaths(
-      horizontalOffsetsRef.current,
+    const retained = retainHorizontalOffsetMapForPaths(
+      horizontalOffsetsRef.current!,
       files.map((file) => file.path),
     );
+    horizontalOffsetsRef.current = retained;
     if (scrollStateRef) {
-      scrollStateRef.current.horizontalOffsets = horizontalOffsetsRef.current;
+      scrollStateRef.current.horizontalOffsets = Object.fromEntries(retained);
     }
   }, [files, scrollStateRef]);
   const handleHorizontalScroll = useCallback(
     (path: string, offset: number) => {
-      horizontalOffsetsRef.current = { ...horizontalOffsetsRef.current, [path]: offset };
-      if (scrollStateRef) {
-        scrollStateRef.current.horizontalOffsets = horizontalOffsetsRef.current;
-      }
+      horizontalOffsetsRef.current!.set(path, offset);
+      if (!scrollStateRef) return;
+      Object.defineProperty(scrollStateRef.current.horizontalOffsets, path, {
+        configurable: true,
+        enumerable: true,
+        value: offset,
+        writable: true,
+      });
     },
     [scrollStateRef],
   );
+  const horizontalOffsets = horizontalOffsetsRef.current;
 
   return (
     <View style={styles.root}>
@@ -181,10 +217,7 @@ export function DiffSurface(props: DiffSurfaceProps) {
                   surface={props}
                   code={code}
                   allSelected={sourceMenu.allSelected}
-                  initialHorizontalOffset={horizontalOffsetForPath(
-                    horizontalOffsetsRef.current,
-                    body.file.path,
-                  )}
+                  initialHorizontalOffset={horizontalOffsets.get(body.file.path) ?? 0}
                   onHorizontalScroll={handleHorizontalScroll}
                   onPressLine={sourceMenu.onPressLine}
                   onRowLayout={wrapLines ? onRowLayout : undefined}
@@ -278,7 +311,7 @@ function useSourceMenu(bodies: FileBodySource[]) {
   }, []);
   const copy = useCallback(() => {
     if (allSelected) {
-      const lines = bodies.flatMap((body) => body.lines.map((entry) => entry.line.content));
+      const lines = bodies.flatMap((body) => body.lines.map((item) => item.entry.line.content));
       writeSourceText(lines.join("\n"));
       return;
     }
@@ -303,9 +336,20 @@ function useSourceMenu(bodies: FileBodySource[]) {
   };
 }
 
+function prepareLineEntry(entry: UnifiedDiffDisplayLine): PreparedLineEntry {
+  const isHeader = entry.line.type === "header";
+  const tokens =
+    isHeader || !entry.line.tokens ? EMPTY_TOKENS : compactHighlightTokens(entry.line.tokens);
+  return {
+    entry,
+    tokens,
+    displayText: tokens.length > 0 ? "" : formatDiffContentText(entry.line.content),
+  };
+}
+
 function fileBodySource(file: ParsedDiffFile): FileBodySource {
   const notice = file.status === "binary" || file.status === "too_large" ? file.status : null;
-  const lines = notice ? [] : buildUnifiedDiffLines(file);
+  const lines = notice ? [] : buildUnifiedDiffLines(file).map(prepareLineEntry);
   return {
     file,
     isCollapsed: false,
@@ -341,7 +385,7 @@ function measurableRows(
           ),
         )
       : 0;
-  return body.lines.map((entry) => ({
+  return body.lines.map(({ entry }) => ({
     key: entry.line,
     estimatedHeight:
       wrapColumns > 0
@@ -360,19 +404,19 @@ function columns(content: string): number {
   return count;
 }
 
-function widestLines(lines: UnifiedDiffDisplayLine[]): UnifiedDiffDisplayLine[] {
-  const code = widestLine(lines.filter((entry) => entry.line.type !== "header"));
-  const header = widestLine(lines.filter((entry) => entry.line.type === "header"));
-  return [code, header].filter((entry) => entry !== undefined);
+function widestLines(lines: PreparedLineEntry[]): PreparedLineEntry[] {
+  const code = widestLine(lines.filter((item) => item.entry.line.type !== "header"));
+  const header = widestLine(lines.filter((item) => item.entry.line.type === "header"));
+  return [code, header].filter((item) => item !== undefined);
 }
 
-function widestLine(lines: UnifiedDiffDisplayLine[]): UnifiedDiffDisplayLine | undefined {
-  let widest: UnifiedDiffDisplayLine | undefined;
+function widestLine(lines: PreparedLineEntry[]): PreparedLineEntry | undefined {
+  let widest: PreparedLineEntry | undefined;
   let widestColumns = -1;
-  for (const entry of lines) {
-    const count = columns(entry.line.content);
+  for (const item of lines) {
+    const count = columns(item.entry.line.content);
     if (count > widestColumns) {
-      widest = entry;
+      widest = item;
       widestColumns = count;
     }
   }
@@ -448,14 +492,41 @@ const FileBody = memo(function FileBody({
   const { t } = useTranslation();
   const { file } = body;
   const gutterWidth = lineNumberGutterWidth(body.maxLineNumber, code.fontSize);
-  const bodyStyle = useMemo<ViewStyle>(
-    () => ({ borderTopWidth: StyleSheet.hairlineWidth, borderColor: palette.border }),
-    [palette.border],
-  );
-  const statusStyle = useMemo<ViewStyle>(
-    () => ({ ...bodyStyle, height: statusHeight(code) + StyleSheet.hairlineWidth }),
-    [bodyStyle, code],
-  );
+  const bodyStyles = useMemo<BodyStyles>(() => {
+    const bodyStyle: ViewStyle = {
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderColor: palette.border,
+    };
+    const height = wrapLines ? undefined : code.lineHeight;
+    const headerTextStyle: TextStyle = { ...code, color: palette.foregroundMuted };
+    const bodyTextStyle: TextStyle = { ...code, color: palette.foreground };
+    const syntaxStyles = new Map<string, TextStyle>();
+    for (const [tokenStyle, color] of Object.entries(palette.syntax)) {
+      syntaxStyles.set(tokenStyle, { color });
+    }
+    return {
+      bodyStyle,
+      statusStyle: { ...bodyStyle, height: statusHeight(code) + StyleSheet.hairlineWidth },
+      statusTextStyle: { color: palette.foregroundMuted, fontFamily: code.fontFamily },
+      selectionStyle: { ...styles.selection, backgroundColor: palette.selection },
+      // An unwrapped row is exactly one line tall, which is what stands in for it when unmounted.
+      rowStyles: {
+        add: { backgroundColor: palette.additionBackground, height },
+        remove: { backgroundColor: palette.deletionBackground, height },
+        context: { height },
+        header: { height },
+      },
+      headerTextStyle,
+      bodyTextStyle,
+      gutterStyles: {
+        add: { width: gutterWidth, color: palette.addition },
+        remove: { width: gutterWidth, color: palette.deletion },
+        context: { width: gutterWidth, color: palette.foregroundMuted },
+      },
+      defaultTokenStyle: { color: palette.foreground },
+      syntaxStyles,
+    };
+  }, [code, gutterWidth, palette, wrapLines]);
 
   if (body.notice) {
     const label =
@@ -463,44 +534,42 @@ const FileBody = memo(function FileBody({
         ? t("workspace.git.diff.binaryFile")
         : t("workspace.git.diff.tooLarge");
     return (
-      <View style={[statusStyle, styles.status]} testID="diff-status">
-        <ColoredText color={palette.foregroundMuted} fontFamily={code.fontFamily}>
-          {label}
-        </ColoredText>
+      <View style={[bodyStyles.statusStyle, styles.status]} testID="diff-status">
+        <Text style={bodyStyles.statusTextStyle}>{label}</Text>
       </View>
     );
   }
 
-  const cell = { palette, code, gutterWidth, wrapLines };
   const lines = (
     <>
       <Spacer height={before} />
-      {body.lines.slice(rowStart, rowEnd).map((entry) => (
+      {body.lines.slice(rowStart, rowEnd).map((item) => (
         <LineRow
-          key={entry.key}
-          entry={entry}
+          key={item.entry.key}
+          item={item}
+          bodyStyles={bodyStyles}
+          wrapLines={wrapLines}
           selected={allSelected}
           onPressLine={onPressLine}
           onRowLayout={onRowLayout}
-          {...cell}
         />
       ))}
       <Spacer height={after} />
     </>
   );
-  if (wrapLines) return <View style={bodyStyle}>{lines}</View>;
+  if (wrapLines) return <View style={bodyStyles.bodyStyle}>{lines}</View>;
   return (
     <UnwrappedFileScroll
       fileIndex={fileIndex}
       path={file.path}
-      bodyStyle={bodyStyle}
+      bodyStyle={bodyStyles.bodyStyle}
       initialOffset={initialHorizontalOffset}
       onScrollOffset={onHorizontalScroll}
     >
       {lines}
-      {body.widest.map((entry) => (
-        <View key={entry.key} style={styles.widthSizer}>
-          <LineCellContent entry={entry} {...cell} />
+      {body.widest.map((item) => (
+        <View key={item.entry.key} style={styles.widthSizer}>
+          <LineCellContent item={item} bodyStyles={bodyStyles} wrapLines={wrapLines} />
         </View>
       ))}
     </UnwrappedFileScroll>
@@ -554,30 +623,20 @@ function UnwrappedFileScroll({
 }
 
 interface CellProps {
-  entry: UnifiedDiffDisplayLine;
-  palette: DiffPalette;
-  code: CodeStyle;
-  gutterWidth: number;
+  item: PreparedLineEntry;
+  bodyStyles: BodyStyles;
   wrapLines: boolean;
 }
 
 const LineRow = memo(function LineRow({
+  item,
+  bodyStyles,
+  wrapLines,
   selected,
   onPressLine,
   onRowLayout,
-  ...cell
 }: CellProps & RowCallbacks & { selected: boolean }) {
-  const { entry, palette, code, wrapLines } = cell;
-  const { line } = entry;
-  const style = useMemo<ViewStyle>(
-    // An unwrapped row is exactly one line tall, which is what stands in for it when unmounted.
-    () => ({ ...rowStyle(line.type, palette), height: wrapLines ? undefined : code.lineHeight }),
-    [code.lineHeight, line.type, palette, wrapLines],
-  );
-  const selectionStyle = useMemo<ViewStyle>(
-    () => ({ ...styles.selection, backgroundColor: palette.selection }),
-    [palette.selection],
-  );
+  const { line } = item.entry;
   // Only a secondary press opens the menu; a line recorded by any other would outlive it.
   const handlePointerDown = useCallback(
     (event: PointerEvent) => {
@@ -592,93 +651,54 @@ const LineRow = memo(function LineRow({
   return (
     <View
       testID={`diff-line-${line.type}`}
-      style={style}
+      style={bodyStyles.rowStyles[line.type]}
       onPointerDown={handlePointerDown}
       onLayout={onRowLayout ? handleLayout : undefined}
     >
-      {selected ? <View style={selectionStyle} /> : null}
-      <LineCellContent {...cell} />
+      {selected ? <View style={bodyStyles.selectionStyle} /> : null}
+      <LineCellContent item={item} bodyStyles={bodyStyles} wrapLines={wrapLines} />
     </View>
   );
 });
 
 // Memoized for the width-sizer lines, which have no row of their own to hold them still.
-const LineCellContent = memo(function LineCellContent({
-  entry,
-  palette,
-  code,
-  gutterWidth,
-  wrapLines,
-}: CellProps) {
-  const { line, lineNumber } = entry;
+const LineCellContent = memo(function LineCellContent({ item, bodyStyles, wrapLines }: CellProps) {
+  const { line, lineNumber } = item.entry;
   const isHeader = line.type === "header";
-  const textStyle = useMemo<TextStyle>(
-    () => ({
-      ...code,
-      color: isHeader ? palette.foregroundMuted : palette.foreground,
-    }),
-    [code, isHeader, palette.foreground, palette.foregroundMuted],
-  );
-  const tokens = isHeader || !line.tokens ? [] : compactHighlightTokens(line.tokens);
+  const textStyle = isHeader ? bodyStyles.headerTextStyle : bodyStyles.bodyTextStyle;
   return (
     <View style={styles.cell}>
-      {isHeader ? null : (
+      {line.type === "header" ? null : (
         <Text
           numberOfLines={1}
-          style={[
-            textStyle,
-            styles.gutter,
-            { width: gutterWidth, color: lineNumberColor(line.type, palette) },
-          ]}
+          style={[textStyle, styles.gutter, bodyStyles.gutterStyles[line.type]]}
         >
-          {lineNumber == null ? " " : lineNumber}
+          {lineNumber == null ? "\u00A0" : lineNumber}
         </Text>
       )}
       <Text
         numberOfLines={wrapLines ? undefined : 1}
         style={[styles.code, textStyle, isHeader ? undefined : styles.codeInset]}
       >
-        {tokens.length > 0
-          ? tokens.map((token, index) => (
-              <ColoredText
+        {item.tokens.length > 0
+          ? item.tokens.map((token, index) => (
+              <Text
                 // Tokens carry no identity beyond their position in the line.
                 // eslint-disable-next-line react/no-array-index-key
                 key={index}
-                color={(token.style && palette.syntax[token.style]) || palette.foreground}
+                style={
+                  (token.style && bodyStyles.syntaxStyles.get(token.style)) ||
+                  bodyStyles.defaultTokenStyle
+                }
               >
                 {token.text}
-              </ColoredText>
+              </Text>
             ))
-          : formatDiffContentText(line.content)}
+          : item.displayText}
       </Text>
     </View>
   );
 });
-
-function ColoredText({
-  color,
-  fontFamily,
-  children,
-}: {
-  color: string;
-  fontFamily?: string;
-  children: string;
-}) {
-  const style = useMemo<TextStyle>(() => ({ color, fontFamily }), [color, fontFamily]);
-  return <Text style={style}>{children}</Text>;
-}
-
-function rowStyle(type: LineType, palette: DiffPalette): ViewStyle {
-  if (type === "add") return { backgroundColor: palette.additionBackground };
-  if (type === "remove") return { backgroundColor: palette.deletionBackground };
-  return {};
-}
-
-function lineNumberColor(type: LineType, palette: DiffPalette): string {
-  if (type === "add") return palette.addition;
-  if (type === "remove") return palette.deletion;
-  return palette.foregroundMuted;
-}
 
 const styles = StyleSheet.create({
   root: { flex: 1, minHeight: 0, overflow: "hidden" },

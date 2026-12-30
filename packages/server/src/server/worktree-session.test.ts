@@ -640,6 +640,120 @@ describe("create-agent worktree setup boundary", () => {
     expect(existsSync(path.join(repoDir, teardownMarker))).toBe(false);
   });
 
+  test("runs no setup, script or teardown for an untrusted pull-ref head of the base repository", async () => {
+    const setupMarker = "setup-ran";
+    const teardownMarker = "teardown-ran";
+    const writeMarker = (name: string) =>
+      `node -e "require('fs').writeFileSync(require('path').join(process.env.PASEO_SOURCE_CHECKOUT_PATH, '${name}'), 'ran')"`;
+    const { tempDir, repoDir } = createGitRepo({
+      paseoConfig: {
+        worktree: { setup: [writeMarker(setupMarker)], teardown: [writeMarker(teardownMarker)] },
+        scripts: { app: { command: "echo app" } },
+      },
+    });
+    const paseoHome = path.join(tempDir, ".paseo");
+    addOriginServingPullRef({ tempDir, repoDir, revision: "main" });
+    const github = withUntrustedPullRefHead(createGitHubServiceStub());
+    const {
+      runWorkflow,
+      workspaceRegistry,
+      assertAutomationAllowed,
+      emitted,
+      setupPromises,
+      terminals,
+    } = createWorktreeWorkflowForTest({ paseoHome, github });
+
+    const checkout = await runWorkflow({
+      cwd: repoDir,
+      action: "checkout",
+      githubPrNumber: 123,
+      paseoHome,
+    });
+    expect(emitted).toContainEqual(
+      expect.objectContaining({
+        type: "workspace_setup_progress",
+        payload: expect.objectContaining({
+          status: "blocked",
+          blockedSource: {
+            kind: "change_request",
+            forge: "github",
+            number: 123,
+            headRepository: "owner/repo",
+          },
+        }),
+      }),
+    );
+    expect(setupPromises).toHaveLength(0);
+    expect(existsSync(path.join(repoDir, setupMarker))).toBe(false);
+
+    const scripts = createWorkspaceScriptsService({
+      scriptRuntimeStore: new WorkspaceScriptRuntimeStore(),
+      terminalManager: terminals.manager,
+      projectConfigStore: createTestProjectConfigStore(),
+      workspaceRegistry,
+      workspaceRuntimeStore: { get: () => null },
+      getDaemonTcpHost: null,
+      resolveScriptHealth: null,
+      getGlobalServicePorts: async () => undefined,
+      lifecycle: null,
+      logger: createLogger(),
+      emit: () => {},
+      publishStatusUpdate: () => {},
+      spawnWorkspaceScript,
+      assertAutomationAllowed,
+    });
+    await expect(
+      scripts.launch({ workspaceId: checkout.workspace.workspaceId, scriptName: "app" }),
+    ).rejects.toBeInstanceOf(WorkspaceAutomationBlockedError);
+    expect(terminals.terminals).toEqual([]);
+
+    const { workspaceId, untrustedSource } = checkout.workspace;
+    const { worktreePath } = checkout.worktree;
+    const activeWorkspaces = [
+      {
+        workspaceId,
+        cwd: worktreePath,
+        kind: "worktree" as const,
+        worktreeRoot: worktreePath,
+        isPaseoOwnedWorktree: true,
+        mainRepoRoot: repoDir,
+        untrustedSource,
+      },
+    ];
+    await handlePaseoWorktreeArchiveRequest(
+      {
+        paseoHome,
+        github,
+        workspaceGitService: {
+          listWorktrees: async () => [],
+          invalidateWorktrees: () => {},
+          scheduleRefreshForCwd: () => {},
+        },
+        agentManager: {
+          listAgents: () => [],
+          archiveAgent: async () => ({ archivedAt: new Date().toISOString() }),
+          archiveSnapshot: async () => ({}),
+        },
+        agentStorage: createAgentStorageStub(),
+        findWorkspaceIdForCwd: async () => workspaceId,
+        listActiveWorkspaces: async () => activeWorkspaces,
+        archiveWorkspaceRecord: createArchiveWorkspaceRecordMutator(activeWorkspaces, []),
+        emit: () => {},
+        emitWorkspaceUpdatesForWorkspaceIds: async () => {},
+        markWorkspaceArchiving: () => {},
+        clearWorkspaceArchiving: () => {},
+        killTerminalsForWorkspace: async () => {},
+        assertWorkspaceAutomationAllowed: assertAutomationAllowed,
+        isCheckoutUntrusted: async () => false,
+        projectConfigStore: createTestProjectConfigStore(),
+        sessionLogger: createLogger(),
+      },
+      { type: "paseo_worktree_archive_request", requestId: "req-archive", worktreePath },
+    );
+    expect(existsSync(worktreePath)).toBe(false);
+    expect(existsSync(path.join(repoDir, teardownMarker))).toBe(false);
+  });
+
   test("blocks automatic setup when checking out or branching off a retained fork PR branch", async () => {
     const { tempDir, repoDir } = createGitRepo();
     const paseoHome = path.join(tempDir, ".paseo");

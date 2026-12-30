@@ -3,12 +3,19 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
+import { resolveDaemonVersion } from "../daemon-version.js";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
 
 test("an RPC-only plugin receives no agent, project or provider data", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "paseo-quiet-plugin-"));
-  await writeFile(path.join(directory, "paseo-plugin.json"), JSON.stringify({ id: "quiet" }));
+  await writeFile(
+    path.join(directory, "paseo-plugin.json"),
+    JSON.stringify({
+      id: "quiet",
+      requirements: { paseo: `>=${resolveDaemonVersion(import.meta.url)}` },
+    }),
+  );
   await writeFile(
     path.join(directory, "index.server.ts"),
     `
@@ -23,7 +30,13 @@ export default function contribute(server) {
     if (type) counts[type] = (counts[type] ?? 0) + 1;
   };
   process.on("message", observe);
-  server.handle(defineRpc({name:"counts", input:z.object({}), output:z.record(z.string(),z.number())}), () => counts);
+  server.handle(defineRpc({name:"counts", input:z.object({}), output:z.record(z.string(),z.number())}), async (_, { paseo }) => {
+    const before = { ...counts };
+    // One request of its own proves that the observer sees daemon frames.
+    await paseo.projects.list();
+    if (Object.keys(counts).length === Object.keys(before).length) throw new Error("No frame observed");
+    return before;
+  });
   return () => process.off("message", observe);
 }`,
   );
@@ -35,6 +48,7 @@ export default function contribute(server) {
     capabilities: {
       selective_agent_timeline: false,
       explicit_event_subscriptions: false,
+      owned_subscriptions: false,
       provider_snapshot_references: false,
     },
   });
@@ -65,7 +79,7 @@ export default function contribute(server) {
     await client.waitForFinish(agent.id);
     await client.refreshProvidersSnapshot({ cwd: directory });
     const counts = await client.invokePluginRpc("quiet", "counts", {});
-    expect(counts).toEqual({ status: 1 });
+    expect(counts).toEqual({});
     await legacy.getDaemonConfig();
     expect(legacyTypes).toEqual(
       expect.arrayContaining(["project.update", "providers_snapshot_update", "agent_stream"]),

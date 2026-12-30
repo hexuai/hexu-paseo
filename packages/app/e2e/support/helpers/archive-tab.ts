@@ -218,8 +218,12 @@ export async function expectWorkspaceAgentTabSelected(page: Page, agentId: strin
 }
 
 export async function selectWorkspaceAgentTab(page: Page, agentId: string): Promise<void> {
-  await visibleWorkspaceAgentTab(page, agentId).click();
-  await expectWorkspaceAgentTabSelected(page, agentId);
+  const tab = visibleWorkspaceAgentTab(page, agentId);
+  // A click can be lost while the workspace is still mounting.
+  await expect(async () => {
+    await tab.click();
+    await expect(tab).toHaveAttribute("aria-selected", "true", { timeout: 2_000 });
+  }).toPass({ timeout: 30_000 });
 }
 
 export async function closeActiveAgentWithShortcut(page: Page, agentId: string): Promise<void> {

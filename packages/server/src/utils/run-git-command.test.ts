@@ -290,7 +290,7 @@ describe("runGitCommand", () => {
         cwd: process.cwd(),
         timeout: 100,
       }),
-    ).rejects.toThrow("Git command timed out after 100ms: git status");
+    ).rejects.toThrow("Git command timed out after 100ms: ugit status");
 
     expect(fakeSpawnController.processes[0]?.killed).toBe(true);
     expect(fakeSpawnController.processes[0]?.killSignals).toEqual(["SIGKILL"]);
@@ -332,7 +332,7 @@ describe("runGitCommand", () => {
 
     await expect(timedOut).resolves.toEqual(
       expect.objectContaining({
-        message: "Git command timed out after 20ms: git status",
+        message: "Git command timed out after 20ms: ugit status",
       }),
     );
     await vi.waitFor(() => {
@@ -501,6 +501,21 @@ describe("runGitCommand", () => {
     ).rejects.toThrow("Git command timed out after 100ms");
   });
 
+  it("delivers capped stdout to a consumer without buffering it", async () => {
+    const { runGitCommand } = await loadRunGitCommand(1);
+    enqueueSpawnBehaviors({ delayMs: 5_000, stdoutData: "abcdef" });
+    const onStdout = vi.fn();
+    const result = await runGitCommand(["worktree", "list"], {
+      cwd: process.cwd(),
+      maxOutputBytes: 4,
+      onStdout,
+    });
+
+    expect(onStdout).toHaveBeenCalledExactlyOnceWith(Buffer.from("abcd"));
+    expect(result).toMatchObject({ stdout: "", truncated: true });
+    expect(fakeSpawnController.processes[0]?.killSignals).toEqual(["SIGKILL"]);
+  });
+
   it("rejects process errors and frees the limiter for the next command", async () => {
     const { runGitCommand } = await loadRunGitCommand(1);
 
@@ -562,7 +577,7 @@ describe("runGitCommand", () => {
 
     expect(trace).toHaveBeenCalledWith(
       expect.objectContaining({
-        command: "git",
+        command: "ugit",
         args: ["status", "--short"],
         cwd: process.cwd(),
         timeout: 30_000,
@@ -574,7 +589,7 @@ describe("runGitCommand", () => {
     );
     expect(trace).toHaveBeenCalledWith(
       expect.objectContaining({
-        command: "git",
+        command: "ugit",
         args: ["status", "--short"],
         cwd: process.cwd(),
         durationMs: expect.any(Number),
@@ -607,7 +622,7 @@ describe("runGitCommand", () => {
       runGitCommand(["status"], {
         cwd: process.cwd(),
       }),
-    ).rejects.toThrow(/Git command failed: git status \(exit code: 1, signal: none\)/);
+    ).rejects.toThrow(/Git command failed: ugit status \(exit code: 1, signal: none\)/);
 
     await expect(
       runGitCommand(["status"], {
@@ -715,4 +730,42 @@ describe("runGitCommand", () => {
       expect.objectContaining({ exitCode: 0, stdout: "fourth", truncated: false }),
     ]);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "caches resolved POSIX git executable path and invalidates on ENOENT",
+    async () => {
+      const { chmodSync, unlinkSync, writeFileSync } = await import("node:fs");
+      const path = await import("node:path");
+      const { spawn } = await import("node:child_process");
+      const { createTempDirSync, removeTempDirSync } = await import("../test-utils/temp-dir.js");
+      const binDir = createTempDirSync("paseo-git-cache-");
+      const fakeGit = path.join(binDir, "git");
+      writeFileSync(fakeGit, "#!/bin/sh\nexit 0\n");
+      chmodSync(fakeGit, 0o755);
+      try {
+        const { runGitCommand, __resetGitExecutableCacheForTests } = await loadRunGitCommand(2);
+        __resetGitExecutableCacheForTests();
+        const spawnMock = vi.mocked(spawn);
+        spawnMock.mockClear();
+
+        enqueueSpawnBehaviors({ stdoutData: "ok" }, { stdoutData: "ok2" });
+        await runGitCommand(["--version"], { cwd: process.cwd(), envOverlay: { PATH: binDir } });
+        await runGitCommand(["--version"], { cwd: process.cwd(), envOverlay: { PATH: binDir } });
+        expect(spawnMock.mock.calls.at(-2)?.[0]).toBe(fakeGit);
+        expect(spawnMock.mock.calls.at(-1)?.[0]).toBe(fakeGit);
+
+        // Remove the binary and emit ENOENT so the cache invalidates; next lookup falls back to "git".
+        unlinkSync(fakeGit);
+        const enoent = Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" });
+        enqueueSpawnBehaviors({ emitError: enoent }, { stdoutData: "fallback" });
+        await expect(
+          runGitCommand(["--version"], { cwd: process.cwd(), envOverlay: { PATH: binDir } }),
+        ).rejects.toThrow("spawn ENOENT");
+        await runGitCommand(["--version"], { cwd: process.cwd(), envOverlay: { PATH: binDir } });
+        expect(spawnMock.mock.calls.at(-1)?.[0]).toBe("git");
+      } finally {
+        removeTempDirSync(binDir);
+      }
+    },
+  );
 });

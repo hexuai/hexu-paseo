@@ -161,35 +161,132 @@ export function prepareTerminalWorkerRuntime(input: {
   bundleDirectory: string;
   nodePtyDirectory: string;
 }): TerminalWorkerEntry {
+  return stageTerminalWorkerRuntime({
+    paseoHome: input.paseoHome,
+    paseoVersion: input.paseoVersion,
+    name: runtimeName(input),
+    bundleName: TERMINAL_WORKER_BUNDLE_NAME,
+    copy(temporary) {
+      copyTree(
+        path.join(input.bundleDirectory, TERMINAL_WORKER_BUNDLE_NAME),
+        path.join(temporary, TERMINAL_WORKER_BUNDLE_NAME),
+      );
+      copyTree(
+        path.join(input.bundleDirectory, "shell-integration"),
+        path.join(temporary, "shell-integration"),
+      );
+      copyTree(
+        path.join(input.bundleDirectory, GHOSTTY_WASM_DIRECTORY),
+        path.join(temporary, GHOSTTY_WASM_DIRECTORY),
+      );
+      copyNodePty(input.nodePtyDirectory, path.join(temporary, "node_modules", "node-pty"));
+    },
+  });
+}
+
+interface StagedFile {
+  relativePath: string;
+  data: Buffer;
+  mode: number;
+}
+
+function hashAndCollectRuntimeTree(
+  source: string,
+  relativePath: string,
+  hash: ReturnType<typeof createHash>,
+  files: StagedFile[],
+  directories: string[],
+): void {
+  const stat = statSync(source);
+  if (stat.isDirectory()) {
+    directories.push(relativePath);
+    for (const name of readdirSync(source).sort()) {
+      hash.update(`${name.length}:${name}`);
+      hashAndCollectRuntimeTree(
+        path.join(source, name),
+        path.join(relativePath, name),
+        hash,
+        files,
+        directories,
+      );
+    }
+    return;
+  }
+  const data = readFileSync(source);
+  hash.update(`${stat.size}:`);
+  hash.update(data);
+  files.push({ relativePath, data, mode: stat.mode & 0o777 });
+}
+
+export function preparePorfforTerminalWorkerRuntime(input: {
+  paseoHome: string;
+  paseoVersion: string;
+  bundleDirectory: string;
+}): TerminalWorkerEntry {
+  const bundleName =
+    process.platform === "win32" ? "paseo-terminal-worker.exe" : "paseo-terminal-worker";
+  const library =
+    process.platform === "darwin"
+      ? "libpaseo-pty.dylib"
+      : process.platform === "win32"
+        ? "libpaseo-pty.dll"
+        : "libpaseo-pty.so";
+  const entries = [bundleName, library, "shell-integration"];
+  const hash = createHash("sha256");
+  const stagedFiles: StagedFile[] = [];
+  const stagedDirs: string[] = [];
+  hash.update(`porffor-${process.platform}-${process.arch}`);
+  for (const entry of entries) {
+    hashAndCollectRuntimeTree(
+      path.join(input.bundleDirectory, entry),
+      entry,
+      hash,
+      stagedFiles,
+      stagedDirs,
+    );
+  }
+  const version = input.paseoVersion.replace(/[^A-Za-z0-9._-]/g, "_");
+  return stageTerminalWorkerRuntime({
+    paseoHome: input.paseoHome,
+    paseoVersion: input.paseoVersion,
+    name: `${version}-porffor-${hash.digest("hex").slice(0, 12)}`,
+    bundleName,
+    copy(temporary) {
+      for (const dir of stagedDirs) {
+        mkdirSync(path.join(temporary, dir), { recursive: true });
+      }
+      for (const file of stagedFiles) {
+        const destination = path.join(temporary, file.relativePath);
+        writeFileSync(destination, file.data);
+        chmodSync(destination, file.mode);
+      }
+    },
+  });
+}
+
+function stageTerminalWorkerRuntime(input: {
+  paseoHome: string;
+  paseoVersion: string;
+  name: string;
+  bundleName: string;
+  copy: (temporary: string) => void;
+}): TerminalWorkerEntry {
   const root = terminalWorkerDirectory(input.paseoHome);
   ensurePrivateDirectory(root);
-  const name = runtimeName(input);
-  const directory = path.join(root, name);
+  const directory = path.join(root, input.name);
   const entry = {
-    scriptPath: path.join(directory, TERMINAL_WORKER_BUNDLE_NAME),
+    scriptPath: path.join(directory, input.bundleName),
     execArgv: [],
-    runtime: name,
+    runtime: input.name,
   };
   if (isCompleteRuntime(directory)) return entry;
 
   // An interrupted copy left behind: no worker can be running from it.
   rmSync(directory, { recursive: true, force: true });
-  const temporary = path.join(root, `${TEMP_PREFIX}${name}-${randomUUID()}`);
+  const temporary = path.join(root, `${TEMP_PREFIX}${input.name}-${randomUUID()}`);
   try {
     mkdirSync(temporary, { recursive: true });
-    copyTree(
-      path.join(input.bundleDirectory, TERMINAL_WORKER_BUNDLE_NAME),
-      path.join(temporary, TERMINAL_WORKER_BUNDLE_NAME),
-    );
-    copyTree(
-      path.join(input.bundleDirectory, "shell-integration"),
-      path.join(temporary, "shell-integration"),
-    );
-    copyTree(
-      path.join(input.bundleDirectory, GHOSTTY_WASM_DIRECTORY),
-      path.join(temporary, GHOSTTY_WASM_DIRECTORY),
-    );
-    copyNodePty(input.nodePtyDirectory, path.join(temporary, "node_modules", "node-pty"));
+    input.copy(temporary);
     writeFileSync(
       path.join(temporary, RUNTIME_MARKER),
       `${JSON.stringify({ paseoVersion: input.paseoVersion, copiedAt: new Date().toISOString() })}\n`,

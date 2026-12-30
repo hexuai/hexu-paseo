@@ -12,6 +12,8 @@ import {
 } from "./plugin-sdk-specifiers.js";
 
 import { loadEsbuild, SERVER_HOST_MODULES } from "./compiler-esbuild.js";
+import { compileNativePlugin } from "./compiler-native.js";
+import { isNativeBuild } from "./native-sidecar.js";
 
 type PluginBuildTarget = "client" | "server";
 
@@ -360,8 +362,10 @@ function checkSharedDependencies(inputs: Metafile["inputs"], pluginDirectory: st
   }
 }
 
+/** Returns the wrapped bundle, or the plugin executable for a native build's server target. */
 async function compileTarget(entryPath: string, target: PluginBuildTarget): Promise<string> {
   const { build } = loadEsbuild();
+  const native = target === "server" && isNativeBuild();
   // Use native canonical paths throughout: TypeScript expands Windows short names
   // when resolving type references, while the JS realpath implementation retains them.
   const pluginDirectory = realpathSync.native(path.dirname(entryPath));
@@ -370,7 +374,7 @@ async function compileTarget(entryPath: string, target: PluginBuildTarget): Prom
     absWorkingDir: pluginDirectory,
     entryPoints: [realpathSync.native(entryPath)],
     bundle: true,
-    format: "cjs",
+    format: native ? "esm" : "cjs",
     jsx: "automatic",
     // `import icon from "./icon.svg"` yields the markup for an inline `{ svg }` icon.
     loader: { ".svg": "text" },
@@ -403,6 +407,7 @@ async function compileTarget(entryPath: string, target: PluginBuildTarget): Prom
   checkSharedDependencies(result.metafile.inputs, pluginDirectory);
   const output = result.outputFiles[0]?.text;
   if (!output) throw new Error(`Plugin ${target} compilation produced no output`);
+  if (native) return compileNativePlugin(output);
   const hermesSafe = fixHermesInteropLoopBinding(output);
   let prepared = hermesSafe;
   if (target === "client") prepared = await minifyClientBundle(hermesSafe);

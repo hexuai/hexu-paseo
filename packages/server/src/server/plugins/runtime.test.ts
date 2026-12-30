@@ -8,6 +8,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pLimit, { type LimitFunction } from "p-limit";
 import pino from "pino";
+import type {
+  PluginHookEvents,
+  PluginHookPayload,
+  PluginWorktreeCreateInput,
+} from "@getpaseo/plugin/server";
 import type { ProviderEvent, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentStreamEvent } from "../agent/agent-sdk-types.js";
@@ -21,6 +26,7 @@ import {
   writeKilledOwnerHistory,
   writeTranscript,
 } from "../../../../../plugins/antigravity-provider/server/test/transcript-fixtures.js";
+import type { PluginWireBeforeRequests } from "./lifecycle/index.js";
 import { PluginRuntime, spawnPluginChild } from "./runtime.js";
 import { resolveDaemonVersion } from "../daemon-version.js";
 import { createTempDirSync } from "../../test-utils/temp-dir.js";
@@ -1323,6 +1329,125 @@ export default function contribute(server: any) { server.registerProvider(provid
     expect(logs).toContainEqual(
       expect.objectContaining({ stream: "stderr", message: "y".repeat(16 * 1024) }),
     );
+  });
+
+  it("preserves exact framing across batched, fragmented, UTF-8, CRLF, and >16 KiB overflow lines", async () => {
+    const directory = await createPlugin(
+      "framing-edge-cases",
+      `export default function contribute(plugin: unknown) { void plugin; return () => undefined; }`,
+    );
+    const child = createReloadChild("framing-edge-cases", []);
+    const runtime = createTestRuntime({ spawnChild: () => child });
+    await runtime.startPlugin("framing-edge-cases", directory);
+
+    const maxLineBytes = 16 * 1024;
+    // Batched multi-line fast path with empty lines, CRLF, and exact boundary CRLF
+    child.stdout.write("\n\r\nbatched-1\r\nbatched-2\n");
+    const exactBoundaryCr = `${"a".repeat(maxLineBytes - 1)}\r\n`;
+    child.stdout.write(exactBoundaryCr);
+
+    // Single-chunk >16 KiB overflow where byte 16383 is \r (must NOT strip \r on overflow)
+    const overflowWithCr = `${"b".repeat(maxLineBytes - 1)}\rEXTRA\n`;
+    child.stdout.write(overflowWithCr);
+
+    // Fragmented multi-chunk line including split multi-byte UTF-8 ("🚀" = F0 9F 9A 80) and split CRLF
+    const rocket = Buffer.from("🚀", "utf8");
+    child.stderr.write(Buffer.from("frag-"));
+    child.stderr.write(rocket.subarray(0, 2));
+    child.stderr.write(rocket.subarray(2));
+    child.stderr.write(Buffer.from("-end\r"));
+    child.stderr.write(Buffer.from("\n"));
+
+    // Fragmented >16 KiB overflow across many chunks with \r at byte 16383
+    for (let i = 0; i < 16; i += 1) {
+      const piece = i === 15 ? `${"c".repeat(1023)}\r` : "c".repeat(1024);
+      child.stderr.write(piece);
+    }
+    child.stderr.write("overflow-tail-1");
+    child.stderr.write("overflow-tail-2\n");
+
+    // Unflushed fragments on both streams: stdout written before stderr -> stdout flushes first
+    child.stdout.write("unflushed-stdout-part1");
+    child.stderr.write("unflushed-stderr");
+    child.stdout.write("-part2");
+
+    await runtime.stopPluginById("framing-edge-cases");
+
+    const captured = runtime
+      .getLogs("framing-edge-cases")
+      .filter((entry) => !entry.message.startsWith("[paseo]"))
+      .map(({ stream, message }) => ({ stream, message }));
+
+    expect(captured).toEqual([
+      { stream: "stdout", message: "" },
+      { stream: "stdout", message: "" },
+      { stream: "stdout", message: "batched-1" },
+      { stream: "stdout", message: "batched-2" },
+      { stream: "stdout", message: "a".repeat(maxLineBytes - 1) },
+      { stream: "stdout", message: `${"b".repeat(maxLineBytes - 1)}\r` },
+      { stream: "stderr", message: "frag-🚀-end" },
+      { stream: "stderr", message: `${"c".repeat(maxLineBytes - 1)}\r` },
+      { stream: "stderr", message: "unflushed-stderr" },
+      { stream: "stdout", message: "unflushed-stdout-part1-part2" },
+    ]);
+  });
+
+  it("maintains exact ring-buffer order, sequence numbers, and byte bounds across wraparounds", async () => {
+    const directory = await createPlugin(
+      "ring-wrap",
+      `export default function contribute(plugin: unknown) { void plugin; return () => undefined; }`,
+    );
+    const child = createReloadChild("ring-wrap", []);
+    const runtime = createTestRuntime({ spawnChild: () => child });
+    await runtime.startPlugin("ring-wrap", directory);
+
+    // Push 1,250 lines (2.5x MAX_LOG_ENTRIES) to wrap the ring buffer multiple times
+    for (let batch = 0; batch < 25; batch += 1) {
+      const lines = Array.from({ length: 50 }, (_, index) => `msg-${batch * 50 + index}`);
+      child.stdout.write(`${lines.join("\n")}\n`);
+    }
+
+    const wrapped = runtime.getLogs("ring-wrap");
+    expect(wrapped).toHaveLength(500);
+    expect(wrapped[0]?.message).toBe("msg-750");
+    expect(wrapped[499]?.message).toBe("msg-1249");
+    // 2 lifecycle messages ("[paseo] Loading plugin", "[paseo] Plugin ready") preceded msg-0
+    expect(wrapped[0]?.sequence).toBe(753);
+    expect(wrapped[499]?.sequence).toBe(1252);
+
+    // Transition from entry-count cap to byte cap (256 KiB) and back to small lines
+    const bigLine = "z".repeat(16 * 1024);
+    for (let i = 0; i < 18; i += 1) {
+      child.stderr.write(`${bigLine}\n`);
+    }
+    const byteCapped = runtime.getLogs("ring-wrap");
+    expect(byteCapped).toHaveLength(16);
+    expect(byteCapped[0]?.sequence).toBe(1255);
+    expect(byteCapped[15]?.sequence).toBe(1270);
+
+    // One small line forces eviction of one 16 KiB line so total bytes stay <= 256 KiB
+    child.stdout.write("after-big\n");
+    const afterSmall = runtime.getLogs("ring-wrap");
+    expect(afterSmall).toHaveLength(16);
+    expect(afterSmall[0]?.sequence).toBe(1256);
+    expect(afterSmall[15]).toMatchObject({
+      sequence: 1271,
+      stream: "stdout",
+      message: "after-big",
+    });
+    expect(
+      afterSmall.reduce((sum, entry) => sum + Buffer.byteLength(entry.message), 0),
+    ).toBeLessThanOrEqual(256 * 1024);
+
+    // clearLogs resets tail and sequence numbering
+    runtime.clearLogs("ring-wrap");
+    expect(runtime.getLogs("ring-wrap")).toEqual([]);
+    child.stdout.write("fresh-line\n");
+    expect(runtime.getLogs("ring-wrap")).toEqual([
+      expect.objectContaining({ sequence: 1, stream: "stdout", message: "fresh-line" }),
+    ]);
+
+    await runtime.stopPluginById("ring-wrap");
   });
 
   it("captures output emitted during initialization and cleanup across reloads", async () => {
@@ -2912,6 +3037,418 @@ describe("worktree manager & tunnel output evolvability", () => {
       });
       expect(closed).toEqual([]);
       await handle.close();
+    } finally {
+      await runtime.stopAll();
+    }
+  });
+});
+
+describe("indexed hook and worktree manager dispatch", () => {
+  interface MockPluginChildOptions {
+    hooks?: string[];
+    worktreeManager?: { hasRemove: boolean; hasRestore: boolean } | null;
+    onHook?: (name: string, input: unknown) => { output?: unknown; error?: string } | undefined;
+    onWorktreeCreate?: (request: unknown) => { output?: unknown; error?: string } | undefined;
+  }
+
+  function createIndexedChild(name: string, options: MockPluginChildOptions = {}) {
+    const child = createReloadChild(name, []);
+    const baseSend = child.send.bind(child);
+    let sentMessages = 0;
+    child.send = (message, callback) => {
+      if (message.type === "initialize") {
+        callback?.(null);
+        queueMicrotask(() =>
+          child.emitMessage({
+            type: "ready",
+            methods: [],
+            providers: [],
+            hooks: options.hooks ?? [],
+            worktreeManager: options.worktreeManager ?? null,
+          }),
+        );
+        return true;
+      }
+      if (message.type === "hook") {
+        sentMessages += 1;
+        callback?.(null);
+        const {
+          requestId,
+          name: hookName,
+          input,
+        } = message as unknown as {
+          requestId: string;
+          name: string;
+          input: unknown;
+        };
+        const response = options.onHook?.(hookName, input);
+        queueMicrotask(() => {
+          if (response?.error) {
+            child.emitMessage({ type: "error", requestId, error: response.error });
+          } else {
+            child.emitMessage({ type: "result", requestId, output: response?.output });
+          }
+        });
+        return true;
+      }
+      if (message.type === "worktree.create") {
+        sentMessages += 1;
+        callback?.(null);
+        const { requestId, request } = message as unknown as {
+          requestId: string;
+          request: unknown;
+        };
+        const response = options.onWorktreeCreate?.(request);
+        queueMicrotask(() => {
+          if (response?.error) {
+            child.emitMessage({ type: "error", requestId, error: response.error });
+          } else {
+            child.emitMessage({ type: "result", requestId, output: response?.output ?? null });
+          }
+        });
+        return true;
+      }
+      return baseSend(message, callback);
+    };
+    return Object.assign(child, {
+      getSentCount: () => sentMessages,
+      crash: () => {
+        child.connected = false;
+        child.emitMessage({ type: "paseo_close" });
+        child.kill();
+      },
+    });
+  }
+
+  const sampleAgentEvent: PluginHookEvents["agent.create.after"] = {
+    agent: {
+      id: "agent-1",
+      workspaceId: "ws-1",
+      parentAgentId: null,
+      provider: "codex",
+      cwd: "/project",
+      title: "Test",
+      background: false,
+      metadata: {},
+    },
+  };
+
+  const sampleWorktreeAfter: PluginHookPayload<"worktree.create.after"> = {
+    worktree: {
+      path: "/repo/.worktrees/test",
+      branch: "feat/test",
+      sourceCheckout: "/repo",
+      untrusted: false,
+    },
+  };
+
+  const sampleWorktreeCreate: PluginWorktreeCreateInput = {
+    repoRoot: "/repo",
+    sourceCheckout: "/repo",
+    branch: "feat/test",
+    slug: "feat-test",
+    path: "/repo/.worktrees/test",
+    kind: "branch-off",
+    baseRef: "main",
+    untrusted: false,
+  };
+
+  const sampleCommandBefore: PluginWireBeforeRequests["command.run.before"] = {
+    workspaceId: "ws-1",
+    cwd: "/project",
+    purpose: "setup",
+    command: "echo test",
+    env: {},
+  };
+
+  it("dispatches emit, wait, and before in localeCompare order and skips unsubscribed plugins", async () => {
+    const order: string[] = [];
+    const unsubscribed = createIndexedChild("aaa-unsubscribed", {
+      hooks: ["agent.close.after"],
+      onHook: (hookName) => {
+        order.push(`aaa-unsubscribed:${hookName}`);
+        return { output: undefined };
+      },
+    });
+    const zeta = createIndexedChild("zeta", {
+      hooks: ["agent.create.after", "worktree.create.after", "command.run.before"],
+      onHook: (hookName, input) => {
+        order.push(`zeta:${hookName}`);
+        if (hookName === "command.run.before") {
+          const req = input as PluginWireBeforeRequests["command.run.before"];
+          return { output: { ...req, env: { ...req.env, ORDER: `${req.env.ORDER ?? ""}zeta` } } };
+        }
+        return { output: undefined };
+      },
+    });
+    const alpha = createIndexedChild("alpha", {
+      hooks: ["agent.create.after", "worktree.create.after", "command.run.before"],
+      onHook: (hookName, input) => {
+        order.push(`alpha:${hookName}`);
+        if (hookName === "command.run.before") {
+          const req = input as PluginWireBeforeRequests["command.run.before"];
+          return { output: { ...req, env: { ...req.env, ORDER: `${req.env.ORDER ?? ""}alpha,` } } };
+        }
+        return { output: undefined };
+      },
+    });
+    const mid = createIndexedChild("mid", {
+      hooks: ["agent.create.after", "worktree.create.after", "command.run.before"],
+      onHook: (hookName, input) => {
+        order.push(`mid:${hookName}`);
+        if (hookName === "command.run.before") {
+          const req = input as PluginWireBeforeRequests["command.run.before"];
+          return { output: { ...req, env: { ...req.env, ORDER: `${req.env.ORDER ?? ""}mid,` } } };
+        }
+        return { output: undefined };
+      },
+    });
+
+    const children = [unsubscribed, zeta, alpha, mid];
+    const runtime = createTestRuntime({ spawnChild: () => children.shift()! as never });
+    try {
+      await runtime.startPlugin(
+        "aaa-unsubscribed",
+        await createPlugin("aaa-unsubscribed", "export default {}"),
+      );
+      await runtime.startPlugin("zeta", await createPlugin("zeta", "export default {}"));
+      await runtime.startPlugin("alpha", await createPlugin("alpha", "export default {}"));
+      await runtime.startPlugin("mid", await createPlugin("mid", "export default {}"));
+
+      runtime.emit("agent.create.after", sampleAgentEvent);
+      await runtime.drainEvents();
+      expect(order).toEqual([
+        "alpha:agent.create.after",
+        "mid:agent.create.after",
+        "zeta:agent.create.after",
+      ]);
+
+      order.length = 0;
+      await runtime.wait("worktree.create.after", sampleWorktreeAfter);
+      expect(order).toEqual([
+        "alpha:worktree.create.after",
+        "mid:worktree.create.after",
+        "zeta:worktree.create.after",
+      ]);
+
+      order.length = 0;
+      const result = await runtime.before("command.run.before", sampleCommandBefore);
+      expect(order).toEqual([
+        "alpha:command.run.before",
+        "mid:command.run.before",
+        "zeta:command.run.before",
+      ]);
+      expect(result.env).toEqual({ ORDER: "alpha,mid,zeta" });
+      expect(unsubscribed.getSentCount()).toBe(0);
+    } finally {
+      await runtime.stopAll();
+    }
+  });
+
+  it("takes the unsubscribed no-op fast path without messaging any plugin", async () => {
+    const childA = createIndexedChild("plugin-a", { hooks: [] });
+    const childB = createIndexedChild("plugin-b", { hooks: ["agent.close.after"] });
+    const children = [childA, childB];
+    const runtime = createTestRuntime({ spawnChild: () => children.shift()! as never });
+    try {
+      await runtime.startPlugin("plugin-a", await createPlugin("plugin-a", "export default {}"));
+      await runtime.startPlugin("plugin-b", await createPlugin("plugin-b", "export default {}"));
+
+      runtime.emit("agent.create.after", sampleAgentEvent);
+      await runtime.drainEvents();
+      await runtime.wait("worktree.create.after", sampleWorktreeAfter);
+      const beforeResult = await runtime.before("command.run.before", sampleCommandBefore);
+      expect(beforeResult).toEqual(sampleCommandBefore);
+      expect(runtime.hasWorktreeManager()).toBe(false);
+      expect(runtime.hasWorktreeManager({ operation: "remove" })).toBe(false);
+      expect(runtime.hasWorktreeManager({ operation: "restore" })).toBe(false);
+      expect(runtime.hasWorktreeManager({ preferredPluginId: "plugin-a" })).toBe(false);
+      expect(await runtime.createWorktree(sampleWorktreeCreate)).toBeNull();
+
+      expect(childA.getSentCount()).toBe(0);
+      expect(childB.getSentCount()).toBe(0);
+    } finally {
+      await runtime.stopAll();
+    }
+  });
+
+  it("short-circuits before and wait when an earlier plugin fails", async () => {
+    const calls: string[] = [];
+    const first = createIndexedChild("a-first", {
+      hooks: ["command.run.before", "worktree.create.after"],
+      onHook: (hookName) => {
+        calls.push(`a-first:${hookName}`);
+        return { error: "boom" };
+      },
+    });
+    const second = createIndexedChild("b-second", {
+      hooks: ["command.run.before", "worktree.create.after"],
+      onHook: (hookName, input) => {
+        calls.push(`b-second:${hookName}`);
+        return { output: input };
+      },
+    });
+    const children = [second, first];
+    const runtime = createTestRuntime({ spawnChild: () => children.shift()! as never });
+    try {
+      await runtime.startPlugin("b-second", await createPlugin("b-second", "export default {}"));
+      await runtime.startPlugin("a-first", await createPlugin("a-first", "export default {}"));
+
+      await expect(runtime.before("command.run.before", sampleCommandBefore)).rejects.toThrow(
+        "Plugin a-first command.run.before failed: boom",
+      );
+      expect(calls).toEqual(["a-first:command.run.before"]);
+
+      calls.length = 0;
+      await expect(runtime.wait("worktree.create.after", sampleWorktreeAfter)).rejects.toThrow(
+        "Plugin a-first worktree.create.after failed: boom",
+      );
+      expect(calls).toEqual(["a-first:worktree.create.after"]);
+      expect(second.getSentCount()).toBe(0);
+    } finally {
+      await runtime.stopAll();
+    }
+  });
+
+  it("updates hook indexes across hooks.changed, duplicate hooks, reload, unload, and crash", async () => {
+    const calls: string[] = [];
+    const alphaV1 = createIndexedChild("alpha", {
+      hooks: ["agent.create.after", "agent.create.after"],
+      onHook: () => {
+        calls.push("alpha-v1");
+        return { output: undefined };
+      },
+    });
+    const beta = createIndexedChild("beta", {
+      hooks: [],
+      onHook: () => {
+        calls.push("beta");
+        return { output: undefined };
+      },
+    });
+    const alphaV2 = createIndexedChild("alpha", {
+      hooks: ["agent.create.after"],
+      onHook: () => {
+        calls.push("alpha-v2");
+        return { output: undefined };
+      },
+    });
+    const children = [alphaV1, beta, alphaV2];
+    const runtime = createTestRuntime({ spawnChild: () => children.shift()! as never });
+    const alphaDir = await createPlugin("alpha", "export default {}");
+    const betaDir = await createPlugin("beta", "export default {}");
+    try {
+      await runtime.startPlugin("alpha", alphaDir);
+      await runtime.startPlugin("beta", betaDir);
+
+      // Duplicate hook entries in ready.hooks only invoke the plugin once.
+      runtime.emit("agent.create.after", sampleAgentEvent);
+      await runtime.drainEvents();
+      expect(calls).toEqual(["alpha-v1"]);
+
+      // Dynamic hooks.changed adds beta and removes alpha.
+      calls.length = 0;
+      beta.emitMessage({
+        type: "hooks.changed",
+        hooks: ["agent.create.after", "agent.create.after"],
+      });
+      alphaV1.emitMessage({ type: "hooks.changed", hooks: [] });
+      runtime.emit("agent.create.after", sampleAgentEvent);
+      await runtime.drainEvents();
+      expect(calls).toEqual(["beta"]);
+
+      // Reload alpha (stop + start) re-indexes it before beta in localeCompare order.
+      calls.length = 0;
+      await runtime.stopPluginById("alpha");
+      await runtime.startPlugin("alpha", alphaDir);
+      runtime.emit("agent.create.after", sampleAgentEvent);
+      await runtime.drainEvents();
+      expect(calls).toEqual(["alpha-v2", "beta"]);
+
+      // Crash beta and verify it is removed from the hook index.
+      calls.length = 0;
+      beta.crash();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      runtime.emit("agent.create.after", sampleAgentEvent);
+      await runtime.drainEvents();
+      expect(calls).toEqual(["alpha-v2"]);
+    } finally {
+      await runtime.stopAll();
+    }
+  });
+
+  it("maintains sorted worktreeManagers and O(1) capability checks across lifecycle changes", async () => {
+    const calls: string[] = [];
+    const managerB = createIndexedChild("mgr-b", {
+      worktreeManager: { hasRemove: false, hasRestore: true },
+      onWorktreeCreate: () => {
+        calls.push("mgr-b");
+        return { output: { type: "created", path: "/wt/from-b" } };
+      },
+    });
+    const managerA = createIndexedChild("mgr-a", {
+      worktreeManager: { hasRemove: true, hasRestore: false },
+      onWorktreeCreate: () => {
+        calls.push("mgr-a");
+        return { output: null };
+      },
+    });
+    const managerC = createIndexedChild("mgr-c", {
+      worktreeManager: { hasRemove: false, hasRestore: false },
+      onWorktreeCreate: () => {
+        calls.push("mgr-c");
+        return { output: { type: "created", path: "/wt/from-c" } };
+      },
+    });
+    const nonManager = createIndexedChild("aaa-other", { worktreeManager: null });
+
+    const children = [managerB, managerA, managerC, nonManager];
+    const runtime = createTestRuntime({ spawnChild: () => children.shift()! as never });
+    try {
+      await runtime.startPlugin("mgr-b", await createPlugin("mgr-b", "export default {}"));
+      await runtime.startPlugin("mgr-a", await createPlugin("mgr-a", "export default {}"));
+      await runtime.startPlugin("mgr-c", await createPlugin("mgr-c", "export default {}"));
+      await runtime.startPlugin("aaa-other", await createPlugin("aaa-other", "export default {}"));
+
+      expect(runtime.hasWorktreeManager()).toBe(true);
+      expect(runtime.hasWorktreeManager({ operation: "remove" })).toBe(true);
+      expect(runtime.hasWorktreeManager({ operation: "restore" })).toBe(true);
+      expect(runtime.hasWorktreeManager({ operation: "remove", preferredPluginId: "mgr-a" })).toBe(
+        true,
+      );
+      expect(runtime.hasWorktreeManager({ operation: "remove", preferredPluginId: "mgr-b" })).toBe(
+        false,
+      );
+
+      // Runs mgr-a (returns null) -> mgr-b (creates) and short-circuits before mgr-c.
+      const created = await runtime.createWorktree(sampleWorktreeCreate);
+      expect(created).toEqual({ pluginId: "mgr-b", path: "/wt/from-b" });
+      expect(calls).toEqual(["mgr-a", "mgr-b"]);
+      expect(managerC.getSentCount()).toBe(0);
+      expect(nonManager.getSentCount()).toBe(0);
+
+      // Dynamic worktree_manager.changed transitions update capability counts and ordering.
+      managerA.emitMessage({
+        type: "worktree_manager.changed",
+        worktreeManager: { hasRemove: false, hasRestore: false },
+      });
+      expect(runtime.hasWorktreeManager({ operation: "remove" })).toBe(false);
+      expect(runtime.hasWorktreeManager({ operation: "restore" })).toBe(true);
+
+      managerB.emitMessage({ type: "worktree_manager.changed", worktreeManager: null });
+      expect(runtime.hasWorktreeManager({ operation: "restore" })).toBe(false);
+      expect(runtime.hasWorktreeManager()).toBe(true);
+
+      calls.length = 0;
+      const createdAfterChange = await runtime.createWorktree(sampleWorktreeCreate);
+      expect(createdAfterChange).toEqual({ pluginId: "mgr-c", path: "/wt/from-c" });
+      expect(calls).toEqual(["mgr-a", "mgr-c"]);
+
+      await runtime.stopAll();
+      expect(runtime.hasWorktreeManager()).toBe(false);
+      expect(runtime.hasWorktreeManager({ operation: "remove" })).toBe(false);
+      expect(runtime.hasWorktreeManager({ operation: "restore" })).toBe(false);
+      expect(await runtime.createWorktree(sampleWorktreeCreate)).toBeNull();
     } finally {
       await runtime.stopAll();
     }

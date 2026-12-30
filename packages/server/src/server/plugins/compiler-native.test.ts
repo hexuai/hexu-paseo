@@ -1,0 +1,62 @@
+import { chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { createTempDir, removeTempDir } from "../../test-utils/temp-dir.js";
+import { compileNativePlugin } from "./compiler-native.js";
+
+describe.skipIf(process.platform === "win32")("compileNativePlugin", () => {
+  let root: string;
+  let runtime: string;
+  let cache: string;
+
+  // Stands in for Porffor: records each run and writes the bundle it was given as the executable.
+  const setPorffor = async (script: string) => {
+    await writeFile(path.join(runtime, "porf"), `#!/bin/sh\n${script}\n`);
+    await chmod(path.join(runtime, "porf"), 0o755);
+  };
+  const runs = async () =>
+    (await readFile(path.join(root, "runs"), "utf8").catch(() => "")).split("\n").length - 1;
+
+  beforeEach(async () => {
+    root = await createTempDir("paseo-native-plugin-", { cleanup: "manual" });
+    runtime = path.join(root, "runtime");
+    cache = path.join(root, "cache");
+    await mkdir(path.join(runtime, "sdk", "node_modules"), { recursive: true });
+    await mkdir(path.join(runtime, "porffor-deps", "ada"), { recursive: true });
+    await writeFile(path.join(runtime, "revision"), "one");
+    await setPorffor(`echo run >> "${root}/runs"; for out; do :; done; cp plugin.mjs "$out"`);
+  });
+  afterEach(() => removeTempDir(root));
+
+  test("builds once per bundle and Paseo build", async () => {
+    const first = await compileNativePlugin("bundle a", runtime, cache);
+    expect(await readFile(first, "utf8")).toBe("bundle a");
+    expect(await compileNativePlugin("bundle a", runtime, cache)).toBe(first);
+    expect(await runs()).toBe(1);
+
+    const second = await compileNativePlugin("bundle b", runtime, cache);
+    expect(second).not.toBe(first);
+    await writeFile(path.join(runtime, "revision"), "two");
+    expect(await compileNativePlugin("bundle a", runtime, cache)).not.toBe(first);
+    expect(await runs()).toBe(3);
+  });
+
+  test("reports the compiler output and caches nothing after a failure", async () => {
+    await setPorffor("echo 'clang: not found' >&2; exit 1");
+    await expect(compileNativePlugin("bundle", runtime, cache)).rejects.toThrow(
+      /exit 1.*clang: not found/s,
+    );
+    expect((await readdir(cache)).filter((name) => name.endsWith(".plugin"))).toEqual([]);
+  });
+
+  test("reports only the errors of a log full of warnings, and builds outside the system temp folder", async () => {
+    await setPorffor(
+      'echo "a.c:1: warning: deprecated" >&2; echo "ld: error: no space in $TMPDIR" >&2; exit 1',
+    );
+    const failure = await compileNativePlugin("bundle", runtime, cache).catch(
+      (error: Error) => error.message,
+    );
+    expect(failure).toContain(`ld: error: no space in ${path.join(cache, "build")}`);
+    expect(failure).not.toContain("warning");
+  });
+});

@@ -1114,6 +1114,24 @@ it("starts the default shell through the worker and accepts quoted commands", as
   await expect.poll(() => readFileSync(markerPath, "utf8"), { timeout: 10000 }).toBe("shell-ok");
 });
 
+it("lists subdirectory terminals when querying the workspace root", async () => {
+  const rootCwd = createTrackedTempDir("worker-terminal-manager-subdir-root-");
+  const subdirCwd = join(rootCwd, "apps", "mobile");
+  mkdirSync(subdirCwd, { recursive: true });
+  manager = await startRealWorkerManager();
+  const created = trackTerminal(
+    await manager.createTerminal({
+      workspaceId: "ws-test",
+      cwd: subdirCwd,
+      ...nodeTerminalCommand("setInterval(() => {}, 1000);"),
+    }),
+  );
+
+  const rootTerminals = await manager.getTerminals(rootCwd);
+
+  expect(rootTerminals.map((terminal) => terminal.id)).toEqual([created.id]);
+  expect(manager.listTerminalSessions()).toEqual([created]);
+});
 it("lists terminals locally without waiting on the worker", async () => {
   const worker = new FakeTerminalWorker();
   manager = createWorkerTerminalManager({
@@ -1203,6 +1221,18 @@ it("includes only stamped terminals in workspace-scoped local reads", async () =
   expect(unscoped.map((terminal) => terminal.id)).toEqual([
     "terminal-legacy",
     "terminal-owned",
+    "terminal-sibling",
+  ]);
+  expect(manager.listTerminalSessions("ws-owned").map((terminal) => terminal.id)).toEqual([
+    "terminal-owned",
+  ]);
+  worker.emitWorkerMessage({
+    type: "terminalExit",
+    terminalId: "terminal-owned",
+    info: { exitCode: 0, signal: null, lastOutputLines: [] },
+  });
+  expect(manager.listTerminalSessions("ws-owned")).toEqual([]);
+  expect(manager.listTerminalSessions("ws-sibling").map((terminal) => terminal.id)).toEqual([
     "terminal-sibling",
   ]);
 });
@@ -1761,7 +1791,6 @@ it("refuses an id that a draining worker's terminal holds", async () => {
   expect(manager.getTerminal(draining.terminalId)).toBe(held);
   expect(await manager.getTerminals(draining.cwd)).toEqual([held]);
 }, 30000);
-
 // The live worker records in a home, by worker pid.
 async function workerRecords(paseoHome: string): Promise<TerminalWorkerRecord[]> {
   return (await listTerminalWorkerRecords(paseoHome)).flatMap((file) =>
@@ -3563,3 +3592,30 @@ it.skipIf(!isPlatform("win32"))(
   },
   30000,
 );
+
+it("supports background eagerLaunch and shares the in-flight worker with createTerminal", async () => {
+  const paseoHome = createTemporaryHome();
+  let eagerReady: Promise<void> | null = null;
+  manager = await startWorkerTerminalManager({
+    paseoHome,
+    paseoVersion: "0.0.0-test",
+    logger: pino({ level: "silent" }),
+    eagerLaunch: "background",
+    onEagerLaunchPromise: (ready) => {
+      eagerReady = ready;
+    },
+  });
+  expect(eagerReady).not.toBeNull();
+  const [session] = await Promise.all([
+    manager.createTerminal({
+      workspaceId: "ws-bg-eager",
+      cwd: paseoHome,
+      ...echoTerminalCommand("bg:"),
+    }),
+    eagerReady,
+  ]);
+  trackTerminal(session);
+  await expectEcho(session, "bg:", "hello");
+  const records = await workerRecords(paseoHome);
+  expect(records).toHaveLength(1);
+}, 30000);

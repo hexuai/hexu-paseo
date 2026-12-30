@@ -9,9 +9,105 @@ export interface WorkspaceAgentActivity {
   enteredAt: Date | null;
 }
 
+const orderedActivityTimes = new WeakSet<ReadonlyMap<string, Agent>>();
+
 function workspaceAgentStatus(agent: Agent): Agent["status"] {
   if (agent.turn.phase !== "idle") return "running";
   return agent.status === "running" ? "idle" : agent.status;
+}
+
+function agentActivityTime(agent: Agent): Date {
+  return agent.attentionTimestamp ?? agent.updatedAt;
+}
+
+function isActivityCandidate(agent: Agent, agents: ReadonlyMap<string, Agent>): boolean {
+  if (agent.archivedAt || agent.background || !agent.workspaceId) return false;
+  const parent = agent.parentAgentId ? agents.get(agent.parentAgentId) : undefined;
+  return isWorkspaceRootAgent(agent, parent);
+}
+
+function workspaceActivity(agent: Agent): WorkspaceAgentActivity {
+  return {
+    agentId: agent.id,
+    status: deriveSidebarStateBucket({
+      status: workspaceAgentStatus(agent),
+      backgroundWork: agent.backgroundWork,
+      waitingOn: agent.waitingOn,
+      pendingPermissionCount: agent.pendingPermissions.length,
+      requiresAttention: agent.requiresAttention,
+      attentionReason: agent.attentionReason,
+    }),
+    enteredAt: agentActivityTime(agent),
+  };
+}
+
+function retainActivityEntry(
+  activity: WorkspaceAgentActivity,
+  previous: WorkspaceAgentActivity | undefined,
+  agents: ReadonlyMap<string, Agent>,
+): WorkspaceAgentActivity {
+  if (previous?.status !== activity.status) return activity;
+  if (previous.agentId === activity.agentId) return previous;
+  // Usage updates can alternate the winning agent without entering a different status.
+  return agents.get(activity.agentId)?.attentionTimestamp
+    ? activity
+    : { ...activity, enteredAt: previous.enteredAt };
+}
+
+/** Update an existing agent in its workspace when its effect on the winner is known. */
+export function updateWorkspaceAgentActivityIndex(
+  before: ReadonlyMap<string, Agent>,
+  after: ReadonlyMap<string, Agent>,
+  activity: Map<string, WorkspaceAgentActivity>,
+  changedAgentId?: string,
+): Map<string, WorkspaceAgentActivity> {
+  if (changedAgentId !== undefined && orderedActivityTimes.has(before)) {
+    const update = updateWorkspaceActivity(before, after, activity, changedAgentId);
+    if (update) {
+      orderedActivityTimes.add(after);
+      return update;
+    }
+  }
+  return buildWorkspaceAgentActivityIndex(after, activity);
+}
+
+function updateWorkspaceActivity(
+  before: ReadonlyMap<string, Agent>,
+  after: ReadonlyMap<string, Agent>,
+  activity: Map<string, WorkspaceAgentActivity>,
+  agentId: string,
+): Map<string, WorkspaceAgentActivity> | undefined {
+  const oldAgent = before.get(agentId);
+  const agent = after.get(agentId);
+  if (!oldAgent || !agent || oldAgent.workspaceId !== agent.workspaceId) return;
+
+  const workspaceId = agent.workspaceId;
+  if (!workspaceId) return activity;
+  const previous = activity.get(workspaceId);
+  if (!isActivityCandidate(agent, after)) {
+    return previous?.agentId === agentId ? undefined : activity;
+  }
+
+  const enteredAt = agentActivityTime(agent);
+  if (!Number.isFinite(enteredAt.getTime())) return;
+  const candidate = workspaceActivity(agent);
+  if (previous) {
+    const winner = before.get(previous.agentId);
+    if (!winner) return;
+    const winnerTime = agentActivityTime(winner);
+    if (previous.agentId === agentId) {
+      if (candidate.status !== previous.status || enteredAt < winnerTime) return;
+    } else {
+      const previousActivity = { ...previous, enteredAt: winnerTime };
+      if (!outranks(candidate.status, enteredAt, previousActivity)) {
+        if (candidate.status === previous.status && +enteredAt === +winnerTime) return;
+        return activity;
+      }
+    }
+  }
+
+  const next = retainActivityEntry(candidate, previous, after);
+  return previous === next ? activity : new Map(activity).set(workspaceId, next);
 }
 
 export function buildWorkspaceAgentActivityIndex(
@@ -19,54 +115,25 @@ export function buildWorkspaceAgentActivityIndex(
   previous?: ReadonlyMap<string, WorkspaceAgentActivity>,
 ): Map<string, WorkspaceAgentActivity> {
   const activityByWorkspaceId = new Map<string, WorkspaceAgentActivity>();
+  let ordered = true;
 
   for (const agent of agents.values()) {
-    const parentAgent = agent.parentAgentId ? agents.get(agent.parentAgentId) : undefined;
-    if (
-      agent.archivedAt ||
-      agent.background ||
-      !agent.workspaceId ||
-      !isWorkspaceRootAgent(agent, parentAgent)
-    ) {
-      continue;
-    }
+    if (!agent.workspaceId || !isActivityCandidate(agent, agents)) continue;
 
-    const enteredAt = agent.attentionTimestamp ?? agent.updatedAt;
-    const status = deriveSidebarStateBucket({
-      status: workspaceAgentStatus(agent),
-      backgroundWork: agent.backgroundWork,
-      waitingOn: agent.waitingOn,
-      pendingPermissionCount: agent.pendingPermissions.length,
-      requiresAttention: agent.requiresAttention,
-      attentionReason: agent.attentionReason,
-    });
-    const current = activityByWorkspaceId.get(agent.workspaceId);
-    if (!outranks(status, enteredAt, current)) {
-      continue;
+    const activity = workspaceActivity(agent);
+    const enteredAt = agentActivityTime(agent);
+    if (!Number.isFinite(enteredAt.getTime())) ordered = false;
+    if (outranks(activity.status, enteredAt, activityByWorkspaceId.get(agent.workspaceId))) {
+      activityByWorkspaceId.set(agent.workspaceId, activity);
     }
-    activityByWorkspaceId.set(agent.workspaceId, {
-      agentId: agent.id,
-      status,
-      enteredAt,
-    });
   }
 
+  if (ordered) orderedActivityTimes.add(agents);
+  else orderedActivityTimes.delete(agents);
+
   for (const [workspaceId, activity] of activityByWorkspaceId) {
-    const previousActivity = previous?.get(workspaceId);
-    if (previousActivity?.status !== activity.status) continue;
-    if (previousActivity.agentId === activity.agentId) {
-      activityByWorkspaceId.set(workspaceId, previousActivity);
-      continue;
-    }
-    // A working agent bumps `updatedAt` on every usage update, so with two of them in one
-    // workspace the latest one alternates. Only an attention event is a new entry time; an
-    // `updatedAt` bump keeps the time the workspace entered this status.
-    if (!agents.get(activity.agentId)?.attentionTimestamp) {
-      activityByWorkspaceId.set(workspaceId, {
-        ...activity,
-        enteredAt: previousActivity.enteredAt,
-      });
-    }
+    const retained = retainActivityEntry(activity, previous?.get(workspaceId), agents);
+    if (retained !== activity) activityByWorkspaceId.set(workspaceId, retained);
   }
 
   if (previous && areWorkspaceAgentActivityIndexesIdentical(previous, activityByWorkspaceId)) {

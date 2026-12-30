@@ -77,6 +77,7 @@ export function useCommitDiffFiles(ctx: CommitDiffFilesContext): CommitDiffFiles
         cwd,
         sha,
         path: file.path,
+        renameHint: file.status === "renamed",
         enabled: fileDiffsEnabled,
       }),
     ),

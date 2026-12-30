@@ -51,7 +51,8 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
     let connected = false;
     let segmentId = uuidv4();
     let previousSegmentId: string | null = null;
-    let pcmChunks: Buffer[] = [];
+    const pcmChunks: Buffer[] = [];
+    let pcmByteLength = 0;
 
     return {
       requiredSampleRate,
@@ -66,6 +67,7 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
         }
         if (chunk.length > 0) {
           pcmChunks.push(chunk);
+          pcmByteLength += chunk.length;
         }
       },
       commit: () => {
@@ -77,16 +79,17 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
         const committedId = segmentId;
         const prev = previousSegmentId;
         let committedPcm16: Buffer;
-        if (pcmChunks.length === 0) {
+        if (pcmByteLength === 0) {
           committedPcm16 = Buffer.alloc(0);
         } else if (pcmChunks.length === 1) {
-          committedPcm16 = pcmChunks[0];
+          committedPcm16 = pcmChunks[0]!;
         } else {
-          committedPcm16 = Buffer.concat(pcmChunks);
+          committedPcm16 = Buffer.concat(pcmChunks, pcmByteLength);
         }
         previousSegmentId = committedId;
         segmentId = uuidv4();
-        pcmChunks = [];
+        pcmChunks.length = 0;
+        pcmByteLength = 0;
         emitter.emit("committed", { segmentId: committedId, previousSegmentId: prev });
 
         void (async () => {
@@ -118,12 +121,14 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
         })();
       },
       clear() {
-        pcmChunks = [];
+        pcmChunks.length = 0;
+        pcmByteLength = 0;
         segmentId = uuidv4();
       },
       close() {
         connected = false;
-        pcmChunks = [];
+        pcmChunks.length = 0;
+        pcmByteLength = 0;
       },
       on(event: "committed" | "transcript" | "error", handler: (payload: never) => void) {
         emitter.on(event, handler as (...args: unknown[]) => void);

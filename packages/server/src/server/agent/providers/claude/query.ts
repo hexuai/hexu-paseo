@@ -1,5 +1,5 @@
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { query, type Options, type Query, type SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, Query, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 
 import {
   createProviderEnvSpec,
@@ -8,16 +8,32 @@ import {
 import { buildSelfNodeCommand, createExternalProcessEnv } from "../../../paseo-env.js";
 import { execCommand, spawnProcess } from "../../../../utils/spawn.js";
 import { applyLaunchWrap } from "../../../../utils/launch-wrap.js";
+import type { PreparedAgentProcess } from "../../agent-process/agent-process-host.js";
 import type { AgentLaunchContext } from "../../agent-sdk-types.js";
+import { claudeProcessProtocol } from "./process-output.js";
 
 // Keep the raw SDK query import in this module only. Claude process launch behavior
 // must stay shared between production and tests so Windows .cmd/.bat handling cannot
 // diverge from the daemon path.
 
+type ClaudeAgentSdkModule = typeof import("@anthropic-ai/claude-agent-sdk");
+
 export type ClaudeOptions = Options;
-export type ClaudeQueryInput = Parameters<typeof query>[0] & { options: ClaudeOptions };
+export type ClaudeQueryInput = Parameters<ClaudeAgentSdkModule["query"]>[0] & {
+  options: ClaudeOptions;
+};
 export type ClaudeQueryFactory = (input: ClaudeQueryInput) => Query;
 
+let cachedSdkPromise: Promise<ClaudeAgentSdkModule> | null = null;
+let cachedQueryFn: ClaudeQueryFactory | null = null;
+
+function loadClaudeSdk(): Promise<ClaudeAgentSdkModule> {
+  cachedSdkPromise ??= import("@anthropic-ai/claude-agent-sdk").then((mod) => {
+    cachedQueryFn = mod.query as ClaudeQueryFactory;
+    return mod;
+  });
+  return cachedSdkPromise;
+}
 /**
  * What one session starts every Claude process with. The keys are required so that a launch
  * cannot drop one by omission.
@@ -33,6 +49,8 @@ export interface ClaudeQueryContext extends ClaudeSessionLaunch {
   queryFactory?: ClaudeQueryFactory;
   /** Called with the spawned child process so the caller can tree-kill it on close. */
   onChildProcess?: (child: ChildProcess) => void;
+  /** Starts or takes over the process; without it the process ends with the daemon. */
+  preparedProcess?: PreparedAgentProcess;
 }
 
 function isChildProcessWithStreams(child: ChildProcess): child is ChildProcessWithoutNullStreams {
@@ -105,7 +123,7 @@ function applyRuntimeSettingsToClaudeOptions(
   options: ClaudeOptions,
   context: ClaudeQueryContext,
 ): ClaudeOptions {
-  const { runtimeSettings, onChildProcess, wrap } = context;
+  const { runtimeSettings, onChildProcess, wrap, preparedProcess } = context;
   return {
     ...options,
     spawnClaudeCodeProcess: (spawnOptions) => {
@@ -115,7 +133,10 @@ function applyRuntimeSettingsToClaudeOptions(
       // PATH lookup failures in the managed runtime bundle.
       // When the SDK passes a native binary path (from pathToClaudeCodeExecutable)
       // or the user overrides the command via runtime settings, use that directly.
-      const isDefaultRuntime = resolved.command === "node" || resolved.command === "bun";
+      // A Porffor binary is not a JS runtime, so it leaves the command to PATH.
+      const isDefaultRuntime =
+        process.versions.v8 !== "0.0.0" &&
+        (resolved.command === "node" || resolved.command === "bun");
       const providerEnvSpec = createClaudeSpawnEnvSpec(spawnOptions.env, context);
       // Keep the SDK's own version marker. Without it and without an entrypoint, Claude Code
       // labels the process a bare `claude -p` run (`sdk-cli`) and never writes the automatic
@@ -129,19 +150,26 @@ function applyRuntimeSettingsToClaudeOptions(
         : null;
       const command = selfNodeCommand?.command ?? resolved.command;
       const args = selfNodeCommand?.args ?? resolved.args;
-      const child = spawnProcess(command, args, {
+      const launchOptions = {
         wrap,
         cwd: spawnOptions.cwd,
         ...(selfNodeCommand
           ? { env: selfNodeCommand.env, envMode: "internal" as const }
           : providerEnvSpec),
         signal: spawnOptions.signal,
-        stdio: ["pipe", "pipe", "pipe"],
         // Bypass cmd.exe on Windows: the SDK passes --mcp-config with inline JSON
         // containing double quotes, which cmd.exe mangles (strips quotes, breaks parsing).
         // The command is always a resolved binary path, so shell routing is unnecessary.
         shell: false,
-      });
+      };
+      const child = preparedProcess
+        ? preparedProcess.open({
+            command,
+            args,
+            options: launchOptions,
+            protocol: claudeProcessProtocol,
+          })
+        : spawnProcess(command, args, { ...launchOptions, stdio: ["pipe", "pipe", "pipe"] });
       onChildProcess?.(child);
       if (typeof options.stderr === "function") {
         child.stderr?.on("data", (chunk: Buffer | string) => {
@@ -156,10 +184,82 @@ function applyRuntimeSettingsToClaudeOptions(
   };
 }
 
+function createLazyQuery(input: ClaudeQueryInput): Query {
+  let closed = false;
+  let resolvedQuery: Query | null = null;
+  const queryPromise = loadClaudeSdk().then((sdk) => {
+    const q = (sdk.query as ClaudeQueryFactory)(input);
+    resolvedQuery = q;
+    if (closed) {
+      q.close();
+    }
+    return q;
+  });
+
+  const proxy = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        // A callable `then` would make this a thenable: returning the query from an async
+        // function would call it, reject and take the daemon down.
+        if (prop === "then") return undefined;
+        if (prop === Symbol.asyncIterator) {
+          return () => proxy;
+        }
+        if (prop === "close") {
+          return () => {
+            closed = true;
+            resolvedQuery?.close();
+          };
+        }
+        if (prop === "return") {
+          return async (value?: unknown) => {
+            closed = true;
+            const q = await queryPromise;
+            return q.return(value as undefined);
+          };
+        }
+        if (prop === "throw") {
+          return async (err?: unknown) => {
+            closed = true;
+            const q = await queryPromise;
+            return q.throw(err);
+          };
+        }
+        if (prop === "next") {
+          return async (value?: unknown) => {
+            if (closed) {
+              return { value: undefined, done: true as const };
+            }
+            const q = await queryPromise;
+            if (closed) {
+              return { value: undefined, done: true as const };
+            }
+            return q.next(value as undefined);
+          };
+        }
+        return (...args: unknown[]) =>
+          queryPromise.then((q) => {
+            const member = (q as unknown as Record<PropertyKey, unknown>)[prop];
+            if (typeof member !== "function") {
+              throw new TypeError(`Claude Query member ${String(prop)} is not a function`);
+            }
+            return (member as (...callArgs: unknown[]) => unknown).apply(q, args);
+          });
+      },
+    },
+  );
+  return proxy as unknown as Query;
+}
+
 export function claudeQuery(input: ClaudeQueryInput, context: ClaudeQueryContext): Query {
-  const launchQuery = context.queryFactory ?? query;
-  return launchQuery({
+  const resolvedInput: ClaudeQueryInput = {
     ...input,
     options: applyRuntimeSettingsToClaudeOptions(input.options, context),
-  });
+  };
+  const launchQuery = context.queryFactory ?? cachedQueryFn;
+  if (launchQuery) {
+    return launchQuery(resolvedInput);
+  }
+  return createLazyQuery(resolvedInput);
 }

@@ -49,6 +49,14 @@ import {
   isPaseoWorktreePath,
   isDescendantPath,
   warmCheckoutShortstatInBackground,
+  prepareAllChangesIndex,
+  parseCheckoutFileChanges,
+  createTrackedCheckoutFields,
+  addUntrackedCheckoutFiles,
+  sortAndDeduplicateCheckoutChanges,
+  countUntrackedAdditions,
+  countUntrackedFileLines,
+  PER_FILE_DIFF_MAX_BYTES,
 } from "./checkout-git.js";
 import { startGitCommandMetrics, stopGitCommandMetrics } from "./run-git-command.js";
 import { resolveRepositoryDefaultBranch } from "./worktree-base-ref.js";
@@ -65,6 +73,32 @@ import {
   type CreateWorktreeOptions,
   type WorktreeConfig,
 } from "./worktree.js";
+
+it("deduplicates Git change paths while keeping tracked status and exact path spelling", () => {
+  const path = "moved\nfile ";
+  const changes = parseCheckoutFileChanges(
+    ["R100", "old\tfile", path, "A", "new", "D", "removed", "M", path, ""].join("\0"),
+  );
+  addUntrackedCheckoutFiles(changes, [path, "untracked", "untracked"].join("\0"));
+  expect(sortAndDeduplicateCheckoutChanges(changes)).toEqual([
+    { path, oldPath: "old\tfile", status: "R100", isNew: false, isDeleted: false },
+    { path: "new", status: "A", isNew: true, isDeleted: false },
+    { path: "removed", status: "D", isNew: false, isDeleted: true },
+    { path: "untracked", status: "U", isNew: true, isDeleted: false, isUntracked: true },
+  ]);
+});
+
+it("keeps rename fields and UTF-8 paths across arbitrary Git chunks", () => {
+  const changes: ReturnType<typeof parseCheckoutFileChanges> = [];
+  const fields = createTrackedCheckoutFields(changes);
+  const output = Buffer.from("R100\0old\nname\0新name \0M\0modified");
+  for (const byte of output) fields.write(Buffer.from([byte]));
+  fields.finish();
+  expect(changes).toEqual([
+    { path: "新name ", oldPath: "old\nname", status: "R100", isNew: false, isDeleted: false },
+    { path: "modified", status: "M", isNew: false, isDeleted: false },
+  ]);
+});
 
 interface LegacyCreateWorktreeTestOptions {
   branchName: string;
@@ -2255,6 +2289,30 @@ const x = 1;
       );
     },
   );
+
+  it("looks up restored base files across multiple pathspec batches", async () => {
+    const git = (args: string[], env = process.env) =>
+      execFileSync("git", args, { cwd: repoDir, env, encoding: "utf8" });
+    const restored = "zzz [literal].txt";
+    writeFileSync(join(repoDir, restored), "base\n");
+    git(["add", "--", restored]);
+    git(["-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
+    git(["rm", "--", restored]);
+    writeFileSync(join(repoDir, restored), "restored\n");
+    for (let i = 0; i < 100; i++) {
+      writeFileSync(join(repoDir, `untracked-${i}-${"x".repeat(130)}`), "");
+    }
+    const snapshot = await prepareAllChangesIndex(repoDir, "HEAD");
+    expect(snapshot).not.toBeNull();
+    try {
+      expect(git(["ls-files", "--", restored])).toBe("");
+      expect(
+        git(["ls-files", "--", restored], { ...process.env, GIT_INDEX_FILE: snapshot!.indexFile }),
+      ).toBe(`${restored}\n`);
+    } finally {
+      await snapshot?.cleanup();
+    }
+  });
 
   it("compares all changes as one net patch including untracked files", async () => {
     checkoutNewBranch(repoDir, "feature");
@@ -5092,5 +5150,103 @@ describe("discardChanges", () => {
 
     expect(readTextFile(join(repoDir, "foo[ab].txt"))).toBe("literal original\n");
     expect(readTextFile(join(repoDir, "fooa.txt"))).toBe("sibling changed\n");
+  });
+});
+
+describe("countUntrackedFileLines and countUntrackedAdditions", () => {
+  it("handles empty files, trailing vs non-trailing newlines, CRLF, bare CR, and UTF-8", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "paseo-untracked-lines-"));
+    try {
+      const cases: Array<[string, string | Buffer, number]> = [
+        ["empty.txt", "", 0],
+        ["single-no-nl.txt", "hello", 1],
+        ["single-nl.txt", "hello\n", 1],
+        ["only-nl.txt", "\n", 1],
+        ["only-crlf.txt", "\r\n", 1],
+        ["two-nl.txt", "\n\n", 2],
+        ["lf-trailing.txt", "a\nb\nc\n", 3],
+        ["lf-no-trailing.txt", "a\nb\nc", 3],
+        ["crlf-trailing.txt", "a\r\nb\r\nc\r\n", 3],
+        ["crlf-no-trailing.txt", "a\r\nb\r\nc", 3],
+        ["bare-cr.txt", "a\rb\rc", 1],
+        ["utf8-multibyte.txt", "héllo\n世界\n🚀", 3],
+      ];
+
+      // Reuse a single pooled buffer across files of different sizes to verify no stale-tail bleed.
+      const pooled = Buffer.allocUnsafe(64 * 1024);
+      for (const [name, content, expected] of cases) {
+        const filePath = join(dir, name);
+        writeFileSync(filePath, content);
+        expect(await countUntrackedFileLines(filePath, pooled), name).toBe(expected);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips binary files, files exceeding PER_FILE_DIFF_MAX_BYTES, directories, and missing files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "paseo-untracked-binary-"));
+    try {
+      const nullBytePath = join(dir, "null.bin");
+      writeFileSync(nullBytePath, Buffer.from("line1\nline2\0line3\n"));
+      expect(await countUntrackedFileLines(nullBytePath)).toBe(0);
+
+      const controlBytesPath = join(dir, "control.bin");
+      writeFileSync(controlBytesPath, Buffer.alloc(100, 0x01));
+      expect(await countUntrackedFileLines(controlBytesPath)).toBe(0);
+
+      const oversizedPath = join(dir, "oversized.txt");
+      writeFileSync(oversizedPath, "a\n".repeat(PER_FILE_DIFF_MAX_BYTES / 2 + 1));
+      expect(await countUntrackedFileLines(oversizedPath)).toBe(0);
+
+      const subDir = join(dir, "subdir");
+      mkdirSync(subDir);
+      expect(await countUntrackedFileLines(subDir)).toBe(0);
+
+      expect(await countUntrackedFileLines(join(dir, "does-not-exist.txt"))).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts lines accurately across multi-chunk files (>64 KB) with and without trailing newline", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "paseo-untracked-large-"));
+    try {
+      const line = `${"x".repeat(99)}\n`; // 100 bytes per line
+      const withTrailing = join(dir, "large-trailing.txt");
+      writeFileSync(withTrailing, line.repeat(2000)); // 200 KB (> 3 x 64 KB chunks)
+      expect(await countUntrackedFileLines(withTrailing)).toBe(2000);
+
+      const withoutTrailing = join(dir, "large-no-trailing.txt");
+      writeFileSync(withoutTrailing, `${line.repeat(2000)}final-line`);
+      expect(await countUntrackedFileLines(withoutTrailing)).toBe(2001);
+
+      // Exact 64 KB boundary file ending in LF and not ending in LF.
+      const exactChunkLf = join(dir, "exact-64k-lf.txt");
+      writeFileSync(exactChunkLf, `${"a".repeat(63)}\n`.repeat(1024));
+      expect(await countUntrackedFileLines(exactChunkLf)).toBe(1024);
+
+      const exactChunkNoLf = join(dir, "exact-64k-nolf.txt");
+      writeFileSync(exactChunkNoLf, `${"a".repeat(63)}\n`.repeat(1023) + "b".repeat(64));
+      expect(await countUntrackedFileLines(exactChunkNoLf)).toBe(1024);
+
+      const crlfLarge = join(dir, "large-crlf.txt");
+      writeFileSync(crlfLarge, `${"y".repeat(98)}\r\n`.repeat(1500));
+      expect(await countUntrackedFileLines(crlfLarge)).toBe(1500);
+
+      const files = [
+        "large-trailing.txt",
+        "large-no-trailing.txt",
+        "exact-64k-lf.txt",
+        "exact-64k-nolf.txt",
+        "large-crlf.txt",
+      ];
+      const total = await countUntrackedAdditions(dir, {
+        runGitCommand: async () => ({ stdout: `${files.join("\0")}\0`, stderr: "" }),
+      });
+      expect(total).toEqual({ additions: 2000 + 2001 + 1024 + 1024 + 1500, complete: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

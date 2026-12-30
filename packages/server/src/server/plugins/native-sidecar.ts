@@ -1,0 +1,37 @@
+import { type ChildProcess, spawn, type StdioOptions } from "node:child_process";
+import path from "node:path";
+import { resolvePaseoHome } from "../paseo-home.js";
+import { attachNativeSidecarCodec } from "./native-sidecar-codec.js";
+
+export const isNativeBuild = (): boolean => process.versions.v8 === "0.0.0";
+
+/** Where the plugin compiler keeps the executables it builds. */
+export const NATIVE_PLUGIN_CACHE_ENV = "PASEO_NATIVE_PLUGIN_CACHE";
+
+/**
+ * Native binaries cannot evaluate plugin code. They ship a plugin compiler that turns a server
+ * bundle into an executable (compiler-native.ts), and run that executable as the plugin process.
+ */
+export function spawnNativeCompiler(stdio: StdioOptions): ChildProcess {
+  const root = path.join(path.dirname(process.execPath), "plugin-runtime");
+  const exe = process.platform === "win32" ? ".exe" : "";
+  return spawnNativeSidecar(path.join(root, `paseo-plugin-compiler${exe}`), stdio, {
+    ...process.env,
+    ESBUILD_BINARY_PATH: path.join(root, `esbuild${exe}`),
+    [NATIVE_PLUGIN_CACHE_ENV]: path.join(resolvePaseoHome(), "native-plugins"),
+  });
+}
+
+export function spawnNativeSidecar(
+  executable: string,
+  stdio: StdioOptions,
+  env: NodeJS.ProcessEnv = process.env,
+): ChildProcess {
+  const child = spawn(executable, [], { stdio, env, windowsHide: true });
+  if (child.pid === undefined) {
+    child.once("error", () => {});
+    throw new Error(`Could not start ${executable}`);
+  }
+  attachNativeSidecarCodec(child);
+  return child;
+}

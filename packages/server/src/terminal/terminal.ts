@@ -34,10 +34,9 @@ import {
   createHeadlessTerminalEmulator,
   type TerminalCommandFinishedInfo,
 } from "./headless-terminal.js";
-import {
-  lastOutputLines,
-  type CaptureTerminalLinesOptions,
-  type CaptureTerminalLinesResult,
+import type {
+  CaptureTerminalLinesOptions,
+  CaptureTerminalLinesResult,
 } from "./terminal-capture.js";
 import type { TerminalReplayOptions, TerminalReplayMetadata } from "./terminal-replay.js";
 import type { TerminalDefaultColors } from "@getpaseo/protocol/messages";
@@ -331,7 +330,9 @@ export async function resolveTerminalSpawnCommand(
 export { resolvePaseoCliBinDir, resolvePaseoCliExecutablePath };
 
 export function resolveZshShellIntegrationDir(): string {
-  return fileURLToPath(new URL("./shell-integration/zsh", import.meta.url));
+  return process.versions.v8 === "0.0.0"
+    ? join(dirname(process.execPath), "shell-integration", "zsh")
+    : fileURLToPath(new URL("./shell-integration/zsh", import.meta.url));
 }
 
 function resolveZshShellIntegrationRuntimeDir(): string {
@@ -571,9 +572,87 @@ function stripAnsiSequences(input: string): string {
   return input.replace(ANSI_SEQUENCE_PATTERN, "");
 }
 
-function logicalLinesOfOutput(text: string): string[] {
-  const normalized = stripAnsiSequences(text).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  return normalized.split("\n").map((line) => line.trimEnd());
+function normalizeOutputLine(rawLine: string): string {
+  const stripped = rawLine.includes(ESC) ? stripAnsiSequences(rawLine) : rawLine;
+  return stripped.trimEnd();
+}
+
+interface ReverseTextCursor {
+  end: number;
+  crIdx: number;
+  hasMore: boolean;
+}
+
+function readPreviousRawLine(text: string, cursor: ReverseTextCursor): string {
+  const { end } = cursor;
+  const nlIdx = end > 0 ? text.lastIndexOf("\n", end - 1) : -1;
+  if (cursor.crIdx >= end) {
+    cursor.crIdx = end > 0 ? text.lastIndexOf("\r", end - 1) : -1;
+  }
+
+  const sepIdx = nlIdx > cursor.crIdx ? nlIdx : cursor.crIdx;
+  const rawLine = text.slice(sepIdx + 1, end);
+
+  if (sepIdx === -1) {
+    cursor.hasMore = false;
+  } else if (sepIdx === nlIdx && nlIdx > 0 && text.charCodeAt(nlIdx - 1) === 0x0d) {
+    cursor.end = nlIdx - 1;
+  } else {
+    cursor.end = sepIdx;
+  }
+  return rawLine;
+}
+
+function hasEarlierNonBlankTextLine(text: string, cursor: ReverseTextCursor): boolean {
+  while (cursor.hasMore) {
+    if (normalizeOutputLine(readPreviousRawLine(text, cursor)).trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractLastOutputLinesFromText(text: string, limit: number): string[] {
+  if (limit <= 0 || text.length === 0) {
+    return [];
+  }
+
+  const collected: string[] = [];
+  const cursor: ReverseTextCursor = {
+    end: text.length,
+    crIdx: text.lastIndexOf("\r"),
+    hasMore: true,
+  };
+
+  while (cursor.hasMore) {
+    const line = normalizeOutputLine(readPreviousRawLine(text, cursor));
+    if (collected.length === 0 && line.trim().length === 0) {
+      continue;
+    }
+
+    collected.push(line);
+    if (collected.length === limit) {
+      break;
+    }
+  }
+
+  if (collected.length === 0) {
+    return collected;
+  }
+
+  // If the oldest collected line is blank, keep it only when an earlier
+  // non-blank line exists in the text (matching leading-blank stripping).
+  if (
+    collected[collected.length - 1]!.trim().length === 0 &&
+    !hasEarlierNonBlankTextLine(text, cursor)
+  ) {
+    while (collected.length > 0 && collected[collected.length - 1]!.trim().length === 0) {
+      collected.pop();
+    }
+  }
+
+  collected.reverse();
+  return collected;
 }
 
 export interface ExitOutputLinesInput {
@@ -596,7 +675,7 @@ export function exitOutputLines(input: ExitOutputLinesInput): string[] {
   } catch {
     // The engine trapped while reading; it has already been rebuilt empty.
   }
-  return lastOutputLines(logicalLinesOfOutput(input.recentOutput), input.limit);
+  return extractLastOutputLinesFromText(input.recentOutput, input.limit);
 }
 
 function isExecutableFile(path: string): boolean {
@@ -693,6 +772,10 @@ export async function createTerminal(
   // chunks that their join always contains at least the last
   // TERMINAL_EXIT_OUTPUT_CHAR_LIMIT chars; the exact tail is sliced at exit.
   const recentOutputChunks: string[] = [];
+  // Index of the first live chunk. Dropping chunks only advances this index;
+  // the array is compacted once the dead prefix dominates it. `shift()` would
+  // copy every retained chunk on each PTY data event.
+  let recentOutputStart = 0;
   let recentOutputLength = 0;
   let title: string | undefined;
   let titleMode = resolveInitialTitleMode(presetTitle);
@@ -849,7 +932,10 @@ export async function createTerminal(
       signal: input?.signal && input.signal > 0 ? input.signal : null,
       lastOutputLines: exitOutputLines({
         readEmulatorLines: (limit) => terminal.extractLastOutputLines(limit),
-        recentOutput: recentOutputChunks.join("").slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT),
+        recentOutput: recentOutputChunks
+          .slice(recentOutputStart)
+          .join("")
+          .slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT),
         limit: TERMINAL_EXIT_OUTPUT_LINE_LIMIT,
       }),
     };
@@ -879,6 +965,7 @@ export async function createTerminal(
     activityTracker.clear();
     pendingInput = "";
     recentOutputChunks.length = 0;
+    recentOutputStart = 0;
     recentOutputLength = 0;
     if (inputFlushImmediate) {
       clearImmediate(inputFlushImmediate);
@@ -916,17 +1003,25 @@ export async function createTerminal(
     // Drop whole leading chunks while the rest still covers the char limit, so
     // the retained join always contains at least the last limit chars.
     while (
-      recentOutputChunks.length > 1 &&
-      recentOutputLength - recentOutputChunks[0].length >= TERMINAL_EXIT_OUTPUT_CHAR_LIMIT
+      recentOutputChunks.length - recentOutputStart > 1 &&
+      recentOutputLength - recentOutputChunks[recentOutputStart].length >=
+        TERMINAL_EXIT_OUTPUT_CHAR_LIMIT
     ) {
-      recentOutputLength -= recentOutputChunks[0].length;
-      recentOutputChunks.shift();
+      recentOutputLength -= recentOutputChunks[recentOutputStart].length;
+      recentOutputStart += 1;
+    }
+    if (recentOutputStart > 1024 && recentOutputStart * 2 >= recentOutputChunks.length) {
+      recentOutputChunks.splice(0, recentOutputStart);
+      recentOutputStart = 0;
     }
     // We never drop the last chunk, so a single chunk larger than the cap would
     // grow the buffer unbounded; slice its tail to keep the cap hard.
-    if (recentOutputChunks.length === 1 && recentOutputLength > TERMINAL_EXIT_OUTPUT_CHAR_LIMIT) {
-      const tail = recentOutputChunks[0].slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT);
-      recentOutputChunks[0] = tail;
+    if (
+      recentOutputChunks.length - recentOutputStart === 1 &&
+      recentOutputLength > TERMINAL_EXIT_OUTPUT_CHAR_LIMIT
+    ) {
+      const tail = recentOutputChunks[recentOutputStart].slice(-TERMINAL_EXIT_OUTPUT_CHAR_LIMIT);
+      recentOutputChunks[recentOutputStart] = tail;
       recentOutputLength = tail.length;
     }
     writeOutputToHeadless(data);

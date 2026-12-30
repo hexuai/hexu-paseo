@@ -482,7 +482,7 @@ const OpencodeToolPartSchema = z.union([
   OpencodeToolPartWithoutIdSchema,
 ]);
 
-const OpencodeToolPartTimelineEnvelopeSchema = OpencodeToolPartSchema.transform((part) => ({
+export const OpencodeToolPartTimelineEnvelopeSchema = OpencodeToolPartSchema.transform((part) => ({
   toolName: part.toolName,
   callId: part.callId,
   status: part.status,
@@ -492,16 +492,115 @@ const OpencodeToolPartTimelineEnvelopeSchema = OpencodeToolPartSchema.transform(
   metadata: part.metadata,
 }));
 
+export interface OpenCodeToolPartTimelineEnvelope {
+  toolName: string;
+  callId: string | undefined;
+  status: string | undefined;
+  input: unknown;
+  output: unknown;
+  error: unknown;
+  metadata: Record<string, unknown> | undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function parseOpenCodeToolPartEnvelope(
+  part: unknown,
+): OpenCodeToolPartTimelineEnvelope | null {
+  if (!isPlainRecord(part)) {
+    return null;
+  }
+
+  const rawTool = part.tool;
+  if (typeof rawTool !== "string") {
+    return null;
+  }
+  const toolName = rawTool.trim();
+  if (toolName.length === 0) {
+    return null;
+  }
+
+  const rawCallId = part.callID;
+  if (rawCallId !== undefined && typeof rawCallId !== "string") {
+    return null;
+  }
+  const rawId = part.id;
+  if (rawId !== undefined && typeof rawId !== "string") {
+    return null;
+  }
+
+  let status: string | undefined;
+  let input: unknown;
+  let output: unknown;
+  let error: unknown;
+  let metadata: Record<string, unknown> | undefined;
+
+  const rawState = part.state;
+  if (rawState !== undefined) {
+    if (!isPlainRecord(rawState)) {
+      return null;
+    }
+    const rawStatus = rawState.status;
+    if (rawStatus !== undefined && typeof rawStatus !== "string") {
+      return null;
+    }
+    const rawMetadata = rawState.metadata;
+    if (rawMetadata !== undefined && !isPlainRecord(rawMetadata)) {
+      return null;
+    }
+    status = rawStatus;
+    input = rawState.input;
+    output = rawState.output;
+    error = rawState.error;
+    metadata = rawMetadata;
+  }
+
+  let callId: string | undefined;
+  if (rawCallId !== undefined) {
+    const trimmedCallId = rawCallId.trim();
+    if (trimmedCallId.length > 0) {
+      callId = trimmedCallId;
+    }
+  }
+  if (callId === undefined && rawId !== undefined) {
+    const trimmedId = rawId.trim();
+    if (trimmedId.length > 0) {
+      callId = trimmedId;
+    }
+  }
+
+  return {
+    toolName,
+    callId,
+    status,
+    input,
+    output,
+    error,
+    metadata,
+  };
+}
+
 function mapOpenCodeToolPart(
   part: unknown,
   mcpServerNames: readonly string[],
 ): ToolCallTimelineItem | null {
-  const parsed = OpencodeToolPartTimelineEnvelopeSchema.safeParse(part);
-  if (!parsed.success) {
+  const parsed = parseOpenCodeToolPartEnvelope(part);
+  if (!parsed || parsed.callId === undefined) {
     return null;
   }
-  const mcp = readOpenCodeMcpTool(parsed.data.toolName, mcpServerNames);
-  return mapOpencodeToolCall({ ...parsed.data, mcp });
+  const mcp = readOpenCodeMcpTool(parsed.toolName, mcpServerNames);
+  return mapOpencodeToolCall({
+    toolName: parsed.toolName,
+    callId: parsed.callId,
+    status: parsed.status,
+    input: parsed.input,
+    output: parsed.output,
+    error: parsed.error,
+    metadata: parsed.metadata,
+    mcp,
+  });
 }
 
 function getCompletedToolWithAttachments(event: OpenCodeEvent) {
@@ -610,9 +709,10 @@ async function abortOpenCodeSession(params: {
 function isOpenCodeHeadersTimeoutFailure(error: unknown): boolean {
   const diagnostics = new Set<string>();
   const queue: unknown[] = [error];
+  let head = 0;
 
-  while (queue.length > 0) {
-    const current = queue.shift();
+  while (head < queue.length) {
+    const current = queue[head++];
     if (!current) {
       continue;
     }
@@ -665,17 +765,99 @@ function readOpenCodeMcpOperationError(data: unknown, name: string): unknown {
   return entry.error ?? `OpenCode reported MCP server '${name}' failed`;
 }
 
+function isJsonOmittedValue(value: unknown): boolean {
+  return value === undefined || typeof value === "function" || typeof value === "symbol";
+}
+
+function nextJsonKeyIndex(obj: Record<string, unknown>, keys: string[], start: number): number {
+  let index = start;
+  while (index < keys.length && isJsonOmittedValue(obj[keys[index]])) {
+    index += 1;
+  }
+  return index;
+}
+
+function jsonArraysEqual(left: readonly unknown[], right: readonly unknown[]): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i += 1) {
+    const l = left[i];
+    const r = right[i];
+    // In JSON.stringify, undefined/function/symbol array elements serialize as null.
+    const lNull = l === null || isJsonOmittedValue(l);
+    const rNull = r === null || isJsonOmittedValue(r);
+    if (lNull || rNull) {
+      if (lNull !== rNull) return false;
+      continue;
+    }
+    if (!jsonValuesEqual(l, r)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function jsonObjectsEqual(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  let i = 0;
+  let j = 0;
+  while (true) {
+    i = nextJsonKeyIndex(left, leftKeys, i);
+    j = nextJsonKeyIndex(right, rightKeys, j);
+    if (i === leftKeys.length || j === rightKeys.length) {
+      return i === leftKeys.length && j === rightKeys.length;
+    }
+    const key = leftKeys[i];
+    if (key !== rightKeys[j] || !jsonValuesEqual(left[key], right[key])) {
+      return false;
+    }
+    i += 1;
+    j += 1;
+  }
+}
+
+function isJsonNullValue(value: unknown): boolean {
+  return value === null || (typeof value === "number" && !Number.isFinite(value));
+}
+
+function jsonValuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) {
+    return true;
+  }
+  if (isJsonNullValue(left) || isJsonNullValue(right)) {
+    return isJsonNullValue(left) && isJsonNullValue(right);
+  }
+  if (
+    (typeof left === "object" && typeof (left as { toJSON?: unknown }).toJSON === "function") ||
+    (typeof right === "object" && typeof (right as { toJSON?: unknown }).toJSON === "function")
+  ) {
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+  if (typeof left !== "object" || typeof right !== "object") {
+    return typeof left === "number" && typeof right === "number" && left === 0 && right === 0;
+  }
+  const leftIsArray = Array.isArray(left);
+  if (leftIsArray !== Array.isArray(right)) {
+    return false;
+  }
+  return leftIsArray
+    ? jsonArraysEqual(left, right as readonly unknown[])
+    : jsonObjectsEqual(left as Record<string, unknown>, right as Record<string, unknown>);
+}
+
 function matchesHydratedFingerprint(
-  fingerprints: Map<string, string> | undefined,
+  fingerprints: Map<string, unknown> | undefined,
   id: string,
   value: unknown,
 ): boolean {
-  const hydratedFingerprint = fingerprints?.get(id);
-  if (!hydratedFingerprint) {
+  if (!fingerprints?.has(id)) {
     return false;
   }
-  fingerprints?.delete(id);
-  return hydratedFingerprint === JSON.stringify(value);
+  const hydratedValue = fingerprints.get(id);
+  fingerprints.delete(id);
+  return jsonValuesEqual(hydratedValue, value);
 }
 
 // `null` = no explicit mode. The `agent` field is then omitted from OpenCode
@@ -1108,17 +1290,15 @@ async function collectOpenCodeImportableSessionsFromSdk(
     throw new Error(`Failed to list OpenCode sessions: ${JSON.stringify(response.error)}`);
   }
 
-  return selectOpenCodeSessionsForWorkspace(response.data ?? [], options?.cwd)
-    .sort((left, right) => getOpenCodeSessionTimestamp(right) - getOpenCodeSessionTimestamp(left))
-    .slice(0, limit)
-    .map((session) => ({
-      providerHandleId: session.id,
-      cwd: session.directory,
-      title: normalizeOpenCodeSessionTitle(session.title),
-      firstPromptPreview: null,
-      lastPromptPreview: null,
-      lastActivityAt: new Date(getOpenCodeSessionTimestamp(session)),
-    }));
+  const workspaceSessions = selectOpenCodeSessionsForWorkspace(response.data ?? [], options?.cwd);
+  return selectTopOpenCodeSessions(workspaceSessions, limit).map((session) => ({
+    providerHandleId: session.id,
+    cwd: session.directory,
+    title: normalizeOpenCodeSessionTitle(session.title),
+    firstPromptPreview: null,
+    lastPromptPreview: null,
+    lastActivityAt: new Date(getOpenCodeSessionTimestamp(session)),
+  }));
 }
 
 function selectOpenCodeSessionsForWorkspace(
@@ -1145,8 +1325,167 @@ function normalizeOpenCodeSessionTitle(title: string | null | undefined): string
   return normalized ? normalized : null;
 }
 
-function getOpenCodeSessionTimestamp(session: OpenCodePersistedSession): number {
+export interface OpenCodeSessionTimestampSource {
+  time?: { updated?: number; created?: number } | undefined;
+}
+
+export function getOpenCodeSessionTimestamp(session: OpenCodeSessionTimestampSource): number {
   return session.time?.updated ?? session.time?.created ?? 0;
+}
+
+function sortOpenCodeSessionsFallback<TSession extends OpenCodeSessionTimestampSource>(
+  sessions: readonly TSession[],
+  limit?: number,
+): TSession[] {
+  const sorted = sessions
+    .slice()
+    .sort((left, right) => getOpenCodeSessionTimestamp(right) - getOpenCodeSessionTimestamp(left));
+  return limit === undefined ? sorted : sorted.slice(0, limit);
+}
+
+function siftDownOpenCodeSessionHeap(
+  heapTimes: Float64Array,
+  heapIndices: Uint32Array,
+  size: number,
+  startPos: number,
+  time: number,
+  index: number,
+): void {
+  let pos = startPos;
+  const half = size >>> 1;
+  while (pos < half) {
+    let child = (pos << 1) + 1;
+    let childTime = heapTimes[child]!;
+    let childIndex = heapIndices[child]!;
+    const right = child + 1;
+    if (right < size) {
+      const rightTime = heapTimes[right]!;
+      const rightIndex = heapIndices[right]!;
+      if (rightTime < childTime || (rightTime === childTime && rightIndex > childIndex)) {
+        child = right;
+        childTime = rightTime;
+        childIndex = rightIndex;
+      }
+    }
+    if (time < childTime || (time === childTime && index > childIndex)) {
+      break;
+    }
+    heapTimes[pos] = childTime;
+    heapIndices[pos] = childIndex;
+    pos = child;
+  }
+  heapTimes[pos] = time;
+  heapIndices[pos] = index;
+}
+
+function selectTopOneOpenCodeSession<TSession extends OpenCodeSessionTimestampSource>(
+  sessions: readonly TSession[],
+): TSession[] {
+  let bestIndex = 0;
+  let bestTime = getOpenCodeSessionTimestamp(sessions[0]!);
+  if (Number.isNaN(bestTime)) {
+    return sortOpenCodeSessionsFallback(sessions, 1);
+  }
+  for (let i = 1; i < sessions.length; i += 1) {
+    const time = getOpenCodeSessionTimestamp(sessions[i]!);
+    if (time <= bestTime) continue;
+    if (Number.isNaN(time)) {
+      return sortOpenCodeSessionsFallback(sessions, 1);
+    }
+    bestTime = time;
+    bestIndex = i;
+  }
+  return [sessions[bestIndex]!];
+}
+
+function selectTopKOpenCodeSessionsHeap<TSession extends OpenCodeSessionTimestampSource>(
+  sessions: readonly TSession[],
+  k: number,
+): TSession[] {
+  const heapTimes = new Float64Array(k);
+  const heapIndices = new Uint32Array(k);
+  for (let i = 0; i < k; i += 1) {
+    const time = getOpenCodeSessionTimestamp(sessions[i]!);
+    if (Number.isNaN(time)) {
+      return sortOpenCodeSessionsFallback(sessions, k);
+    }
+    heapTimes[i] = time;
+    heapIndices[i] = i;
+  }
+  for (let i = (k >>> 1) - 1; i >= 0; i -= 1) {
+    siftDownOpenCodeSessionHeap(heapTimes, heapIndices, k, i, heapTimes[i]!, heapIndices[i]!);
+  }
+  let rootTime = heapTimes[0]!;
+  for (let i = k; i < sessions.length; i += 1) {
+    const time = getOpenCodeSessionTimestamp(sessions[i]!);
+    if (time <= rootTime) continue;
+    if (Number.isNaN(time)) {
+      return sortOpenCodeSessionsFallback(sessions, k);
+    }
+    siftDownOpenCodeSessionHeap(heapTimes, heapIndices, k, 0, time, i);
+    rootTime = heapTimes[0]!;
+  }
+  const result: TSession[] = [];
+  for (let pos = k - 1; pos > 0; pos -= 1) {
+    result.push(sessions[heapIndices[0]!]!);
+    siftDownOpenCodeSessionHeap(heapTimes, heapIndices, pos, 0, heapTimes[pos]!, heapIndices[pos]!);
+  }
+  result.push(sessions[heapIndices[0]!]!);
+  result.reverse();
+  return result;
+}
+
+function selectTopKOpenCodeSessionsFull<TSession extends OpenCodeSessionTimestampSource>(
+  sessions: readonly TSession[],
+  k: number,
+): TSession[] {
+  const len = sessions.length;
+  const times = new Float64Array(len);
+  const indices = new Uint32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const time = getOpenCodeSessionTimestamp(sessions[i]!);
+    if (Number.isNaN(time)) {
+      return sortOpenCodeSessionsFallback(sessions, k);
+    }
+    times[i] = time;
+    indices[i] = i;
+  }
+  indices.sort((left, right) => times[right]! - times[left]! || left - right);
+  const result: TSession[] = [];
+  for (let i = 0; i < k; i += 1) {
+    result.push(sessions[indices[i]!]!);
+  }
+  return result;
+}
+
+export function selectTopOpenCodeSessions<TSession extends OpenCodeSessionTimestampSource>(
+  sessions: readonly TSession[],
+  limit?: number,
+): TSession[] {
+  const len = sessions.length;
+  if (len === 0) {
+    return [];
+  }
+  let k: number;
+  if (limit === undefined) {
+    k = len;
+  } else {
+    const maxResults = Math.floor(limit);
+    if (!(maxResults > 0)) {
+      return [];
+    }
+    k = maxResults < len ? maxResults : len;
+  }
+  if (len === 1) {
+    return [sessions[0]!];
+  }
+  if (k === 1) {
+    return selectTopOneOpenCodeSession(sessions);
+  }
+  if (k < len && k <= len >>> 1) {
+    return selectTopKOpenCodeSessionsHeap(sessions, k);
+  }
+  return selectTopKOpenCodeSessionsFull(sessions, k);
 }
 
 function resolveOpenCodeReplayTimestamp(params: {
@@ -1417,6 +1756,7 @@ export const __openCodeInternals = {
   buildOpenCodeModelLookupKey,
   extractOpenCodeModelContextWindow,
   hasNormalizedOpenCodeUsage,
+  mapOpenCodeToolPart,
   mergeOpenCodeStepFinishUsage,
   parseOpenCodeModelLookupKey,
   resolveOpenCodeModelLookupKeyFromAssistantMessage,
@@ -2030,8 +2370,8 @@ export interface OpenCodeEventTranslationState {
   emittedStructuredMessageIds: Set<string>;
   compactionSummaryMessageIds: Set<string>;
   emittedCompactionPartIds: Set<string>;
-  hydratedMessageFingerprints?: Map<string, string>;
-  hydratedPartFingerprints?: Map<string, string>;
+  hydratedMessageFingerprints?: Map<string, unknown>;
+  hydratedPartFingerprints?: Map<string, unknown>;
   suppressAssistantMessagesUntilIdle?: { active: boolean };
   partTypes: Map<string, string>;
   subAgentsByCallId?: Map<string, OpenCodeSubAgentActivityState>;
@@ -4430,10 +4770,11 @@ class OpenCodeAgentSession implements AgentSession {
 
   private async discoverChildSessions(): Promise<OpenCodeChildSessionInfo[]> {
     const queue = [{ id: this.sessionId, directory: this.config.cwd }];
+    let head = 0;
     const visited = new Set<string>();
     const discovered: OpenCodeChildSessionInfo[] = [];
-    while (queue.length > 0 && visited.size < OPENCODE_CHILD_SESSION_HYDRATION_LIMIT) {
-      const parent = queue.shift();
+    while (head < queue.length && visited.size < OPENCODE_CHILD_SESSION_HYDRATION_LIMIT) {
+      const parent = queue[head++];
       if (!parent || visited.has(parent.id)) {
         continue;
       }
@@ -4447,7 +4788,7 @@ class OpenCodeAgentSession implements AgentSession {
       if (this.closed) return discovered;
       for (const child of children) {
         discovered.push(child);
-        if (visited.size + queue.length < OPENCODE_CHILD_SESSION_HYDRATION_LIMIT) {
+        if (visited.size + (queue.length - head) < OPENCODE_CHILD_SESSION_HYDRATION_LIMIT) {
           queue.push({ id: child.id, directory: child.directory ?? parent.directory });
         }
       }
@@ -4458,16 +4799,29 @@ class OpenCodeAgentSession implements AgentSession {
   private async readChildStatuses(
     children: OpenCodeChildSessionInfo[],
   ): Promise<Map<string, Record<string, unknown> | null>> {
+    const directories = [...new Set(children.map((child) => child.directory ?? this.config.cwd))];
+    const results: Array<Record<string, unknown> | null> = Array.from(
+      { length: directories.length },
+      () => null,
+    );
+    const concurrency = Math.min(12, directories.length);
+    let nextIndex = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIndex < directories.length) {
+          const index = nextIndex++;
+          const directory = directories[index]!;
+          const response = await this.client.session
+            .status({ directory }, { signal: this.recoveryAbortController.signal })
+            .catch(() => null);
+          const record = readOpenCodeRecord(response);
+          results[index] = record && !record.error ? readOpenCodeRecord(record.data) : null;
+        }
+      }),
+    );
     const statusesByDirectory = new Map<string, Record<string, unknown> | null>();
-    for (const directory of new Set(children.map((child) => child.directory ?? this.config.cwd))) {
-      const response = await this.client.session
-        .status({ directory }, { signal: this.recoveryAbortController.signal })
-        .catch(() => null);
-      const record = readOpenCodeRecord(response);
-      statusesByDirectory.set(
-        directory,
-        record && !record.error ? readOpenCodeRecord(record.data) : null,
-      );
+    for (let i = 0; i < directories.length; i += 1) {
+      statusesByDirectory.set(directories[i]!, results[i]!);
     }
     return statusesByDirectory;
   }
@@ -4578,10 +4932,10 @@ class OpenCodeAgentSession implements AgentSession {
     if (latestReplayedMessage) {
       translationState.hydratedMessageFingerprints?.set(
         latestReplayedMessage.info.id,
-        JSON.stringify(latestReplayedMessage.info),
+        latestReplayedMessage.info,
       );
       for (const part of latestReplayedMessage.parts) {
-        translationState.hydratedPartFingerprints?.set(part.id, JSON.stringify(part));
+        translationState.hydratedPartFingerprints?.set(part.id, part);
       }
     }
     this.emitHydratedChildPresentation(child, messages);
