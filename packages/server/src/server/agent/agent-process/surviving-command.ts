@@ -57,6 +57,8 @@ export interface SurvivingCommand {
   exited: Promise<CommandExit>;
   /** Forgets the command. It must have ended. */
   release(): Promise<void>;
+  /** Detaches this daemon's file descriptors for graceful handover without killing the command. */
+  detach(): void;
 }
 
 /** Starts a command whose files live in a directory of their own below `directory`. */
@@ -145,6 +147,10 @@ async function follow(input: {
     truncated: start > 0,
     exited,
     release: () => rm(files.directory, { recursive: true, force: true }),
+    detach: () => {
+      output.detach();
+      if ("unref" in process && typeof process.unref === "function") process.unref();
+    },
   };
 }
 

@@ -563,8 +563,9 @@ class HostedAcpAgent {
   async end(): Promise<void> {
     this.released.resolve();
     this.marks.clear();
+    if (this.options.host.isDetachedForHandover) return;
     const child = await this.child.catch(() => null);
-    if (!child) return;
+    if (!child || this.options.host.isDetachedForHandover) return;
     for (const signal of ["SIGTERM", "SIGKILL"] as const) {
       child.kill(signal);
       const gone = await Promise.race([

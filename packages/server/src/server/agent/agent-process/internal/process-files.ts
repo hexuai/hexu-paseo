@@ -78,6 +78,8 @@ export class ProcessFiles {
   private releasedTo = 0;
   private stateQueued = false;
   private stateHeld = false;
+  private retiredMarked = false;
+  private frozen = false;
   private removed = false;
   private writes: Promise<void> = Promise.resolve();
 
@@ -231,8 +233,27 @@ export class ProcessFiles {
     await rm(this.undelivered, { force: true });
   }
 
+  /** Whether this process is active and eligible to be handed over to the next daemon. */
+  isHandoverEligible(): boolean {
+    return !this.removed && !this.frozen && !this.retiredMarked && !this.state_.settled;
+  }
+
+  /**
+   * Freezes the on-disk state for graceful daemon handover after pending writes have been flushed.
+   * Subsequent teardown operations cannot retire, advance, or delete the directory.
+   */
+  async freezeForHandover(): Promise<void> {
+    await this.saved();
+    this.frozen = true;
+    const handle = this.stateHandle;
+    this.stateHandle = null;
+    await handle?.close().catch(() => undefined);
+  }
+
   /** The process must end; a daemon that finds it still running finishes the job. */
   retire(): void {
+    if (this.frozen || this.removed) return;
+    this.retiredMarked = true;
     this.write(() => writeFile(this.retiredPath, "", { mode: PRIVATE_FILE_MODE }));
   }
 
@@ -251,6 +272,7 @@ export class ProcessFiles {
   }
 
   async remove(): Promise<void> {
+    if (this.frozen) return;
     if (!this.removed) {
       this.write(async () => {
         await this.stateHandle?.close();
@@ -262,7 +284,7 @@ export class ProcessFiles {
   }
 
   private write(operation: () => Promise<void>): void {
-    if (this.removed) return;
+    if (this.removed || this.frozen) return;
     this.writes = this.writes.then(operation).catch(this.onWriteFailed);
   }
 }

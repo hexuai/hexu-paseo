@@ -70,8 +70,11 @@ const daemon = await createTestPaseoDaemon({
   },
 });
 process.send({ port: daemon.port, paseoHome: daemon.paseoHome });
-process.on("message", () => {
-  void daemon.close().then(
+process.on("message", (message) => {
+  const stopOptions =
+    message === "handover" ? { keepTerminals: true, keepAgents: true } : undefined;
+  const close = stopOptions ? daemon.daemon.stop(stopOptions) : daemon.close();
+  void close.then(
     () => process.exit(0),
     () => process.exit(1),
   );

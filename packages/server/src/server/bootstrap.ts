@@ -408,6 +408,7 @@ export type DaemonLifecycleIntent =
       requestId: string;
       reason: string;
       keepTerminals: boolean;
+      keepAgents: boolean;
     }
   | {
       type: "restart";
@@ -415,11 +416,13 @@ export type DaemonLifecycleIntent =
       requestId: string;
       reason: string;
       keepTerminals: boolean;
+      keepAgents: boolean;
     }
   | {
       type: "fatal";
       reason: string;
       keepTerminals: false;
+      keepAgents: false;
     };
 
 export interface PaseoDaemonConfig {
@@ -519,8 +522,11 @@ export interface PaseoDaemon {
   scriptRuntimeStore: WorkspaceScriptRuntimeStore;
   browserToolsBroker: BrowserToolsBroker;
   start(): Promise<void>;
-  /** Stops the daemon. Terminals keep running for the next daemon only with keepTerminals. */
-  stop(options?: { keepTerminals?: boolean }): Promise<void>;
+  /**
+   * Stops the daemon. Terminals keep running for the next daemon only with keepTerminals, and
+   * active hosted agents keep running for takeover only with keepAgents.
+   */
+  stop(options?: { keepTerminals?: boolean; keepAgents?: boolean }): Promise<void>;
   getListenTarget(): ListenTarget | null;
   getOwnerEndpoint(): string | undefined;
   getServerId(): string;
@@ -906,10 +912,11 @@ async function assemblePaseoDaemon({
           type: "fatal",
           reason: message,
           keepTerminals: false,
+          keepAgents: false,
         });
         return;
       }
-      void stop({ keepTerminals: false }).catch((stopError) => {
+      void stop({ keepTerminals: false, keepAgents: false }).catch((stopError) => {
         logger.error({ err: stopError }, "Failed to stop daemon after required plugin failure");
       });
     },
@@ -2893,12 +2900,13 @@ async function assemblePaseoDaemon({
     }
   };
 
-  const stop = async (options?: { keepTerminals?: boolean }) => {
+  const stop = async (options?: { keepTerminals?: boolean; keepAgents?: boolean }) => {
     stopping = true;
     try {
       // First, so nothing below starts another resume or releases messages waiting for one.
       restartRecovery.close();
       const keepTerminals = options?.keepTerminals === true;
+      const keepAgents = options?.keepAgents === true && process.platform !== "win32";
       let terminalShutdownError: unknown = null;
       agentMcpTokens.clear();
       // Stop tracking plugin provider registrations before anything tears plugins
@@ -2936,6 +2944,23 @@ async function assemblePaseoDaemon({
       );
       agentManager.prepareForShutdown();
       await restartRecovery.captureRunningAgents();
+      let preservedServerPids: Set<number> | undefined;
+      if (keepAgents) {
+        const preservedAgentIds = agentProcesses.handoverEligibleAgentIds();
+        if (preservedAgentIds.size > 0) {
+          preservedServerPids = agentProcesses.preservedServerPids(preservedAgentIds);
+          await agentManager.detachAgentsForHandover(preservedAgentIds);
+          await agentStorage.flush().catch(() => undefined);
+          await agentProcesses.detachForHandover(preservedAgentIds);
+          logger.info(
+            {
+              preservedAgents: preservedAgentIds.size,
+              preservedServers: preservedServerPids.size,
+            },
+            "Active agents left running for the next daemon",
+          );
+        }
+      }
       await closeAllAgents(logger, agentManager);
       await withTimeout({
         promise: pluginRuntime.drainEvents(),
@@ -2952,7 +2977,11 @@ async function assemblePaseoDaemon({
         logger.warn({ err: error }, "Agent shutdown tasks did not finish before provider shutdown");
       });
       await agentStorage.flush().catch(() => undefined);
-      await agentProviderRuntime.shutdown();
+      await agentProviderRuntime.shutdown(
+        preservedServerPids && preservedServerPids.size > 0
+          ? { keepServerPids: preservedServerPids }
+          : undefined,
+      );
       if (shutdownFlushTimedOut) {
         await withTimeout({
           promise: agentManager.flushForShutdown(),

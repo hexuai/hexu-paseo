@@ -54,6 +54,7 @@ export interface DaemonSessionHost {
     requestId: string;
     reason: string;
     keepTerminals: boolean;
+    keepAgents: boolean;
   }): void;
 }
 

@@ -950,6 +950,21 @@ export class OpenCodeV2Session implements AgentSession {
     return !this.turns.id && !this.dirty;
   }
 
+  detachForHandover(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.abort.abort();
+    this.turns.close();
+    this.children.close();
+    this.streamAbort.abort();
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.background.disconnect();
+    this.unbind?.();
+    this.toolCallTurnIds.clear();
+    this.messageTurnIds.clear();
+    this.listeners.clear();
+  }
+
   async close() {
     if (this.closed) return;
     this.closed = true;

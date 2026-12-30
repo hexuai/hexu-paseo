@@ -53,6 +53,7 @@ export class SurvivingChildProcess extends EventEmitter {
   private child: ChildProcess | null = null;
   private exitPoll: ReturnType<typeof setInterval> | null = null;
   private settled = false;
+  private detached = false;
   private openOutputs = 2;
 
   constructor(private readonly options: SurvivingChildProcessOptions) {
@@ -99,8 +100,24 @@ export class SurvivingChildProcess extends EventEmitter {
     this.options.signal?.addEventListener("abort", this.onAbort, { once: true });
   }
 
+  /**
+   * Detaches this daemon from the surviving child for graceful handover. Stops polling, closes
+   * daemon-side file descriptors silently, unrefs the child, and turns future kills into no-ops.
+   */
+  detach(): void {
+    if (this.detached) return;
+    this.detached = true;
+    if (this.exitPoll) clearInterval(this.exitPoll);
+    this.exitPoll = null;
+    this.options.signal?.removeEventListener("abort", this.onAbort);
+    this.child?.unref();
+    this.stdin.detach();
+    this.stdout.detach();
+    this.stderr.detach();
+  }
+
   kill(signal: NodeJS.Signals | number = "SIGTERM"): boolean {
-    if (daemonExiting || this.settled || this.pid === undefined) return false;
+    if (daemonExiting || this.detached || this.settled || this.pid === undefined) return false;
     if (signal !== 0) {
       this.options.onKill();
       this.killed = true;
@@ -158,13 +175,14 @@ export class SurvivingChildProcess extends EventEmitter {
   }
 
   private exit(): void {
-    if (this.settled) return;
+    if (this.detached || this.settled) return;
     this.settled = true;
     this.emit("exit", this.exitCode, this.signalCode);
     this.settle();
   }
 
   private settle(): void {
+    if (this.detached) return;
     this.settled = true;
     if (this.exitPoll) clearInterval(this.exitPoll);
     this.exitPoll = null;

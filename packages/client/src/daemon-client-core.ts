@@ -1335,6 +1335,9 @@ export interface ShutdownServerOptions {
   // Leave terminals running for the next daemon. Only daemons advertising
   // `features.terminalsSurviveRestart` honor it; check before sending.
   keepTerminals?: boolean;
+  // Leave active agent processes running for the next daemon. Only daemons advertising
+  // `features.agentsSurviveRestart` honor it; check before sending.
+  keepAgents?: boolean;
 }
 export interface DaemonStatusOptions {
   includeProviders?: boolean;
@@ -2173,6 +2176,33 @@ export function requireTerminalKeepCapability(
   if (client.hostFeatures()?.terminalsSurviveRestart !== true) {
     const version = client.getLastServerInfoMessage()?.version ?? null;
     throw new TerminalKeepUnsupportedError(target, version);
+  }
+}
+
+export class AgentKeepUnsupportedError extends Error {
+  readonly code = "AGENTS_KEEP_UNSUPPORTED";
+  readonly version: string | null;
+  constructor(target: string, version: string | null) {
+    super(
+      `The daemon at ${target}${version ? ` (v${version})` : ""} closes running agents when it stops. Update it first, or run \`paseo daemon stop\` to stop it and end them.`,
+    );
+    this.name = "AgentKeepUnsupportedError";
+    this.version = version;
+  }
+}
+
+/**
+ * Gate for an explicit "keep agents" stop. Older daemons drop `keepAgents` and close running
+ * agents anyway, so read the capability on the connection that will carry the shutdown and refuse
+ * before sending it.
+ */
+export function requireAgentKeepCapability(
+  client: Pick<DaemonClientCore, "hostFeatures" | "getLastServerInfoMessage">,
+  target: string,
+): void {
+  if (client.hostFeatures()?.agentsSurviveRestart !== true) {
+    const version = client.getLastServerInfoMessage()?.version ?? null;
+    throw new AgentKeepUnsupportedError(target, version);
   }
 }
 
@@ -6239,7 +6269,7 @@ export class DaemonClientCore {
   async restartServer(
     reason?: string,
     requestId?: string,
-    options?: { timeout?: number; killTerminals?: boolean },
+    options?: { timeout?: number; killTerminals?: boolean; killAgents?: boolean },
   ): Promise<RestartRequestedStatusPayload> {
     const resolvedRequestId = this.createRequestId(requestId);
     const message = this.codec.parseInbound({
@@ -6247,6 +6277,7 @@ export class DaemonClientCore {
       ...(reason && reason.trim().length > 0 ? { reason } : {}),
       requestId: resolvedRequestId,
       ...(options?.killTerminals ? { killTerminals: true } : {}),
+      ...(options?.killAgents ? { killAgents: true } : {}),
     });
     return this.sendRequest({
       requestId: resolvedRequestId,
@@ -6275,6 +6306,7 @@ export class DaemonClientCore {
       type: "shutdown_server_request",
       requestId: resolvedRequestId,
       ...(options?.keepTerminals ? { keepTerminals: true } : {}),
+      ...(options?.keepAgents ? { keepAgents: true } : {}),
     });
     return this.sendRequest({
       requestId: resolvedRequestId,

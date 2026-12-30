@@ -189,4 +189,35 @@ describe("supervisor terminal cleanup", () => {
       "cleanup",
     ]);
   });
+
+  test("a keep-agents stop skips both terminal and agent cleanup on exit", async () => {
+    const result = await runSupervisorWith(
+      scriptedWorker(
+        `process.send({ type: "paseo:shutdown", reason: "test", keepTerminals: true, keepAgents: true });`,
+      ),
+    );
+    expect(result.code, result.output).toBe(0);
+    expect(result.events).toEqual([{ started: 1 }, { graceful: 1, keepTerminals: true }]);
+    expect(result.agentCleanups).toBe(0);
+  });
+
+  test("a restart keeps agents by default and cleans them up when keepAgents is false", async () => {
+    const kept = await runSupervisorWith(
+      scriptedWorker(
+        `process.send({ type: "paseo:restart", reason: "test", keepTerminals: true, keepAgents: true });`,
+        `process.send({ type: "paseo:shutdown", reason: "test", keepTerminals: true, keepAgents: true });`,
+      ),
+    );
+    expect(kept.code, kept.output).toBe(0);
+    expect(kept.agentCleanups).toBe(0);
+
+    const killed = await runSupervisorWith(
+      scriptedWorker(
+        `process.send({ type: "paseo:restart", reason: "test", keepTerminals: true, keepAgents: false });`,
+        `process.send({ type: "paseo:shutdown", reason: "test", keepTerminals: true, keepAgents: true });`,
+      ),
+    );
+    expect(killed.code, killed.output).toBe(0);
+    expect(killed.agentCleanups).toBe(1);
+  });
 });

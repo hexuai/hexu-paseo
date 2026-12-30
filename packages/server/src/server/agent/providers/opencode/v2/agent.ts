@@ -91,8 +91,8 @@ export class OpenCodeV2AgentClient implements AgentClient {
   async isAvailable() {
     return true;
   }
-  async shutdown() {
-    await this.runtime.shutdown();
+  async shutdown(options?: { keepServerPids?: ReadonlySet<number> }) {
+    await this.runtime.shutdown(options);
   }
   async fetchCatalog(options: FetchCatalogOptions, context?: ProviderRefreshContext) {
     const connection = await this.runtime.acquire({
