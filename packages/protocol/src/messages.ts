@@ -379,6 +379,28 @@ const WorktreesRootSchema = z
   .min(1)
   .refine((root) => !root.includes("\0"));
 
+export const MutableWorkspaceSandboxConfigSchema = z
+  .object({
+    mode: z.enum(["none", "auto", "cgroup", "systemd", "job", "process-group"]),
+    activeBackend: z.enum(["none", "cgroup", "systemd", "job", "process-group"]).optional(),
+    enforcesResourceLimits: z.boolean().optional(),
+    memory: z.string().nullable().optional(),
+    swap: z.string().nullable().optional(),
+    cpu: z.string().nullable().optional(),
+    tasks: z.number().int().min(16).nullable().optional(),
+  })
+  .passthrough();
+
+export const MutableWorkspaceSandboxConfigPatchSchema = z
+  .object({
+    mode: z.enum(["none", "auto", "cgroup", "systemd", "job", "process-group"]).optional(),
+    memory: z.string().nullable().optional(),
+    swap: z.string().nullable().optional(),
+    cpu: z.string().nullable().optional(),
+    tasks: z.number().int().min(16).nullable().optional(),
+  })
+  .passthrough();
+
 export const MutableDaemonConfigSchema = z
   .object({
     // COMPAT(relayConfig): added in v0.2.6, remove after 2027-01-31 when old daemons are unsupported.
@@ -429,6 +451,9 @@ export const MutableDaemonConfigSchema = z
     appendSystemPrompt: z.string().default(""),
     // COMPAT(defaultSystemPrompt): added in v0.23.0, optional while older daemons omit it.
     defaultSystemPrompt: z.boolean().optional(),
+    agentShell: z.string().nullable().optional(),
+    defaultAgentShell: z.string().nullable().optional(),
+    availableAgentShells: z.array(z.string()).optional(),
     terminalProfiles: z.array(TerminalProfileSchema).optional(),
     agentProfiles: z.array(AgentProfileSchema).optional(),
     skills: z.object({ selection: AgentSkillSelectionSchema.optional() }).optional(),
@@ -436,6 +461,8 @@ export const MutableDaemonConfigSchema = z
     plugins: z.record(PluginIdSchema, PluginSourceSchema).optional(),
     // COMPAT(speechSettings): added in v0.12.0, optional because older daemons omit it.
     features: SpeechSettingsSchema.optional(),
+    // COMPAT(workspaceSandbox): optional because older daemons omit it.
+    workspaceSandbox: MutableWorkspaceSandboxConfigSchema.optional(),
     envOverrides: z.record(z.string(), z.string()).optional(),
   })
   .passthrough();
@@ -468,11 +495,13 @@ export const MutableDaemonConfigPatchSchema = z
     resumePrompt: z.string().optional(),
     appendSystemPrompt: z.string().optional(),
     defaultSystemPrompt: z.boolean().optional(),
+    agentShell: z.string().nullable().optional(),
     terminalProfiles: z.array(TerminalProfileSchema).optional(),
     agentProfiles: z.array(AgentProfileSchema).optional(),
     pluginsEnabled: z.boolean().optional(),
     plugins: z.record(PluginIdSchema, PluginSourceSchema).optional(),
     features: SpeechSettingsPatchSchema.optional(),
+    workspaceSandbox: MutableWorkspaceSandboxConfigPatchSchema.optional(),
   })
   .partial()
   .passthrough();
@@ -1917,6 +1946,83 @@ export const DaemonGetStatusRequestSchema = z.object({
 export const DaemonGetPairingOfferRequestSchema = z.object({
   type: z.literal("daemon.get_pairing_offer.request"),
   requestId: z.string(),
+});
+
+export const LanDiscoveredPeerSchema = z.object({
+  discoveryId: z.string(),
+  label: z.string(),
+  machineKind: z.string().nullable().optional(),
+  version: z.string().nullable().optional(),
+  keyFingerprint: z.string(),
+  address: z.string(),
+  pairingPort: z.number().int().min(1).max(65535),
+  relayEnabled: z.boolean(),
+  lastSeenAt: z.string(),
+  pairedHostId: z.string().nullable().optional(),
+});
+
+export const LanPairingIncomingSchema = z.object({
+  pairingId: z.string(),
+  requesterLabel: z.string(),
+  requesterAddress: z.string(),
+  requesterFingerprint: z.string(),
+  pin: z.string(),
+  expiresAt: z.string(),
+  includeRelay: z.boolean(),
+});
+
+export const LanPairingOutcomeSchema = z.enum([
+  "paired",
+  "denied",
+  "expired",
+  "failed",
+  "cancelled",
+]);
+
+export const LanPairingResultSchema = z.object({
+  serverId: z.string(),
+  label: z.string(),
+  keyFingerprint: z.string(),
+  directUrl: z.string(),
+  relayUrl: z.string().nullable().optional(),
+  relayError: z.string().nullable().optional(),
+  registrationId: z.string().nullable().optional(),
+});
+
+export const LanDiscoveryListRequestSchema = z.object({
+  type: z.literal("lan.discovery.list.request"),
+  requestId: z.string(),
+  observe: z.boolean().optional(),
+  probe: z.boolean().optional(),
+});
+
+export const LanPairingPendingListRequestSchema = z.object({
+  type: z.literal("lan.pairing.pending.list.request"),
+  requestId: z.string(),
+  observe: z.boolean().optional(),
+});
+
+export const LanPairingStartRequestSchema = z.object({
+  type: z.literal("lan.pairing.start.request"),
+  requestId: z.string(),
+  discoveryId: z.string().min(1).max(128),
+  includeRelay: z.boolean().optional(),
+});
+
+export const LanPairingSubmitPinRequestSchema = z.object({
+  type: z.literal("lan.pairing.submit_pin.request"),
+  requestId: z.string(),
+  pairingId: z.string().min(1).max(128),
+  pin: z.string().min(4).max(32),
+  includeRelay: z.boolean().optional(),
+  clientDevicePublicKeyB64: z.string().min(1).max(128).optional(),
+  clientLabel: z.string().min(1).max(128).optional(),
+});
+
+export const LanPairingCancelRequestSchema = z.object({
+  type: z.literal("lan.pairing.cancel.request"),
+  requestId: z.string(),
+  pairingId: z.string().min(1).max(128),
 });
 
 export const DaemonConfigReloadRequestSchema = z.object({
@@ -4465,6 +4571,11 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   DaemonTailscaleSetRequestSchema,
   DaemonRelaySetRequestSchema,
   DaemonGetPairingOfferRequestSchema,
+  LanDiscoveryListRequestSchema,
+  LanPairingPendingListRequestSchema,
+  LanPairingStartRequestSchema,
+  LanPairingSubmitPinRequestSchema,
+  LanPairingCancelRequestSchema,
   DaemonConfigReloadRequestSchema,
   DaemonAuthPasswordSetRequestSchema,
   HubManagementDaemonConnectRequestSchema,
@@ -4945,6 +5056,7 @@ export const ServerInfoStatusPayloadSchema = z
         relayConfig: z.boolean().optional(),
         // COMPAT(relayControls): added in v0.23.0, remove gate after 2027-06-27.
         relayControls: z.boolean().optional(),
+        lanPairing: z.boolean().optional(),
         // COMPAT(pushTokenRevocation): added in v0.3.2, remove gate after 2027-02-10.
         pushTokenRevocation: z.boolean().optional(),
         // COMPAT(pushNotificationPreferences): added in v0.18.0, remove gate after 2027-06-01.
@@ -4977,6 +5089,7 @@ export const ServerInfoStatusPayloadSchema = z
         pluginTimelineItems: z.boolean().optional(),
         // COMPAT(pluginSubscriptions): added in v0.15.0, remove gate after 2027-05-02.
         pluginSubscriptions: z.boolean().optional(),
+        workspaceBoard: z.boolean().optional(),
         // COMPAT(pluginNotifications): added in v0.18.0, remove gate after 2027-06-01.
         pluginNotifications: z.boolean().optional(),
         // COMPAT(tunnelProviders): added in v0.18.0, remove gate after 2027-06-01.
@@ -5191,6 +5304,7 @@ export const ServerInfoStatusPayloadSchema = z
         agentConfigApply: z.boolean().optional(),
         // COMPAT(defaultSystemPrompt): added in v0.23.0, remove gate after 2027-06-28.
         defaultSystemPrompt: z.boolean().optional(),
+        agentShellSetting: z.boolean().optional(),
         // COMPAT(networkTunnel): added in v0.17.6, remove gate after 2027-05-26.
         networkTunnel: z.boolean().optional(),
         // COMPAT(routedNetworkTunnel): added in v0.18.3, remove gate after 2027-06-01.
@@ -6877,6 +6991,91 @@ export const DaemonGetPairingOfferResponseSchema = z.object({
     .passthrough(),
 });
 
+export const LanDiscoveryListResponseSchema = z.object({
+  type: z.literal("lan.discovery.list.response"),
+  payload: z
+    .object({
+      requestId: z.string(),
+      subscriptionId: z.string().optional(),
+      peers: z.array(LanDiscoveredPeerSchema),
+      enabled: z.boolean(),
+      pairingPort: z.number().int().nullable().optional(),
+      selfFingerprint: z.string(),
+    })
+    .passthrough(),
+});
+
+export const LanDiscoveryChangedSchema = z.object({
+  type: z.literal("lan.discovery.changed"),
+  payload: z.object({
+    subscriptionId: z.string(),
+    peers: z.array(LanDiscoveredPeerSchema),
+  }),
+});
+
+export const LanPairingPendingListResponseSchema = z.object({
+  type: z.literal("lan.pairing.pending.list.response"),
+  payload: z
+    .object({
+      requestId: z.string(),
+      subscriptionId: z.string().optional(),
+      requests: z.array(LanPairingIncomingSchema),
+    })
+    .passthrough(),
+});
+
+export const LanPairingIncomingEventSchema = z.object({
+  type: z.literal("lan.pairing.incoming"),
+  payload: z.object({
+    subscriptionId: z.string(),
+    request: LanPairingIncomingSchema,
+  }),
+});
+
+export const LanPairingResolvedEventSchema = z.object({
+  type: z.literal("lan.pairing.resolved"),
+  payload: z.object({
+    subscriptionId: z.string(),
+    pairingId: z.string(),
+    outcome: LanPairingOutcomeSchema,
+    peerLabel: z.string().nullable().optional(),
+  }),
+});
+
+export const LanPairingStartResponseSchema = z.object({
+  type: z.literal("lan.pairing.start.response"),
+  payload: z
+    .object({
+      requestId: z.string(),
+      pairingId: z.string(),
+      peerLabel: z.string(),
+      peerAddress: z.string(),
+      peerFingerprint: z.string(),
+      expiresAt: z.string(),
+      relayAvailable: z.boolean(),
+    })
+    .passthrough(),
+});
+
+export const LanPairingSubmitPinResponseSchema = z.object({
+  type: z.literal("lan.pairing.submit_pin.response"),
+  payload: z
+    .object({
+      requestId: z.string(),
+      paired: LanPairingResultSchema,
+    })
+    .passthrough(),
+});
+
+export const LanPairingCancelResponseSchema = z.object({
+  type: z.literal("lan.pairing.cancel.response"),
+  payload: z
+    .object({
+      requestId: z.string(),
+    })
+    .passthrough(),
+});
+
 export const DaemonConfigReloadResponseSchema = z.object({
   type: z.literal("daemon.config.reload.response"),
   payload: z
@@ -6970,6 +7169,18 @@ export const ResourceNetIfaceSchema = z.object({
   txBps: z.number(),
 });
 
+export const ResourceWorkspaceCgroupSchema = z.object({
+  name: z.string(),
+  workspaceId: z.string().optional(),
+  memoryBytes: z.number(),
+  memoryMaxBytes: z.number().nullable(),
+  swapBytes: z.number(),
+  pidsCurrent: z.number().int(),
+  pidsMax: z.number().int().nullable(),
+  cpuUsageUsec: z.number(),
+  oomKills: z.number().int(),
+});
+
 export const ResourcesSnapshotResponseSchema = z.object({
   type: z.literal("resources.snapshot.response"),
   payload: z
@@ -7007,6 +7218,7 @@ export const ResourcesSnapshotResponseSchema = z.object({
       nvme: z.array(ResourceNvmeSchema),
       mounts: z.array(ResourceMountSchema),
       processes: z.array(ResourceProcessSchema),
+      workspaceCgroups: z.array(ResourceWorkspaceCgroupSchema).optional(),
     })
     .passthrough(),
 });
@@ -9388,6 +9600,14 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   DaemonTailscaleSetResponseSchema,
   DaemonRelaySetResponseSchema,
   DaemonGetPairingOfferResponseSchema,
+  LanDiscoveryListResponseSchema,
+  LanDiscoveryChangedSchema,
+  LanPairingPendingListResponseSchema,
+  LanPairingIncomingEventSchema,
+  LanPairingResolvedEventSchema,
+  LanPairingStartResponseSchema,
+  LanPairingSubmitPinResponseSchema,
+  LanPairingCancelResponseSchema,
   DaemonConfigReloadResponseSchema,
   DaemonAuthPasswordSetResponseSchema,
   HubManagementDaemonConnectResponseSchema,
@@ -9684,6 +9904,23 @@ export type ListProviderFeaturesResponseMessage = z.infer<
 export type ListAvailableProvidersResponse = z.infer<typeof ListAvailableProvidersResponseSchema>;
 export type DaemonGetStatusResponse = z.infer<typeof DaemonGetStatusResponseSchema>;
 export type DaemonGetPairingOfferResponse = z.infer<typeof DaemonGetPairingOfferResponseSchema>;
+export type LanDiscoveredPeer = z.infer<typeof LanDiscoveredPeerSchema>;
+export type LanPairingIncoming = z.infer<typeof LanPairingIncomingSchema>;
+export type LanPairingOutcome = z.infer<typeof LanPairingOutcomeSchema>;
+export type LanPairingResult = z.infer<typeof LanPairingResultSchema>;
+export type LanDiscoveryListRequest = z.infer<typeof LanDiscoveryListRequestSchema>;
+export type LanDiscoveryListResponse = z.infer<typeof LanDiscoveryListResponseSchema>;
+export type LanDiscoveryChanged = z.infer<typeof LanDiscoveryChangedSchema>;
+export type LanPairingPendingListRequest = z.infer<typeof LanPairingPendingListRequestSchema>;
+export type LanPairingPendingListResponse = z.infer<typeof LanPairingPendingListResponseSchema>;
+export type LanPairingIncomingEvent = z.infer<typeof LanPairingIncomingEventSchema>;
+export type LanPairingResolvedEvent = z.infer<typeof LanPairingResolvedEventSchema>;
+export type LanPairingStartRequest = z.infer<typeof LanPairingStartRequestSchema>;
+export type LanPairingStartResponse = z.infer<typeof LanPairingStartResponseSchema>;
+export type LanPairingSubmitPinRequest = z.infer<typeof LanPairingSubmitPinRequestSchema>;
+export type LanPairingSubmitPinResponse = z.infer<typeof LanPairingSubmitPinResponseSchema>;
+export type LanPairingCancelRequest = z.infer<typeof LanPairingCancelRequestSchema>;
+export type LanPairingCancelResponse = z.infer<typeof LanPairingCancelResponseSchema>;
 export type DaemonConfigReloadResponse = z.infer<typeof DaemonConfigReloadResponseSchema>;
 export type DaemonAuthPasswordSetRequest = z.infer<typeof DaemonAuthPasswordSetRequestSchema>;
 export type DaemonAuthPasswordSetResponse = z.infer<typeof DaemonAuthPasswordSetResponseSchema>;

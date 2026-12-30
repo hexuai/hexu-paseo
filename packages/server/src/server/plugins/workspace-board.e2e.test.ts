@@ -1,0 +1,127 @@
+import { expect, test } from "vitest";
+import type { AgentLaunchContext } from "../agent/agent-sdk-types.js";
+import { DaemonClient } from "../test-utils/daemon-client.js";
+import { createTestAgentClient } from "../test-utils/fake-agent-client.js";
+import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
+import { BuiltinPluginLoader, builtinPlugins } from "./builtin/index.js";
+
+test("workspace boards share a live feed with agents and wake only mentioned teammates", async () => {
+  expect(builtinPlugins).toContain("workspace-board");
+  const launches: AgentLaunchContext[] = [];
+  const prompts: string[] = [];
+  const daemon = await createTestPaseoDaemon({
+    pluginsEnabled: false,
+    daemonVersion: "0.23.0",
+    builtinPlugins: new BuiltinPluginLoader(undefined, ["workspace-board"]),
+    agentClients: {
+      codex: createTestAgentClient("codex", {
+        capabilities: { supportsNativePaseoTools: true },
+        onLaunch: ({ context }) => launches.push(context!),
+        onStartTurn: (prompt) => prompts.push(JSON.stringify(prompt)),
+      }),
+    },
+  });
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    appVersion: "0.23.0",
+  });
+  try {
+    await client.connect();
+    expect(client.getLastServerInfoMessage()?.features?.workspaceBoard).toBe(true);
+    await expect
+      .poll(
+        async () => (await client.getPluginLogs("workspace-board")).map(({ message }) => message),
+        { timeout: 10_000 },
+      )
+      .toContain("[paseo] Plugin ready");
+    const cwd = daemon.workDir;
+    const created = await client.createWorkspace({ source: { kind: "directory", path: cwd } });
+    const workspaceId = created.workspace!.id;
+    async function join(title: string, workspace: string) {
+      const { id } = await daemon.daemon.agentManager.createAgent(
+        { provider: "codex", cwd },
+        undefined,
+        { workspaceId: workspace, initialTitle: title },
+      );
+      const tools = launches.at(-1)!.paseoTools!;
+      return {
+        id,
+        call: (name: string, input: Record<string, unknown>) => tools.executeTool(name, input),
+      };
+    }
+
+    const lead = await join("Lead", workspaceId);
+    const worker = await join("Parser", workspaceId);
+    const other = await join("Outside", "wks_other");
+    const feed: unknown[] = [];
+    const subscription = client.observePluginRpc("workspace-board", "watch", { workspaceId });
+    subscription.subscribe({
+      snapshot() {},
+      update(message) {
+        if (message.type === "plugin.rpc.event") feed.push(message.payload.event);
+      },
+    });
+    await subscription.ready;
+    await expect
+      .poll(() => feed, { timeout: 10_000 })
+      .toMatchObject([
+        {
+          posts: [],
+          members: expect.arrayContaining([
+            { id: worker.id, name: "Parser", handle: "parser", status: "idle" },
+          ]),
+        },
+      ]);
+    const result = await lead.call("post_workspace_board", { text: "@parser Check the grammar" });
+    expect(result.content[0].text).toContain("Check the grammar");
+    expect(result.structuredContent).toMatchObject({
+      failed: [],
+      post: { recipients: [worker.id] },
+    });
+    await expect
+      .poll(() => prompts, { timeout: 8000 })
+      .toEqual([expect.stringContaining("Check the grammar")]);
+    await expect
+      .poll(() => feed, { timeout: 10_000 })
+      .toMatchObject([
+        { posts: [] },
+        { posts: [{ id: 1, agentId: lead.id, author: "Lead", recipients: [worker.id] }] },
+      ]);
+    const read = await worker.call("read_workspace_board", {});
+    expect(read.structuredContent).toMatchObject({
+      posts: [{ id: 1, text: "@parser Check the grammar" }],
+    });
+    const outside = await other.call("read_workspace_board", {});
+    expect(outside.structuredContent?.posts).toEqual([]);
+    expect((await lead.call("post_workspace_board", { text: `@${other.id} hello` })).isError).toBe(
+      true,
+    );
+    expect((await worker.call("post_workspace_board", { text: "  " })).isError).toBe(true);
+    await client.invokePluginRpc("workspace-board", "post", { workspaceId, text: "Ship it" });
+    const next = await lead.call("read_workspace_board", { after: 1 });
+    expect(next.structuredContent?.posts).toMatchObject([
+      { id: 2, agentId: null, text: "Ship it" },
+    ]);
+    expect(prompts).toHaveLength(1);
+    const first = await join("Fix 1", workspaceId);
+    const second = await join("Fix 2", workspaceId);
+    const group = await lead.call("post_workspace_board", {
+      text: "@fix @fix-1 @lead: Review #2.",
+    });
+    expect(group.structuredContent).toMatchObject({
+      failed: [],
+      post: { recipients: expect.arrayContaining([first.id, second.id]) },
+    });
+    await expect.poll(() => prompts, { timeout: 10_000 }).toHaveLength(3);
+    const broadcast = await lead.call("post_workspace_board", { text: "@all Check the results." });
+    expect(broadcast.structuredContent).toMatchObject({
+      failed: [],
+      post: { recipients: expect.arrayContaining([worker.id, first.id, second.id]) },
+    });
+    await expect.poll(() => prompts, { timeout: 10_000 }).toHaveLength(6);
+    await subscription.release();
+  } finally {
+    await client.close();
+    await daemon.close();
+  }
+}, 60_000);

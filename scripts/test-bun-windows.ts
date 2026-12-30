@@ -53,6 +53,7 @@ const env = {
   HOME: temporary,
   USERPROFILE: temporary,
   PASEO_HOME: home,
+  PASEO_LAN_DISCOVERY: "0",
   PATH: path.join(process.env.SystemRoot!, "System32"),
   NODE_ENV: "production",
 };

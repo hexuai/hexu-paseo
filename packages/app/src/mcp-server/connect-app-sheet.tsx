@@ -4,7 +4,12 @@ import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import type { McpServerStatus } from "@getpaseo/protocol/messages";
 import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
-import { SettingsCard, SettingsDetailRow } from "@/components/settings";
+import {
+  ListSettingsRows,
+  SettingsCard,
+  SettingsDetailRow,
+  SettingsSection,
+} from "@/components/settings";
 import { Alert as InlineAlert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ExternalLink } from "@/components/ui/external-link";
@@ -78,13 +83,49 @@ export function ConnectAppSheet({
           app={app}
         />
       ) : (
-        <SettingsCard>
-          {CONNECT_APPS.map((entry) => (
-            <AppRow key={entry.id} app={entry} name={appName(entry)} onChoose={setChosen} />
-          ))}
-        </SettingsCard>
+        <ListSettingsRows>
+          <ClientList status={status} signInSupported={signInSupported} onChoose={setChosen} />
+        </ListSettingsRows>
       )}
     </AdaptiveModalSheet>
+  );
+}
+
+function ClientList({
+  status,
+  signInSupported,
+  onChoose,
+}: {
+  status: McpServerStatus;
+  signInSupported: boolean;
+  onChoose(id: ConnectAppId): void;
+}) {
+  const { t } = useTranslation();
+  const appName = useAppName();
+  const cloud = connectGuide(status, { reach: "internet" }, signInSupported);
+  const row = (app: ConnectApp) => (
+    <AppRow key={app.id} app={app} name={appName(app)} onChoose={onChoose} />
+  );
+  if (cloud.kind === "ready") return <SettingsCard>{CONNECT_APPS.map(row)}</SettingsCard>;
+  if (cloud.kind === "no-url") {
+    return <InlineAlert size="sm" variant="warning" title={t("mcpServer.urls.none")} />;
+  }
+  const requirement = {
+    "needs-public": t("mcpServer.guides.requiresPublic"),
+    "needs-sign-in": t("mcpServer.guides.requiresSignIn"),
+    "needs-host-update": t("mcpServer.guides.requiresUpdate"),
+  }[cloud.kind];
+  return (
+    <>
+      <SettingsSection title={t("mcpServer.guides.ready")}>
+        <SettingsCard>{CONNECT_APPS.filter((app) => app.reach === "local").map(row)}</SettingsCard>
+      </SettingsSection>
+      <SettingsSection title={requirement} flush>
+        <SettingsCard>
+          {CONNECT_APPS.filter((app) => app.reach === "internet").map(row)}
+        </SettingsCard>
+      </SettingsSection>
+    </>
   );
 }
 

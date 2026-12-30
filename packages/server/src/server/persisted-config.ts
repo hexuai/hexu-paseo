@@ -27,6 +27,7 @@ import { TerminalProfileSchema } from "@getpaseo/protocol/terminal-profile";
 import { parseRelayEndpointInput } from "@getpaseo/protocol/relay-endpoints";
 import { DaemonPermissionSchema } from "@getpaseo/protocol/daemon-permissions";
 import { PaseoServicePortAllocationSchema } from "@getpaseo/protocol/paseo-config-schema";
+import { WorkspaceSandboxPersistedConfigSchema } from "./workspace-sandbox/config.js";
 
 const RelayEndpointSchema = z.string().superRefine((value, context) => {
   const parsed = parseRelayEndpointInput(value);
@@ -417,6 +418,17 @@ export const PersistedConfigSchema = z
           })
           .strict()
           .optional(),
+        lanPairing: z
+          .object({
+            enabled: z
+              .boolean()
+              .optional()
+              .describe(
+                "Announce this daemon on the local network and accept PIN pairing from it. Defaults to true. Read at daemon start.",
+              ),
+          })
+          .strict()
+          .optional(),
         // COMPAT(serviceProxyRemoved): added in v0.19.0, remove after 2027-06-01.
         // Parsed and ignored so existing config.json files do not fail strict validation on boot.
         serviceProxy: z
@@ -442,6 +454,9 @@ export const PersistedConfigSchema = z
         auth: DaemonAuthSchema.optional(),
         mcpServer: DaemonMcpServerConfigSchema.optional().describe(
           "MCP Server: Paseo's tools over HTTP at /mcp for clients outside Paseo.",
+        ),
+        workspaceSandbox: WorkspaceSandboxPersistedConfigSchema.optional().describe(
+          "Per-workspace process containment and optional resource ceilings (Linux cgroup v2 / systemd, Windows Job Objects, macOS best-effort process groups).",
         ),
       })
       .strict()
@@ -469,6 +484,12 @@ export const PersistedConfigSchema = z
         idleRuntimeCleanup: z.boolean().optional(),
         resumeOnStartup: z.boolean().optional(),
         resumePrompt: z.string().optional(),
+        shell: z
+          .string()
+          .optional()
+          .describe(
+            "Shell path (SHELL) used when starting agents. Omit to inherit the daemon shell.",
+          ),
         catalogRefreshTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
         metadataGeneration: AgentMetadataGenerationSchema.optional(),
         skills: z

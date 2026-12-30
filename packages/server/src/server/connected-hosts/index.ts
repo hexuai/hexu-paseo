@@ -24,6 +24,7 @@ import {
   type WSHelloMessage,
 } from "@getpaseo/protocol/messages";
 import { writePrivateFileAtomic } from "../private-files.js";
+import { isPairedLanConnection } from "../lan-discovery/network.js";
 import { webSocketProxyAgent } from "../network/proxy-environment.js";
 
 type ClientNodeModule = typeof import("@getpaseo/client/node");
@@ -303,10 +304,17 @@ export class ConnectedHosts {
     let attempts = resume?.failures ?? 0;
     let retry: ReturnType<typeof setTimeout> | undefined;
     const { platform: hostPlatform, osName: hostOsName } = resolveNodeHostOs(process.platform);
+    // Only a LAN-paired host knows this daemon's key. Other links keep a password or an offer.
+    const deviceKeyStore = isPairedLanConnection(row.connection)
+      ? clientNode.createFileDeviceKeyStore({
+          filePath: join(this.home, "host-link-keypair.json"),
+        })
+      : undefined;
     const client = clientNode.createHostClient(row.connection, {
       clientId: `host-link-${this.self.serverId}-${row.registrationId}`,
       connectTimeoutMs: 10000,
       transportFactory: transports,
+      ...(deviceKeyStore ? { deviceKeyStore } : {}),
       ...(this.self.version ? { appVersion: this.self.version } : {}),
       clientInfo: {
         name: this.self.label,

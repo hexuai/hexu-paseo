@@ -246,6 +246,7 @@ class PaseoWorktreeBacking implements WorkspaceBacking {
       | "assertWorkspaceAutomationAllowed"
       | "isCheckoutUntrusted"
       | "lifecycle"
+      | "workspaceSandbox"
     >,
   ) {
     this.path = resolve(descriptor.path);
@@ -277,12 +278,16 @@ class PaseoWorktreeBacking implements WorkspaceBacking {
           teardownCwd: teardownTarget.cwd,
           projectConfigStore: this.dependencies.projectConfigStore,
           repoRootPath: this.descriptor.mainRepoRoot ?? undefined,
-          prepareCommand: commandRunHook(this.dependencies.lifecycle, {
-            workspaceId: teardownTarget.workspaceId,
-            cwd: teardownTarget.cwd,
-            purpose: "teardown",
-            caller: options.caller,
-          }),
+          prepareCommand: commandRunHook(
+            this.dependencies.lifecycle,
+            {
+              workspaceId: teardownTarget.workspaceId,
+              cwd: teardownTarget.cwd,
+              purpose: "teardown",
+              caller: options.caller,
+            },
+            this.dependencies.workspaceSandbox,
+          ),
         });
       }
     } catch (error) {

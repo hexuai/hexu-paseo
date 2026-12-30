@@ -280,6 +280,7 @@ export async function startIsolatedHostDaemon(
           ? `http://localhost:${metroPort},${options.environment.PASEO_CORS_ORIGINS}`
           : `http://localhost:${metroPort}`,
         PASEO_RELAY_ENABLED: options.mutableRelay ? undefined : "0",
+        PASEO_LAN_DISCOVERY: "0",
         PASEO_NODE_ENV: "development",
         NODE_ENV: "development",
       },
