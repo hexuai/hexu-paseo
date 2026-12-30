@@ -17,6 +17,7 @@ import { toPluginTheme } from "../theme";
 import { resolvePluginPlatform } from "../platform";
 import { usePluginHostNavigation } from "../host-navigation";
 import { usePluginOpenScreen } from "../navigation";
+import { postReplyFallback } from "./post-reply";
 
 const pluginThemeMapping = (theme: Theme) => ({ theme: toPluginTheme(theme) });
 
@@ -79,6 +80,9 @@ function PluginTimelineItemBody({
   );
 
   if (!plugin || !renderer || !parsed) {
+    const fallback = postReplyFallback(item, agentId);
+    if (fallback === "empty") return null;
+    if (fallback) return <Text style={styles.unavailable}>{fallback.text}</Text>;
     return <TimelineItemUnavailable />;
   }
 
