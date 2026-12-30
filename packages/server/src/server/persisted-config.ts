@@ -125,6 +125,7 @@ export const SpeechSttConfigSchema = z.discriminatedUnion("provider", [
       provider: z.literal("local"),
       model: SpeechModelSchema,
       language: z.string().trim().min(1).optional(),
+      device: z.enum(["auto", "gpu", "cpu"]).optional(),
     })
     .strict(),
   z
