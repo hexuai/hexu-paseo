@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import type { Ajv } from "ajv";
 import { z } from "zod";
 import type { SessionMessageInfo } from "@opencode/client";
+import { createJsonSchemaCompiler } from "../../../json-schema-validator.js";
 
 export const STRUCTURED_OUTPUT_TOOL = "paseo_structured_output";
 const require = createRequire(import.meta.url);
@@ -35,10 +36,17 @@ export function structuredOutput(input: unknown) {
             continue;
           const result = part.state.metadata?.paseoStructuredOutput;
           if (result === undefined) continue;
-          if (!validate(result))
+          if (compiled && nativeSchemas) {
+            const errors = compiled.validate(result);
+            if (errors.length > 0)
+              throw new Error(
+                `Invalid OpenCode structured output: ${nativeSchemas.errorsText(errors)}`,
+              );
+          } else if (validate && schemas && !validate(result)) {
             throw new Error(
               `Invalid OpenCode structured output: ${schemas.errorsText(validate.errors)}`,
             );
+          }
           return;
         }
       }

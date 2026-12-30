@@ -1,3 +1,4 @@
+import { WorkspaceExplorerCache } from "./workspace-cache";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentFileExplorerState, ExplorerDirectory } from "@/stores/session-store";
 import {
@@ -12,7 +13,49 @@ import {
   invalidateExplorerDirectoryListings,
   loadExplorerDirectory,
   reloadExplorerDirectoryBatch,
+  updateExplorerWorkspaceEntry,
 } from "./directory-listings";
+
+describe("updateExplorerWorkspaceEntry", () => {
+  it("retains the host snapshot for an unchanged workspace and registers an uncached one", () => {
+    const empty = new WorkspaceExplorerCache();
+    const initialized = updateExplorerWorkspaceEntry(empty, "active", (state) => state);
+    expect(initialized).not.toBe(empty);
+    expect(initialized.get("active")?.currentPath).toBe(".");
+    expect(updateExplorerWorkspaceEntry(initialized, "active", (state) => state)).toBe(initialized);
+    const changed = updateExplorerWorkspaceEntry(initialized, "active", (state) => ({
+      ...state,
+      selectedEntryPath: "docs/index.md",
+    }));
+    expect(changed).not.toBe(initialized);
+    expect(changed.get("active")?.selectedEntryPath).toBe("docs/index.md");
+    expect(initialized.get("active")?.selectedEntryPath).toBeNull();
+  });
+
+  it("retains distinct entries that have the same workspace hash", () => {
+    // These strings collide under the cache's FNV-1a hash.
+    const first = updateExplorerWorkspaceEntry(
+      new WorkspaceExplorerCache(),
+      "costarring",
+      (state) => ({
+        ...state,
+        selectedEntryPath: "first",
+      }),
+    );
+    const both = updateExplorerWorkspaceEntry(first, "liquid", (state) => ({
+      ...state,
+      selectedEntryPath: "second",
+    }));
+    const updated = updateExplorerWorkspaceEntry(both, "costarring", (state) => ({
+      ...state,
+      selectedEntryPath: "updated",
+    }));
+    expect(first.get("liquid")).toBeUndefined();
+    expect(both.get("costarring")?.selectedEntryPath).toBe("first");
+    expect(updated.get("costarring")?.selectedEntryPath).toBe("updated");
+    expect(updated.get("liquid")).toBe(both.get("liquid"));
+  });
+});
 
 function directory(path: string, names: string[]): ExplorerDirectory {
   return {
@@ -37,12 +80,12 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function explorer() {
+function explorer(directories = new Map([[".", directory(".", ["docs"])]])) {
   const updates: AgentFileExplorerState[] = [];
   const onMissingDirectories = vi.fn();
   let state: AgentFileExplorerState = {
     listingGeneration: 0,
-    directories: new Map([[".", directory(".", ["docs"])]]),
+    directories,
     isLoading: false,
     lastError: null,
     pendingRequest: null,
@@ -194,6 +237,44 @@ describe("directory listings across Refresh", () => {
     }
   });
 
+  it("retains unchanged listing snapshots after a refresh and detects metadata edits", async () => {
+    const root = directory(".", ["index.ts"]);
+    const docs = directory("docs", ["README.md"]);
+    const directories = new Map([
+      [".", root],
+      ["docs", docs],
+    ]);
+    const model = explorer(directories);
+
+    await model.load(".", Promise.resolve(structuredClone(root)));
+    const afterRoot = model.state().directories;
+    expect(afterRoot.get(".")?.entries).toBe(root.entries);
+    await model.reload(["docs"], async () => structuredClone(docs));
+    expect(model.state().directories).toBe(afterRoot);
+
+    const changed: ExplorerDirectory = {
+      ...structuredClone(docs),
+      entries: docs.entries.map((entry, index) =>
+        index === 0 ? { ...entry, modifiedAt: "2026-02-01T00:00:00.000Z" } : { ...entry },
+      ),
+    };
+    await model.reload(["docs"], async () => changed);
+    expect(model.state().directories.get("docs")).toBe(changed);
+  });
+
+  it("keeps a newer unchanged individual listing ahead of an older batch", async () => {
+    const docs = directory("docs", ["README.md"]);
+    const model = explorer(new Map([["docs", docs]]));
+    const old = deferred<ExplorerDirectory>();
+    const batch = model.reload(["docs"], () => old.promise);
+    await model.load("docs", Promise.resolve(structuredClone(docs)));
+    const current = model.state().directories.get("docs");
+    expect(current?.entries).toBe(docs.entries);
+    old.resolve(directory("docs", ["OLD.md"]));
+    await batch;
+    expect(model.state().directories.get("docs")).toBe(current);
+  });
+
   it("keeps a newer individual listing when the folder batch finishes", async () => {
     const model = explorer();
     const old = deferred<ExplorerDirectory>();
@@ -245,6 +326,25 @@ describe("directory listings across Refresh", () => {
 
     expect(listing).toHaveBeenCalledTimes(8);
     expect(model.state().directories.has("old")).toBe(false);
+  });
+
+  it("looks up retained folders without visiting the collapsed listing cache", () => {
+    const root = directory(".", ["docs", "assets"]);
+    const docs = directory("docs", ["guide.md"]);
+    const cache = new Map([
+      [".", root],
+      ["docs", docs],
+      ["assets", directory("assets", ["logo.png"])],
+    ]);
+    const enumerate = vi.spyOn(cache, Symbol.iterator);
+    const model = explorer(cache);
+
+    model.refresh([".", "docs"]);
+
+    expect(enumerate).not.toHaveBeenCalled();
+    expect(model.state().directories.size).toBe(2);
+    expect(model.state().directories.get(".")).toBe(root);
+    expect(model.state().directories.get("docs")).toBe(docs);
   });
 
   it("ignores an earlier reply for a collapsed folder while the fresh root is loading", async () => {

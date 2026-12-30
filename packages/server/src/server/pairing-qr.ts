@@ -3,6 +3,13 @@ import type { QRCodeToStringOptionsOther } from "qrcode";
 const BLACK_ON_WHITE = "\u001b[47m\u001b[30m";
 const RESET_COLORS = "\u001b[0m";
 
+let qrCodeModulePromise: Promise<typeof import("qrcode")> | undefined;
+
+function loadQrCode(): Promise<typeof import("qrcode")> {
+  qrCodeModulePromise ??= import("qrcode");
+  return qrCodeModulePromise;
+}
+
 export async function renderPairingQr(url: string): Promise<string> {
   const utf8Options: QRCodeToStringOptionsOther = {
     type: "utf8",

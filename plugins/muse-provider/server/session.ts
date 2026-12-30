@@ -19,7 +19,6 @@ import { Timeline, todoItem } from "./timeline.js";
 import { modes, efforts, presentCatalog } from "./catalog.js";
 import {
   pendingSchema,
-  itemNotificationSchema,
   approvalResolvedSchema,
   usageSchema,
   ackSchema,
@@ -27,9 +26,7 @@ import {
   catalogSchema,
   approvalModeSchema,
   approvalSchema,
-  deltaSchema,
   effortSchema,
-  notificationSchema,
   persistenceSchema,
   promptResultSchema,
   sessionSchema,
@@ -46,8 +43,303 @@ import { Recovery } from "./recovery.js";
 import { Questions } from "./questions.js";
 import { Commands } from "./commands.js";
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function requireString(obj: Record<string, unknown>, key: string): string {
+  const value = obj[key];
+  if (typeof value !== "string") throw new Error(`Expected string for ${key}`);
+  return value;
+}
+
+function optionalString(obj: Record<string, unknown>, key: string): string | undefined {
+  const value = obj[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new Error(`Expected optional string for ${key}`);
+  return value;
+}
+
+function defaultString(obj: Record<string, unknown>, key: string, fallback: string): string {
+  const value = obj[key];
+  if (value === undefined) return fallback;
+  if (typeof value !== "string") throw new Error(`Expected string for ${key}`);
+  return value;
+}
+
+export interface NotificationEnvelope {
+  sessionId?: string;
+  viewCursor?: string;
+  subagentOrigin?: unknown;
+}
+
+export function parseNotificationEnvelope(raw: unknown): NotificationEnvelope {
+  if (!isPlainRecord(raw)) throw new Error("Expected notification params object");
+  const sessionId = optionalString(raw, "sessionId");
+  const viewCursor = optionalString(raw, "viewCursor");
+  const envelope: NotificationEnvelope = {};
+  if (sessionId !== undefined) envelope.sessionId = sessionId;
+  if (viewCursor !== undefined) envelope.viewCursor = viewCursor;
+  if ("subagentOrigin" in raw) {
+    envelope.subagentOrigin = raw.subagentOrigin;
+  }
+  return envelope;
+}
+
+export function parseDelta(raw: unknown): { itemId: string; field: string; delta: string } {
+  if (!isPlainRecord(raw)) throw new Error("Expected item/delta params object");
+  return {
+    itemId: requireString(raw, "itemId"),
+    field: defaultString(raw, "field", "text"),
+    delta: requireString(raw, "delta"),
+  };
+}
+
+function setOptionalString(
+  item: Record<string, unknown>,
+  raw: Record<string, unknown>,
+  key: string,
+): void {
+  const value = raw[key];
+  if (value === undefined) return;
+  if (typeof value !== "string") throw new Error(`Expected optional string for ${key}`);
+  item[key] = value;
+}
+
+function setOptionalNumber(
+  item: Record<string, unknown>,
+  raw: Record<string, unknown>,
+  key: string,
+): void {
+  const value = raw[key];
+  if (value === undefined) return;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`Expected optional number for ${key}`);
+  }
+  item[key] = value;
+}
+
+function parseSummary(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error("Expected string array for summary");
+  for (let i = 0; i < value.length; i += 1) {
+    if (typeof value[i] !== "string") throw new Error("Expected string in summary");
+  }
+  return value as string[];
+}
+
+function parseItemResult(value: unknown): { errorKind?: string } | null {
+  if (value === null) return null;
+  if (!isPlainRecord(value)) throw new Error("Expected object or null for result");
+  const errorKind = optionalString(value, "errorKind");
+  return errorKind !== undefined ? { errorKind } : {};
+}
+
+const OPTIONAL_ITEM_STRING_FIELDS = [
+  "childSessionId",
+  "role",
+  "objective",
+  "entryId",
+  "controlStatus",
+  "commandId",
+  "recordedAt",
+  "displayText",
+  "callId",
+  "commandText",
+  "failureReason",
+] as const;
+
+export function parseItem(raw: unknown): WireItem {
+  if (!isPlainRecord(raw)) throw new Error("Expected item object");
+  const revision = raw.revision;
+  if (typeof revision !== "number" || !Number.isInteger(revision)) {
+    throw new Error("Expected integer for revision");
+  }
+  const item: WireItem = {
+    itemId: requireString(raw, "itemId"),
+    revision,
+    message: defaultString(raw, "message", ""),
+    kind: requireString(raw, "kind"),
+    status: requireString(raw, "status"),
+    text: defaultString(raw, "text", ""),
+    summary: parseSummary(raw.summary),
+    tool: defaultString(raw, "tool", ""),
+    args: defaultString(raw, "args", "{}"),
+    visibleOutput: defaultString(raw, "visibleOutput", ""),
+    fallbackText: defaultString(raw, "fallbackText", ""),
+  };
+  const target = item as Record<string, unknown>;
+  for (let i = 0; i < OPTIONAL_ITEM_STRING_FIELDS.length; i += 1) {
+    setOptionalString(target, raw, OPTIONAL_ITEM_STRING_FIELDS[i]!);
+  }
+  if (raw.result !== undefined) {
+    item.result = parseItemResult(raw.result);
+  }
+  if (raw.turnId === null) {
+    item.turnId = null;
+  } else if (raw.turnId !== undefined) {
+    if (typeof raw.turnId !== "string") throw new Error("Expected string or null for turnId");
+    item.turnId = raw.turnId;
+  }
+  setOptionalNumber(target, raw, "exitCode");
+  if (raw.patchRef !== undefined) {
+    if (!isPlainRecord(raw.patchRef)) throw new Error("Expected object for patchRef");
+    item.patchRef = { id: requireString(raw.patchRef, "id") };
+  }
+  setOptionalNumber(target, raw, "tokensBefore");
+  return item;
+}
+
+export function parseItemNotification(raw: unknown): { item: WireItem } {
+  if (!isPlainRecord(raw)) throw new Error("Expected item notification params object");
+  return { item: parseItem(raw.item) };
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isOptionalFiniteNumber(value: unknown): value is number | undefined {
+  return value === undefined || isFiniteNumber(value);
+}
+
+function parseTokenUsage(input: unknown): z.infer<typeof tokenUsageSchema> {
+  if (isPlainRecord(input) && isPlainRecord(input.cumulative)) {
+    const c = input.cumulative;
+    const cost = c.cost;
+    const usage = input.usage;
+    const costOk =
+      cost === undefined ||
+      (isPlainRecord(cost) &&
+        isFiniteNumber(cost.usd) &&
+        cost.usd >= 0 &&
+        typeof cost.partial === "boolean");
+    const usageOk =
+      usage === undefined || (isPlainRecord(usage) && isOptionalFiniteNumber(usage.cachedTokens));
+    if (
+      isFiniteNumber(c.promptTokens) &&
+      isFiniteNumber(c.outputTokens) &&
+      isOptionalFiniteNumber(c.cacheReadTokens) &&
+      costOk &&
+      usageOk
+    ) {
+      return input as z.infer<typeof tokenUsageSchema>;
+    }
+  }
+  return tokenUsageSchema.parse(input);
+}
+
+function parseGapAfter(input: unknown): string | undefined {
+  if (isPlainRecord(input) && (input.after === undefined || typeof input.after === "string")) {
+    return input.after;
+  }
+  return gapSchema.parse(input).after;
+}
+
+function parseApprovalResolvedId(input: unknown): string {
+  if (isPlainRecord(input) && typeof input.approvalId === "string") {
+    return input.approvalId;
+  }
+  return approvalResolvedSchema.parse(input).approvalId;
+}
+
+function parseContextUsage(input: unknown): z.infer<typeof contextUsageSchema> {
+  if (
+    isPlainRecord(input) &&
+    isFiniteNumber(input.usedTokens) &&
+    isOptionalFiniteNumber(input.windowTokens)
+  ) {
+    return input as z.infer<typeof contextUsageSchema>;
+  }
+  return contextUsageSchema.parse(input);
+}
+
+function parseTurnParams(input: unknown): z.infer<typeof turnSchema> {
+  if (
+    isPlainRecord(input) &&
+    typeof input.turnId === "string" &&
+    (input.commandId === undefined || typeof input.commandId === "string") &&
+    (input.terminal === undefined || typeof input.terminal === "string") &&
+    (input.error === undefined ||
+      (isPlainRecord(input.error) &&
+        typeof input.error.kind === "string" &&
+        typeof input.error.message === "string"))
+  ) {
+    return input as z.infer<typeof turnSchema>;
+  }
+  return turnSchema.parse(input);
+}
+
+function isValidApprovalChoices(choices: unknown[]): boolean {
+  for (let i = 0; i < choices.length; i += 1) {
+    const ch = choices[i];
+    if (
+      !isPlainRecord(ch) ||
+      typeof ch.choiceId !== "string" ||
+      typeof ch.decision !== "string" ||
+      typeof ch.label !== "string" ||
+      typeof ch.scope !== "string"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidApprovalStages(stages: unknown[]): boolean {
+  for (let i = 0; i < stages.length; i += 1) {
+    const st = stages[i];
+    if (
+      !isPlainRecord(st) ||
+      !isFiniteNumber(st.position) ||
+      !isFiniteNumber(st.totalStages) ||
+      !Array.isArray(st.argv) ||
+      !isPlainRecord(st.requirementId) ||
+      typeof st.requirementId.approvalId !== "string" ||
+      !isOptionalFiniteNumber(st.requirementId.sourceIndex) ||
+      !isPlainRecord(st.resolution) ||
+      typeof st.resolution.kind !== "string"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidApprovalRequirement(req: unknown): boolean {
+  if (req === undefined) return true;
+  return (
+    isPlainRecord(req) &&
+    typeof req.approvalId === "string" &&
+    isOptionalFiniteNumber(req.sourceIndex)
+  );
+}
+
+function parseApprovalNotification(input: unknown): WireApproval {
+  if (
+    isPlainRecord(input) &&
+    typeof input.approvalId === "string" &&
+    typeof input.toolName === "string" &&
+    Array.isArray(input.availableChoices) &&
+    isPlainRecord(input.subject) &&
+    typeof input.subject.kind === "string" &&
+    typeof input.subject.command === "string" &&
+    typeof input.subject.path === "string" &&
+    typeof input.subject.host === "string" &&
+    (input.subject.workspaceRoot === undefined ||
+      typeof input.subject.workspaceRoot === "string") &&
+    Array.isArray(input.subject.stages) &&
+    isValidApprovalRequirement(input.currentRequirementId) &&
+    isValidApprovalChoices(input.availableChoices) &&
+    isValidApprovalStages(input.subject.stages)
+  ) {
+    return input as WireApproval;
+  }
+  return approvalSchema.parse(input);
+}
+
 function tokenUsage(input: unknown): ProviderUsage {
-  const { cumulative, usage } = tokenUsageSchema.parse(input);
+  const { cumulative, usage } = parseTokenUsage(input);
   return {
     inputTokens: cumulative.promptTokens,
     outputTokens: cumulative.outputTokens,
@@ -83,6 +375,7 @@ export class Session {
   private readonly approvals = new Map<string, WireApproval>();
   private readonly messages = new Map<string, string>();
   private readonly turns = new Map<string, "active" | "completed">();
+  private activeTurnCount = 0;
   private notifications: Promise<void> = Promise.resolve();
   private readonly buffered: Notification[] = [];
   private opening = true;
@@ -306,9 +599,11 @@ export class Session {
     };
     const response = await this.host.command("turn/start", params, promptResultSchema);
     this.systemPromptPending = false;
-    if (response.disposition === "started" && this.turns.get(response.turnId) !== "completed")
+    if (response.disposition === "started" && this.turns.get(response.turnId) !== "completed") {
+      if (this.turns.get(response.turnId) !== "active") this.activeTurnCount += 1;
       this.turns.set(response.turnId, "active");
-    this.live().recovery.activity(undefined, this.activeTurnIds().length > 0);
+    }
+    this.live().recovery.activity(undefined, this.activeTurnCount > 0);
     const type = response.disposition === "steered" ? "steer" : "turn";
     this.options.emit({
       type: "session.prompt_result",
@@ -436,7 +731,7 @@ export class Session {
     process.stderr.write(
       `Muse silence repair failed: ${error instanceof Error ? error.message : String(error)}\n`,
     );
-    this.live().recovery.activity(undefined, this.activeTurnIds().length > 0);
+    this.live().recovery.activity(undefined, this.activeTurnCount > 0);
   }
   private runtimeFailed(error: unknown): void {
     this.live().recovery.close();
@@ -450,7 +745,7 @@ export class Session {
     if (interrupt) interrupt.reject(error instanceof Error ? error : new Error(String(error)));
   }
   private async notify(notification: Notification): Promise<void> {
-    const envelope = notificationSchema.parse(notification.params);
+    const envelope = parseNotificationEnvelope(notification.params);
     if (envelope.sessionId && envelope.sessionId !== this.live().nativeId) {
       await this.live().children.notify(envelope.sessionId, notification);
       return;
@@ -458,13 +753,13 @@ export class Session {
     await this.processNotification(notification);
     // A projected subagent event carries the child's view cursor, which this session's view rejects.
     const cursor = envelope.subagentOrigin === undefined ? envelope.viewCursor : undefined;
-    this.live().recovery.activity(cursor, this.activeTurnIds().length > 0);
+    this.live().recovery.activity(cursor, this.activeTurnCount > 0);
   }
   private async processNotification(notification: Notification): Promise<void> {
     switch (notification.method) {
       case "view/gap":
         // The gap lower bound remains authoritative even if a later live event arrived first.
-        await this.live().recovery.backfill(gapSchema.parse(notification.params).after);
+        await this.live().recovery.backfill(parseGapAfter(notification.params));
         break;
       case "userInput/requested":
         this.live().questions.requested(notification.params);
@@ -485,24 +780,24 @@ export class Session {
       case "item/started":
       case "item/updated":
       case "item/completed": {
-        const params = itemNotificationSchema.parse(notification.params);
+        const params = parseItemNotification(notification.params);
         await this.fold(params.item);
         break;
       }
       case "item/delta":
-        this.live().timeline.delta(deltaSchema.parse(notification.params));
+        this.live().timeline.delta(parseDelta(notification.params));
         break;
       case "approval/requested":
       case "approval/updated":
-        await this.permission(approvalSchema.parse(notification.params));
+        await this.permission(parseApprovalNotification(notification.params));
         break;
       case "approval/resolved": {
-        const params = approvalResolvedSchema.parse(notification.params);
-        this.approvals.delete(params.approvalId);
+        const approvalId = parseApprovalResolvedId(notification.params);
+        this.approvals.delete(approvalId);
         this.options.emit({
           type: "session.permission_resolved",
           sessionId: this.options.id,
-          permissionId: params.approvalId,
+          permissionId: approvalId,
         });
         break;
       }
@@ -516,7 +811,7 @@ export class Session {
         this.updateUsage(tokenUsage(notification.params));
         break;
       case "session/contextUsage": {
-        const params = contextUsageSchema.parse(notification.params);
+        const params = parseContextUsage(notification.params);
         this.updateUsage({
           contextWindowUsedTokens: params.usedTokens,
           contextWindowMaxTokens: params.windowTokens,
@@ -530,12 +825,13 @@ export class Session {
     this.options.emit({ type: "session.usage", sessionId: this.options.id, usage: this.lastUsage });
   }
   private startTurn(input: unknown): void {
-    const params = turnSchema.parse(input);
+    const params = parseTurnParams(input);
     if (
       params.commandId &&
       this.messages.has(params.commandId) &&
       this.turns.get(params.turnId) !== "completed"
     ) {
+      if (this.turns.get(params.turnId) !== "active") this.activeTurnCount += 1;
       this.turns.set(params.turnId, "active");
       this.options.emit({
         type: "session.turn",
@@ -549,8 +845,9 @@ export class Session {
     return [...this.turns].filter(([, state]) => state === "active").map(([id]) => id);
   }
   private completeTurn(input: unknown): void {
-    const params = turnSchema.parse(input);
+    const params = parseTurnParams(input);
     if (this.turns.get(params.turnId) !== "active") return;
+    this.activeTurnCount -= 1;
     this.turns.set(params.turnId, "completed");
     let state: "completed" | "canceled" | "failed" = "completed";
     let error;

@@ -39,6 +39,36 @@ export interface WorkspaceTabLayoutResult {
   maxTabWidth: number;
 }
 
+function availableWorkspaceTabsWidth(
+  viewportWidth: number,
+  tabCount: number,
+  metrics: WorkspaceTabLayoutMetrics,
+): number {
+  const availableWidth = Math.max(
+    0,
+    viewportWidth - metrics.rowHorizontalInset * 2 - metrics.actionsReservedWidth,
+  );
+  // Every tab slot carries tabGap/2 horizontal margin on each side.
+  const rowOverhead = metrics.rowPaddingHorizontal * 2 + tabCount * metrics.tabGap;
+  return Math.max(0, availableWidth - rowOverhead);
+}
+
+export function resolveWorkspaceTabLayoutViewportWidth(
+  viewportWidth: number,
+  tabCount: number,
+  metrics: WorkspaceTabLayoutMetrics,
+  compact: boolean,
+): number {
+  if (
+    !compact &&
+    availableWorkspaceTabsWidth(viewportWidth, tabCount, metrics) < metrics.minTabWidth * tabCount
+  ) {
+    // Below the fit breakpoint, pointer tabs always use their natural widths.
+    return 0;
+  }
+  return viewportWidth;
+}
+
 export function computeWorkspaceTabLayout(
   input: WorkspaceTabLayoutInput,
 ): WorkspaceTabLayoutResult {
@@ -62,14 +92,11 @@ export function computeWorkspaceTabLayout(
     };
   }
 
-  const availableWidth = Math.max(
-    0,
-    input.viewportWidth - input.metrics.rowHorizontalInset * 2 - input.metrics.actionsReservedWidth,
+  const availableTabsWidth = availableWorkspaceTabsWidth(
+    input.viewportWidth,
+    input.tabCount,
+    input.metrics,
   );
-  // Every tab slot carries tabGap/2 horizontal margin on each side.
-  const rowOverhead =
-    input.metrics.rowPaddingHorizontal * 2 + input.tabCount * input.metrics.tabGap;
-  const availableTabsWidth = Math.max(0, availableWidth - rowOverhead);
   const equalShare = Math.floor(availableTabsWidth / input.tabCount);
 
   // Pointer layouts cap chips at their equal share and switch to horizontal scrolling once the

@@ -1,13 +1,8 @@
+import { useWindowMetric } from "@/hooks/use-window-metric";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { router } from "expo-router";
-import {
-  View,
-  Pressable,
-  Keyboard,
-  useWindowDimensions,
-  type LayoutChangeEvent,
-} from "react-native";
+import { View, Pressable, Keyboard, type LayoutChangeEvent } from "react-native";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import { useShallow } from "zustand/shallow";
 import Settings2 from "lucide-react-native/icons/settings-2";
@@ -675,7 +670,7 @@ function ControlledAgentControls({
   // wide window (`isCompactLayout`) changes which labels show, never how large a control is.
   const toolbarSizing = controlSizingForLayout(isCompactFormFactor);
   const toolbarGeometry = useMemo(() => composerToolbarGeometry(toolbarSizing), [toolbarSizing]);
-  const { fontScale } = useWindowDimensions();
+  const fontScale = useWindowMetric((size) => size.fontScale);
   const [activeSheet, setActiveSheet] = useKeyedState<ActiveSheet>(targetKey, null);
   const [openSelector, setOpenSelector] = useKeyedState<string | null>(targetKey, null);
   useAgentModeCycleShortcut(modeControl);
@@ -1979,7 +1974,7 @@ function CompactAgentControlsToolbar({
   const isCompactFormFactor = useIsCompactFormFactor();
   const toolbarSizing = controlSizingForLayout(isCompactFormFactor);
   const toolbarGeometry = useMemo(() => composerToolbarGeometry(toolbarSizing), [toolbarSizing]);
-  const { fontScale } = useWindowDimensions();
+  const fontScale = useWindowMetric((size) => size.fontScale);
   const [density, setDensity] = useState<ComposerControlDensity>("compact");
   const densityRef = useRef<ComposerControlDensity>("compact");
   const availableWidthRef = useRef(0);

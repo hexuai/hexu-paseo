@@ -539,10 +539,15 @@ for (const display of ["collapseToolCalls", "collapseTurns"] as const) {
       await scrollChatAwayFromBottom(page, { deltaY: -10_000, minDistanceFromBottom: 1 });
       const group = page.getByTestId("tool-call-group").first();
       if (display === "collapseTurns") {
-        await expect(page.getByTestId("tool-call-badge").filter({ hasText: "Read" })).toHaveCount(
-          0,
-        );
-        await openToolDetails(page.getByTestId("turn-summary").first());
+        const read = page.getByTestId("tool-call-badge").filter({ hasText: "Read" });
+        await expect(read).toHaveCount(0);
+        // A click can be lost while the reloaded chat is still mounting.
+        await expect(async () => {
+          if ((await read.count()) === 0) {
+            await openToolDetails(page.getByTestId("turn-summary").first());
+          }
+          await expect(read.first()).toBeVisible({ timeout: 2_000 });
+        }).toPass({ timeout: 30_000 });
       } else {
         await expect(group).toBeVisible();
         await expect(group.getByTestId("tool-call-badge")).toHaveCount(0);

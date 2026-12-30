@@ -150,26 +150,33 @@ export function createStreamPresentation() {
   let collapsedUnfoldedCallIds: ReadonlySet<string> | undefined;
   let collapsed: TurnCollapse | undefined;
 
-  function presentRows(item: StreamItem): StreamItem[] {
+  let lastLiveTail: StreamItem | undefined;
+  let lastLiveHead: StreamItem[] | undefined;
+  let lastLiveGroups: StreamPresentation["groupsByHostId"] | undefined;
+  let lastLiveGroupHosts: ReadonlyMap<string, string> = new Map();
+  let lastReadingNestedIds: ReadonlySet<string> | undefined;
+  let lastReadingHiddenHosts: ReadonlyMap<string, string> | undefined;
+  let lastReadingRetainedHosts: ReadonlyMap<string, string> | undefined;
+  let lastReadingReplacements: ReadingRowReplacements | undefined;
+
+  function presentRow(item: StreamItem): StreamItem {
     if (isAgentToolCallItem(item)) {
       const message = getIncomingAgentMessage(item);
       if (message) {
-        return [
-          {
-            kind: "user_message",
-            id: item.id,
-            turnId: item.turnId,
-            timelineCursor: item.timelineCursor,
-            timestamp: item.timestamp,
-            text: message.text,
-            sender: message.sender,
-          },
-        ];
+        return {
+          kind: "user_message",
+          id: item.id,
+          turnId: item.turnId,
+          timelineCursor: item.timelineCursor,
+          timestamp: item.timestamp,
+          text: message.text,
+          sender: message.sender,
+        };
       }
       const legacy = item.payload.data.agentMessage;
-      if (legacy) return [presentLegacyNotification(item, legacy)];
+      if (legacy) return presentLegacyNotification(item, legacy);
     }
-    return [item.kind === "user_message" ? presentUserMessage(item) : item];
+    return item.kind === "user_message" ? presentUserMessage(item) : item;
   }
 
   function collapse(
@@ -214,7 +221,13 @@ export function createStreamPresentation() {
     if (turns.nestedItemIds.size === 0) return { ...projection, tail, turns };
     // Opening a turn reveals its raw calls; those rows must not become group hosts again.
     const withoutExpandedRows = (groups: StreamPresentation["groupsByHostId"]) => ({
-      size: groups.size - [...turns.nestedItemIds].filter((id) => groups.has(id)).length,
+      get size() {
+        let size = groups.size;
+        for (const id of turns.nestedItemIds) {
+          if (groups.has(id)) size--;
+        }
+        return size;
+      },
       get: (id: string) => (turns.nestedItemIds.has(id) ? undefined : groups.get(id)),
       has: (id: string) => !turns.nestedItemIds.has(id) && groups.has(id),
     });
@@ -227,6 +240,49 @@ export function createStreamPresentation() {
     };
   }
 
+  function resolveReadingRowReplacements(
+    projection: ToolCallDetailProjection,
+    result: Omit<StreamPresentation, "readingRowReplacements">,
+  ): ReadingRowReplacements {
+    // Only the trailing retained group can absorb head rows. Reuse the retained
+    // index across streaming updates rather than walking the full history again.
+    const last = projection.tail.at(-1);
+    const liveHostsChanged =
+      lastLiveTail !== last ||
+      lastLiveHead !== projection.head ||
+      lastLiveGroups !== projection.groupsByHostId;
+    if (liveHostsChanged) {
+      lastLiveGroupHosts = groupedRowHosts(
+        last ? [last, ...projection.head] : projection.head,
+        projection.groupsByHostId,
+      );
+      lastLiveTail = last;
+      lastLiveHead = projection.head;
+      lastLiveGroups = projection.groupsByHostId;
+    }
+    const retainedGroupHosts = historyGroupHosts;
+    const nestedItemIds = result.turns.nestedItemIds;
+    const replacementRowIdByHiddenRowId = result.turns.replacementRowIdByHiddenRowId;
+    if (
+      !lastReadingReplacements ||
+      liveHostsChanged ||
+      lastReadingNestedIds !== nestedItemIds ||
+      lastReadingHiddenHosts !== replacementRowIdByHiddenRowId ||
+      lastReadingRetainedHosts !== retainedGroupHosts
+    ) {
+      lastReadingNestedIds = nestedItemIds;
+      lastReadingHiddenHosts = replacementRowIdByHiddenRowId;
+      lastReadingRetainedHosts = retainedGroupHosts;
+      lastReadingReplacements = createReadingRowReplacements(
+        nestedItemIds,
+        lastLiveGroupHosts,
+        retainedGroupHosts,
+        replacementRowIdByHiddenRowId,
+      );
+    }
+    return lastReadingReplacements;
+  }
+
   return (input: PresentationInput): StreamPresentation => {
     const level: ToolCallDetailLevel = input.display === "full" ? "detailed" : "overview";
     const head: StreamItem[] = [];
@@ -234,18 +290,21 @@ export function createStreamPresentation() {
     const historyChanged = historySource !== input.tail || historyTransform !== input.transform;
     if (historyChanged || historyThought !== activeHistoryThought) {
       const history = finalizeActiveThoughts(input.tail, activeHistoryThought);
-      historyRows = projectPluginTimelineItems(history, input.transform).flatMap<StreamItem>(
-        (item) => presentRows(item),
-      );
+      const projectedHistory = projectPluginTimelineItems(history, input.transform);
+      const nextHistoryRows: StreamItem[] = [];
+      for (let i = 0; i < projectedHistory.length; i += 1) {
+        nextHistoryRows.push(presentRow(projectedHistory[i]!));
+      }
+      historyRows = nextHistoryRows;
       historySource = input.tail;
       historyTransform = input.transform;
       historyThought = activeHistoryThought;
     }
     let live = input.head;
     if (!streaming) live = finalizeActiveThoughts(live);
-    for (const item of projectPluginTimelineItems(live, input.transform, "streaming")) {
-      const blocks = presentRows(item);
-      head.push(...blocks);
+    const projectedLive = projectPluginTimelineItems(live, input.transform, "streaming");
+    for (let i = 0; i < projectedLive.length; i += 1) {
+      head.push(presentRow(projectedLive[i]!));
     }
     if (
       preparedTail !== historyRows ||
@@ -268,27 +327,28 @@ export function createStreamPresentation() {
       isTurnActive: active,
     });
     const result = collapse(projection, input);
-    // Only the trailing retained group can absorb head rows. Reuse the retained
-    // index across streaming updates rather than walking the full history again.
-    const last = projection.tail.at(-1);
-    const liveGroupHosts = groupedRowHosts(
-      last ? [last, ...projection.head] : projection.head,
-      projection.groupsByHostId,
-    );
-    const retainedGroupHosts = historyGroupHosts;
     return {
       ...result,
-      readingRowReplacements: {
-        get(id) {
-          if (result.turns.nestedItemIds.has(id)) return undefined;
-          const groupHost = liveGroupHosts.get(id) ?? retainedGroupHosts.get(id) ?? id;
-          return (
-            result.turns.replacementRowIdByHiddenRowId.get(id) ??
-            result.turns.replacementRowIdByHiddenRowId.get(groupHost) ??
-            (groupHost === id ? undefined : groupHost)
-          );
-        },
-      },
+      readingRowReplacements: resolveReadingRowReplacements(projection, result),
     };
+  };
+}
+
+function createReadingRowReplacements(
+  nestedItemIds: ReadonlySet<string>,
+  liveGroupHosts: ReadonlyMap<string, string>,
+  retainedGroupHosts: ReadonlyMap<string, string>,
+  replacementRowIdByHiddenRowId: ReadonlyMap<string, string>,
+): ReadingRowReplacements {
+  return {
+    get(id) {
+      if (nestedItemIds.has(id)) return undefined;
+      const groupHost = liveGroupHosts.get(id) ?? retainedGroupHosts.get(id) ?? id;
+      return (
+        replacementRowIdByHiddenRowId.get(id) ??
+        replacementRowIdByHiddenRowId.get(groupHost) ??
+        (groupHost === id ? undefined : groupHost)
+      );
+    },
   };
 }

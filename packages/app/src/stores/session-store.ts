@@ -1,3 +1,6 @@
+import { WorkspaceExplorerCache } from "@/file-explorer/workspace-cache";
+import { inheritWorkspaceAgentVisibility } from "@/workspace-tabs/agent-visibility";
+import { inheritManagedSubagentIndex } from "@/subagents/managed-index";
 import equal from "fast-deep-equal";
 import { create } from "zustand";
 import { subscribeWithSelector } from "zustand/middleware";
@@ -60,7 +63,7 @@ import {
   type SessionAgentIndex,
 } from "@/stores/session-agent-index";
 import {
-  buildWorkspaceAgentActivityIndex,
+  updateWorkspaceAgentActivityIndex,
   type WorkspaceAgentActivity,
 } from "@/utils/workspace-agent-activity";
 import {
@@ -271,6 +274,67 @@ function preserveWorkspaceDescriptorIdentity(
   return incoming;
 }
 
+function shallowEqualRecord(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i]!;
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function shallowEqualArray(a: readonly unknown[], b: readonly unknown[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const SHALLOW_IMMUTABLE_RECORD_KEYS = new Set<string>(["capabilities", "labels"]);
+const SHALLOW_IMMUTABLE_ARRAY_KEYS = new Set<string>([
+  "availableModes",
+  "labels",
+  "scripts",
+  "pendingPermissions",
+  "controls",
+  "sessionMetrics",
+]);
+
+function valuesEqualWithShallowFastPath(a: unknown, b: unknown, key?: string): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (key !== undefined) {
+    if (
+      SHALLOW_IMMUTABLE_ARRAY_KEYS.has(key) &&
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      shallowEqualArray(a, b)
+    ) {
+      return true;
+    }
+    if (
+      SHALLOW_IMMUTABLE_RECORD_KEYS.has(key) &&
+      isPlainObject(a) &&
+      isPlainObject(b) &&
+      shallowEqualRecord(a, b)
+    ) {
+      return true;
+    }
+  }
+  return equal(a, b);
+}
+
 function preserveMapIdentity<Key, Value>(
   existing: Map<Key, Value>,
   incoming: Map<Key, Value>,
@@ -279,38 +343,69 @@ function preserveMapIdentity<Key, Value>(
     return existing;
   }
 
-  const next = new Map<Key, Value>();
-  let changed = existing.size !== incoming.size;
+  let next = existing.size === incoming.size ? undefined : new Map<Key, Value>();
   const existingEntries = existing.entries();
+  let matchingPrefix = 0;
 
-  for (const [key, workspace] of incoming) {
-    const existingWorkspace = existing.get(key);
-    const nextWorkspace =
-      existingWorkspace && equal(existingWorkspace, workspace) ? existingWorkspace : workspace;
-    next.set(key, nextWorkspace);
-    const existingEntry = existingEntries.next().value;
-    if (!existingEntry || existingEntry[0] !== key || existingEntry[1] !== nextWorkspace) {
-      changed = true;
+  for (const [key, value] of incoming) {
+    const entry = next ? undefined : existingEntries.next().value;
+    const previous = entry && entry[0] === key ? entry[1] : existing.get(key);
+    const preserved =
+      previous !== undefined && (previous === value || equal(previous, value)) ? previous : value;
+    if (!next) {
+      if (entry && entry[0] === key && entry[1] === preserved) {
+        matchingPrefix++;
+        continue;
+      }
+      next = new Map<Key, Value>();
+      for (const [prefixKey, prefixValue] of existing) {
+        if (matchingPrefix-- === 0) break;
+        next.set(prefixKey, prefixValue);
+      }
     }
+    next.set(key, preserved);
   }
 
-  return changed ? next : existing;
+  return next ?? existing;
 }
 
 function preserveAgentFieldIdentity(previous: Agent | undefined, incoming: Agent): Agent {
   if (!previous || previous === incoming) return incoming;
-  const next = { ...incoming };
-  let changed = Object.keys(previous).length !== Object.keys(next).length;
-  for (const key of Object.keys(next) as (keyof Agent)[]) {
-    if (next[key] === previous[key]) continue;
-    if (key in previous && equal(next[key], previous[key])) {
-      Object.assign(next, { [key]: previous[key] });
+  let previousCount = 0;
+  for (const _key in previous) {
+    previousCount += 1;
+  }
+
+  let incomingCount = 0;
+  let changed = false;
+  let next: Record<string, unknown> | undefined;
+
+  for (const key in incoming) {
+    incomingCount += 1;
+    const typedKey = key as keyof Agent;
+    const incomingValue = incoming[typedKey];
+    const previousValue = previous[typedKey];
+    if (incomingValue === previousValue) continue;
+    if (key in previous && valuesEqualWithShallowFastPath(incomingValue, previousValue, key)) {
+      next ??= { ...incoming };
+      next[key] = previousValue;
     } else {
       changed = true;
     }
   }
-  return changed ? next : previous;
+
+  if (changed || previousCount !== incomingCount) {
+    return (next as Agent | undefined) ?? incoming;
+  }
+  return previous;
 }
+
+interface CachedBaseView {
+  baseMap: Map<string, Agent>;
+  bases: Map<string, Agent>;
+}
+
+const cachedBaseViews = new WeakMap<Map<string, Agent>, CachedBaseView>();
 
 function buildServerBaseView(
   current: Map<string, Agent>,
@@ -329,6 +424,45 @@ function buildServerBaseView(
   return baseView;
 }
 
+function resolveServerBaseView(
+  current: Map<string, Agent>,
+  bases: Map<string, Agent>,
+): Map<string, Agent> {
+  const cached = cachedBaseViews.get(current);
+  if (cached && cached.bases === bases) {
+    return cached.baseMap;
+  }
+  const baseView = buildServerBaseView(current, bases);
+  if (baseView !== current) {
+    cachedBaseViews.set(current, { baseMap: baseView, bases });
+  }
+  return baseView;
+}
+
+function cacheBaseViewForOverlayChange(input: {
+  targetMap: Map<string, Agent>;
+  nextMap: Map<string, Agent>;
+  hadOverlays: boolean;
+  prevBases: Map<string, Agent>;
+  nextOverlaysSize: number;
+  nextBases: Map<string, Agent>;
+  canReuseBase: boolean;
+}): void {
+  if (input.nextOverlaysSize === 0 || !input.canReuseBase) return;
+  let baseMap: Map<string, Agent> | null = null;
+  if (!input.hadOverlays) {
+    baseMap = input.targetMap;
+  } else {
+    const prevCached = cachedBaseViews.get(input.targetMap);
+    if (prevCached && prevCached.bases === input.prevBases) {
+      baseMap = prevCached.baseMap;
+    }
+  }
+  if (baseMap) {
+    cachedBaseViews.set(input.nextMap, { baseMap, bases: input.nextBases });
+  }
+}
+
 function shouldDropOverlay(
   serverAgent: Agent | undefined,
   oldBase: Agent | undefined,
@@ -338,53 +472,191 @@ function shouldDropOverlay(
   return oldBase !== undefined && serverAgent.provider !== oldBase.provider;
 }
 
-function projectAgentMapWithOverlays(input: {
+function shouldKeepDroppedOverlay(
+  serverAgent: Agent | undefined,
+  oldBase: Agent | undefined,
+  current: Map<string, Agent>,
+  otherMap: Map<string, Agent>,
+): boolean {
+  if (!serverAgent && otherMap.has(oldBase?.id ?? "")) return true;
+  return Boolean(oldBase && !current.has(oldBase.id));
+}
+
+function projectAgentMapWithChangedIdFastPath(input: {
   current: Map<string, Agent>;
   otherMap: Map<string, Agent>;
-  updater: Map<string, Agent> | ((prev: Map<string, Agent>) => Map<string, Agent>);
+  updater: (prev: Map<string, Agent>) => Map<string, Agent>;
   overlays: Map<string, AgentOverlay>;
   bases: Map<string, Agent>;
 }): {
   agents: Map<string, Agent>;
   overlays: Map<string, AgentOverlay>;
   bases: Map<string, Agent>;
+  onlyChangedAgentId: boolean;
 } | null {
-  if (input.overlays.size === 0) {
-    const next = typeof input.updater === "function" ? input.updater(input.current) : input.updater;
-    return next === input.current
-      ? null
-      : { agents: next, overlays: input.overlays, bases: input.bases };
+  const rawNext = input.updater(input.current);
+  if (rawNext === input.current) return null;
+
+  let nextAgents = rawNext;
+  let nextOverlays = input.overlays;
+  let nextBases = input.bases;
+  let overlayTouched = false;
+
+  for (const [id, overlay] of input.overlays) {
+    const currentEntry = input.current.get(id);
+    const rawEntry = rawNext.get(id);
+    if (currentEntry !== undefined && rawEntry === currentEntry) {
+      continue;
+    }
+    const oldBase = input.bases.get(id);
+    if (shouldDropOverlay(rawEntry, oldBase)) {
+      if (!rawEntry && input.otherMap.has(id)) continue;
+      if (oldBase && !input.current.has(id)) continue;
+      if (nextOverlays === input.overlays) nextOverlays = new Map(input.overlays);
+      if (nextBases === input.bases) nextBases = new Map(input.bases);
+      nextOverlays.delete(id);
+      nextBases.delete(id);
+      overlayTouched = true;
+      continue;
+    }
+    overlayTouched = true;
+    if (rawEntry !== oldBase) {
+      if (nextBases === input.bases) nextBases = new Map(input.bases);
+      nextBases.set(id, rawEntry);
+    }
+    const projected = preserveAgentFieldIdentity(currentEntry, overlay(rawEntry));
+    if (projected !== rawEntry) {
+      if (nextAgents === rawNext) nextAgents = new Map(rawNext);
+      nextAgents.set(id, projected);
+    }
   }
 
-  const baseView =
-    typeof input.updater === "function"
-      ? buildServerBaseView(input.current, input.bases)
-      : input.current;
-  const rawNext = typeof input.updater === "function" ? input.updater(baseView) : input.updater;
-  if (rawNext === baseView) return null;
+  return {
+    agents: nextAgents,
+    overlays: nextOverlays,
+    bases: nextBases,
+    onlyChangedAgentId: !overlayTouched,
+  };
+}
 
-  const nextAgents = new Map(rawNext);
+function applyOverlaysToRawNext(input: {
+  current: Map<string, Agent>;
+  otherMap: Map<string, Agent>;
+  rawNext: Map<string, Agent>;
+  overlays: Map<string, AgentOverlay>;
+  bases: Map<string, Agent>;
+}): {
+  agents: Map<string, Agent>;
+  overlays: Map<string, AgentOverlay>;
+  bases: Map<string, Agent>;
+  onlyChangedAgentId: boolean;
+} {
+  let nextAgents = input.rawNext;
   let nextOverlays = input.overlays;
   let nextBases = input.bases;
   for (const [id, overlay] of input.overlays) {
-    const serverAgent = rawNext.get(id);
+    const serverAgent = input.rawNext.get(id);
     const oldBase = input.bases.get(id);
     if (shouldDropOverlay(serverAgent, oldBase)) {
       // Keep the session overlay when this map dropped the id because it lives in the other map
       // (for example, `agentDetails` clearing after `agents` accepted the directory delta).
-      if (!serverAgent && input.otherMap.has(id)) continue;
-      if (oldBase && !input.current.has(id)) continue;
+      if (
+        (!serverAgent && input.otherMap.has(id)) ||
+        shouldKeepDroppedOverlay(serverAgent, oldBase, input.current, input.otherMap)
+      ) {
+        continue;
+      }
       if (nextOverlays === input.overlays) nextOverlays = new Map(input.overlays);
       if (nextBases === input.bases) nextBases = new Map(input.bases);
       nextOverlays.delete(id);
       nextBases.delete(id);
       continue;
     }
-    if (nextBases === input.bases) nextBases = new Map(input.bases);
-    nextBases.set(id, serverAgent);
-    nextAgents.set(id, preserveAgentFieldIdentity(input.current.get(id), overlay(serverAgent)));
+    const currentProjected = input.current.get(id);
+    let projected: Agent;
+    if (serverAgent === oldBase && currentProjected !== undefined) {
+      projected = currentProjected;
+    } else {
+      if (serverAgent !== oldBase) {
+        if (nextBases === input.bases) nextBases = new Map(input.bases);
+        nextBases.set(id, serverAgent);
+      }
+      projected = preserveAgentFieldIdentity(currentProjected, overlay(serverAgent));
+    }
+    if (projected !== serverAgent) {
+      if (nextAgents === input.rawNext) nextAgents = new Map(input.rawNext);
+      nextAgents.set(id, projected);
+    }
   }
-  return { agents: nextAgents, overlays: nextOverlays, bases: nextBases };
+  if (nextAgents !== input.rawNext && nextOverlays.size > 0) {
+    cachedBaseViews.set(nextAgents, { baseMap: input.rawNext, bases: nextBases });
+  }
+  return {
+    agents: nextAgents,
+    overlays: nextOverlays,
+    bases: nextBases,
+    onlyChangedAgentId: false,
+  };
+}
+
+export function projectAgentMapWithOverlays(input: {
+  current: Map<string, Agent>;
+  otherMap: Map<string, Agent>;
+  updater: Map<string, Agent> | ((prev: Map<string, Agent>) => Map<string, Agent>);
+  overlays: Map<string, AgentOverlay>;
+  bases: Map<string, Agent>;
+  changedAgentId?: string;
+}): {
+  agents: Map<string, Agent>;
+  overlays: Map<string, AgentOverlay>;
+  bases: Map<string, Agent>;
+  onlyChangedAgentId: boolean;
+} | null {
+  if (input.overlays.size === 0) {
+    const next = typeof input.updater === "function" ? input.updater(input.current) : input.updater;
+    return next === input.current
+      ? null
+      : {
+          agents: next,
+          overlays: input.overlays,
+          bases: input.bases,
+          onlyChangedAgentId: input.changedAgentId !== undefined,
+        };
+  }
+
+  if (
+    typeof input.updater === "function" &&
+    input.changedAgentId !== undefined &&
+    !input.overlays.has(input.changedAgentId) &&
+    !input.bases.has(input.changedAgentId)
+  ) {
+    return projectAgentMapWithChangedIdFastPath({
+      current: input.current,
+      otherMap: input.otherMap,
+      updater: input.updater,
+      overlays: input.overlays,
+      bases: input.bases,
+    });
+  }
+
+  let baseView: Map<string, Agent>;
+  let rawNext: Map<string, Agent>;
+  if (typeof input.updater === "function") {
+    baseView = resolveServerBaseView(input.current, input.bases);
+    rawNext = input.updater(baseView);
+  } else {
+    baseView = input.current;
+    rawNext = input.updater;
+  }
+  if (rawNext === baseView) return null;
+
+  return applyOverlaysToRawNext({
+    current: input.current,
+    otherMap: input.otherMap,
+    rawNext,
+    overlays: input.overlays,
+    bases: input.bases,
+  });
 }
 
 /** Reads the un-overlaid remote snapshot of an agent (used by optimistic mutation queues). */
@@ -412,6 +684,8 @@ export interface ExplorerEntry {
 export interface ExplorerDirectory {
   readonly path: string;
   readonly entries: readonly ExplorerEntry[];
+  readonly hasHiddenEntries?: boolean;
+  readonly sort?: import("@getpaseo/protocol/messages").FileExplorerSort;
 }
 
 interface ExplorerRequestState {
@@ -824,10 +1098,183 @@ export interface SessionState {
   pendingPermissions: Map<string, PendingPermission>;
 
   // File explorer
-  fileExplorer: Map<string, AgentFileExplorerState>;
+  fileExplorer: WorkspaceExplorerCache;
 }
 
 // Global store state
+interface AgentDirectoryProjectionUpdate {
+  agents?: Map<string, Agent> | ((prev: Map<string, Agent>) => Map<string, Agent>);
+  agentDetails?: Map<string, Agent> | ((prev: Map<string, Agent>) => Map<string, Agent>);
+  changedAgentId?: string;
+  initializingAgents?:
+    | Map<string, boolean>
+    | ((prev: Map<string, boolean>) => Map<string, boolean>);
+  pendingPermissions?:
+    | Map<string, PendingPermission>
+    | ((prev: Map<string, PendingPermission>) => Map<string, PendingPermission>);
+  agentLastActivity?: Map<string, Date> | ((prev: Map<string, Date>) => Map<string, Date>);
+  deleteAgentLastActivityId?: string;
+  hasHydratedAgents?: boolean;
+}
+
+function resolveMapOrUpdater<K, V>(
+  current: Map<K, V>,
+  updater: Map<K, V> | ((prev: Map<K, V>) => Map<K, V>) | undefined,
+): Map<K, V> {
+  if (updater === undefined) return current;
+  return typeof updater === "function" ? updater(current) : updater;
+}
+
+function resolveAgentLastActivityUpdate(
+  current: Map<string, Date>,
+  update: AgentDirectoryProjectionUpdate,
+): Map<string, Date> {
+  let next = current;
+  if (update.agentLastActivity !== undefined) {
+    const resolved = resolveMapOrUpdater(next, update.agentLastActivity);
+    if (resolved !== next) {
+      if (resolved.size === 0) {
+        next = next.size > 0 ? new Map() : next;
+      } else if (hasActivityMapChanges(next, resolved)) {
+        next = new Map(resolved);
+      }
+    }
+  }
+  if (
+    update.deleteAgentLastActivityId !== undefined &&
+    next.has(update.deleteAgentLastActivityId)
+  ) {
+    const copy = new Map(next);
+    copy.delete(update.deleteAgentLastActivityId);
+    next = copy;
+  }
+  return next;
+}
+
+function hasActivityMapChanges(current: Map<string, Date>, next: Map<string, Date>): boolean {
+  if (next.size !== current.size) return true;
+  for (const [agentId, timestamp] of next.entries()) {
+    const existing = current.get(agentId);
+    if (!existing || existing.getTime() !== timestamp.getTime()) return true;
+  }
+  return false;
+}
+
+function applyAgentDirectoryProjection(
+  prev: SessionStore,
+  serverId: string,
+  update: AgentDirectoryProjectionUpdate,
+): SessionStore {
+  const session = prev.sessions[serverId];
+  if (!session) return prev;
+
+  let agents = session.agents;
+  let agentIndex = session.agentIndex;
+  let agentDetails = session.agentDetails;
+  let agentOverlays = session.agentOverlays;
+  let agentOverlayBases = session.agentOverlayBases;
+  let workspaceAgentActivity = session.workspaceAgentActivity;
+  let sessionChanged = false;
+
+  if (update.agents !== undefined) {
+    const projected = projectAgentMapWithOverlays({
+      current: agents,
+      otherMap: agentDetails,
+      updater: update.agents,
+      overlays: agentOverlays,
+      bases: agentOverlayBases,
+      changedAgentId: update.changedAgentId,
+    });
+    if (projected) {
+      const singleChangedAgentId =
+        update.changedAgentId !== undefined && projected.onlyChangedAgentId
+          ? update.changedAgentId
+          : undefined;
+      if (singleChangedAgentId !== undefined) {
+        inheritManagedSubagentIndex(agents, projected.agents, serverId, singleChangedAgentId);
+        inheritWorkspaceAgentVisibility(agents, projected.agents, singleChangedAgentId);
+      }
+      if (projected.agents !== agents) {
+        agentIndex = updateSessionAgentIndex({
+          index: agentIndex,
+          serverId,
+          previous: agents,
+          next: projected.agents,
+        });
+      }
+      workspaceAgentActivity = updateWorkspaceAgentActivityIndex(
+        agents,
+        projected.agents,
+        workspaceAgentActivity,
+        singleChangedAgentId,
+      );
+      agents = projected.agents;
+      agentOverlays = projected.overlays;
+      agentOverlayBases = projected.bases;
+      sessionChanged = true;
+    }
+  }
+
+  if (update.agentDetails !== undefined) {
+    const projected = projectAgentMapWithOverlays({
+      current: agentDetails,
+      otherMap: agents,
+      updater: update.agentDetails,
+      overlays: agentOverlays,
+      bases: agentOverlayBases,
+    });
+    if (projected) {
+      agentDetails = projected.agents;
+      agentOverlays = projected.overlays;
+      agentOverlayBases = projected.bases;
+      sessionChanged = true;
+    }
+  }
+
+  const initializingAgents = resolveMapOrUpdater(
+    session.initializingAgents,
+    update.initializingAgents,
+  );
+  const pendingPermissions = resolveMapOrUpdater(
+    session.pendingPermissions,
+    update.pendingPermissions,
+  );
+  const hasHydratedAgents = update.hasHydratedAgents ?? session.hasHydratedAgents;
+  sessionChanged ||=
+    initializingAgents !== session.initializingAgents ||
+    pendingPermissions !== session.pendingPermissions ||
+    hasHydratedAgents !== session.hasHydratedAgents;
+
+  const agentLastActivity = resolveAgentLastActivityUpdate(prev.agentLastActivity, update);
+  const activityChanged = agentLastActivity !== prev.agentLastActivity;
+
+  if (!sessionChanged && !activityChanged) return prev;
+
+  return {
+    ...prev,
+    ...(activityChanged ? { agentLastActivity } : {}),
+    ...(sessionChanged
+      ? {
+          sessions: {
+            ...prev.sessions,
+            [serverId]: {
+              ...session,
+              agents,
+              agentIndex,
+              agentDetails,
+              agentOverlays,
+              agentOverlayBases,
+              workspaceAgentActivity,
+              initializingAgents,
+              pendingPermissions,
+              hasHydratedAgents,
+            },
+          },
+        }
+      : {}),
+  };
+}
+
 interface SessionStoreState {
   sessions: Record<string, SessionState>;
 
@@ -972,10 +1419,28 @@ interface SessionStoreActions {
   setAgents: (
     serverId: string,
     agents: Map<string, Agent> | ((prev: Map<string, Agent>) => Map<string, Agent>),
+    changedAgentId?: string,
   ) => void;
   setAgentDetails: (
     serverId: string,
     agents: Map<string, Agent> | ((prev: Map<string, Agent>) => Map<string, Agent>),
+  ) => void;
+  commitAgentDirectoryProjection: (
+    serverId: string,
+    update: {
+      agents?: Map<string, Agent> | ((prev: Map<string, Agent>) => Map<string, Agent>);
+      agentDetails?: Map<string, Agent> | ((prev: Map<string, Agent>) => Map<string, Agent>);
+      changedAgentId?: string;
+      initializingAgents?:
+        | Map<string, boolean>
+        | ((prev: Map<string, boolean>) => Map<string, boolean>);
+      pendingPermissions?:
+        | Map<string, PendingPermission>
+        | ((prev: Map<string, PendingPermission>) => Map<string, PendingPermission>);
+      agentLastActivity?: Map<string, Date> | ((prev: Map<string, Date>) => Map<string, Date>);
+      deleteAgentLastActivityId?: string;
+      hasHydratedAgents?: boolean;
+    },
   ) => void;
   setAgentOverlay: (serverId: string, agentId: string, overlay: AgentOverlay | null) => void;
   setWorkspaces: (
@@ -1014,9 +1479,7 @@ interface SessionStoreActions {
   // File explorer
   setFileExplorer: (
     serverId: string,
-    state:
-      | Map<string, AgentFileExplorerState>
-      | ((prev: Map<string, AgentFileExplorerState>) => Map<string, AgentFileExplorerState>),
+    state: WorkspaceExplorerCache | ((prev: WorkspaceExplorerCache) => WorkspaceExplorerCache),
   ) => void;
 
   // Hydration
@@ -1082,14 +1545,72 @@ function createInitialSessionState(
     projects: new Map(),
     restoringWorkspaces: new Map(),
     pendingPermissions: new Map(),
-    fileExplorer: new Map(),
+    fileExplorer: new WorkspaceExplorerCache(),
   };
+}
+
+function areJsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  const aIsArray = Array.isArray(a);
+  const bIsArray = Array.isArray(b);
+  if (aIsArray || bIsArray) {
+    if (!aIsArray || !bIsArray) return false;
+    const len = a.length;
+    if (len !== b.length) return false;
+    for (let i = 0; i < len; i += 1) {
+      if (!areJsonValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return arePlainJsonObjectsEqual(a as Record<string, unknown>, b as Record<string, unknown>);
+}
+
+function arePlainJsonObjectsEqual(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  if (a === b) return true;
+  const bothPlain =
+    Object.getPrototypeOf(a) === Object.prototype && Object.getPrototypeOf(b) === Object.prototype;
+  let aDefinedCount = 0;
+  if (bothPlain) {
+    for (const key in a) {
+      const aVal = a[key];
+      if (aVal === undefined) continue;
+      aDefinedCount += 1;
+      const bVal = b[key];
+      if (aVal !== bVal) {
+        if (bVal === undefined || !areJsonValuesEqual(aVal, bVal)) return false;
+      }
+    }
+    let bDefinedCount = 0;
+    for (const key in b) {
+      if (b[key] !== undefined) bDefinedCount += 1;
+    }
+    return aDefinedCount === bDefinedCount;
+  }
+  for (const key in a) {
+    if (!Object.prototype.hasOwnProperty.call(a, key)) continue;
+    const aVal = a[key];
+    if (aVal === undefined) continue;
+    aDefinedCount += 1;
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    const bVal = b[key];
+    if (aVal !== bVal && !areJsonValuesEqual(aVal, bVal)) return false;
+  }
+  let bDefinedCount = 0;
+  for (const key in b) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) continue;
+    if (b[key] !== undefined) bDefinedCount += 1;
+  }
+  return aDefinedCount === bDefinedCount;
 }
 
 /** The only way to write `agents`, so what is derived from it cannot fall behind. */
 function replaceSessionAgents(
   session: SessionState,
   agents: Map<string, Agent>,
+  singleChangedAgentId?: string,
 ): Pick<SessionState, "agents" | "agentIndex" | "workspaceAgentActivity"> {
   if (agents === session.agents) {
     const { agentIndex, workspaceAgentActivity } = session;
@@ -1103,25 +1624,37 @@ function replaceSessionAgents(
       previous: session.agents,
       next: agents,
     }),
-    workspaceAgentActivity: buildWorkspaceAgentActivityIndex(
+    workspaceAgentActivity: updateWorkspaceAgentActivityIndex(
+      session.agents,
       agents,
       session.workspaceAgentActivity,
+      singleChangedAgentId,
     ),
   };
 }
 
-function areServerCapabilitiesEqual(
+export function areServerCapabilitiesEqual(
   current: ServerCapabilities | undefined,
   next: ServerCapabilities | undefined,
 ): boolean {
-  return JSON.stringify(current ?? null) === JSON.stringify(next ?? null);
+  if (current === next) return true;
+  if (!current || !next) return false;
+  return arePlainJsonObjectsEqual(
+    current as Record<string, unknown>,
+    next as Record<string, unknown>,
+  );
 }
 
-function areServerInfoFeaturesEqual(
+export function areServerInfoFeaturesEqual(
   current: ServerInfoStatusPayload["features"] | undefined,
   next: ServerInfoStatusPayload["features"] | undefined,
 ): boolean {
-  return JSON.stringify(current ?? null) === JSON.stringify(next ?? null);
+  if (current === next) return true;
+  if (!current || !next) return false;
+  return arePlainJsonObjectsEqual(
+    current as Record<string, unknown>,
+    next as Record<string, unknown>,
+  );
 }
 
 function areServerInfoPermissionsEqual(
@@ -1130,7 +1663,10 @@ function areServerInfoPermissionsEqual(
 ): boolean {
   if (left === right) return true;
   if (!left || !right || left.length !== right.length) return false;
-  return left.every((permission, index) => permission === right[index]);
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
 }
 
 function areServerInfoAuthFieldsEqual(
@@ -1158,7 +1694,7 @@ function areServerInfoAuthFieldsEqual(
   );
 }
 
-function isSessionServerInfoUnchanged(input: {
+export function isSessionServerInfoUnchanged(input: {
   currentServerInfo: SessionState["serverInfo"] | undefined;
   nextHostname: string | null;
   nextVersion: string | null;
@@ -2077,7 +2613,7 @@ export const useSessionStore = create<SessionStore>()(
       },
 
       // Agents
-      setAgents: (serverId, agents) => {
+      setAgents: (serverId, agents, changedAgentId) => {
         set((prev) => {
           const session = prev.sessions[serverId];
           if (!session) {
@@ -2089,9 +2625,23 @@ export const useSessionStore = create<SessionStore>()(
             updater: agents,
             overlays: session.agentOverlays,
             bases: session.agentOverlayBases,
+            changedAgentId,
           });
           if (!projected) {
             return prev;
+          }
+          const singleChangedAgentId =
+            changedAgentId !== undefined && projected.onlyChangedAgentId
+              ? changedAgentId
+              : undefined;
+          if (singleChangedAgentId !== undefined) {
+            inheritManagedSubagentIndex(
+              session.agents,
+              projected.agents,
+              serverId,
+              singleChangedAgentId,
+            );
+            inheritWorkspaceAgentVisibility(session.agents, projected.agents, singleChangedAgentId);
           }
           return {
             ...prev,
@@ -2099,7 +2649,7 @@ export const useSessionStore = create<SessionStore>()(
               ...prev.sessions,
               [serverId]: {
                 ...session,
-                ...replaceSessionAgents(session, projected.agents),
+                ...replaceSessionAgents(session, projected.agents, singleChangedAgentId),
                 agentOverlays: projected.overlays,
                 agentOverlayBases: projected.bases,
               },
@@ -2137,6 +2687,10 @@ export const useSessionStore = create<SessionStore>()(
             },
           };
         });
+      },
+
+      commitAgentDirectoryProjection: (serverId, update) => {
+        set((prev) => applyAgentDirectoryProjection(prev, serverId, update));
       },
 
       setAgentOverlay: (serverId, agentId, overlay) => {
@@ -2179,6 +2733,17 @@ export const useSessionStore = create<SessionStore>()(
           }
           const nextMap =
             nextAgent === currentProjected ? targetMap : new Map(targetMap).set(agentId, nextAgent);
+          cacheBaseViewForOverlayChange({
+            targetMap,
+            nextMap,
+            hadOverlays: session.agentOverlays.size > 0,
+            prevBases: session.agentOverlayBases,
+            nextOverlaysSize: agentOverlays.size,
+            nextBases: agentOverlayBases,
+            canReuseBase: overlay !== null || nextAgent === base,
+          });
+          if (inAgents) inheritManagedSubagentIndex(targetMap, nextMap, serverId, agentId);
+          inheritWorkspaceAgentVisibility(targetMap, nextMap, agentId);
           return {
             ...prev,
             sessions: {
@@ -2187,7 +2752,9 @@ export const useSessionStore = create<SessionStore>()(
                 ...session,
                 agentOverlays,
                 agentOverlayBases,
-                ...(inAgents ? replaceSessionAgents(session, nextMap) : { agentDetails: nextMap }),
+                ...(inAgents
+                  ? replaceSessionAgents(session, nextMap, agentId)
+                  : { agentDetails: nextMap }),
               },
             },
           };

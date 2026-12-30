@@ -277,6 +277,25 @@ export function createTerminalWorkerPool(options: TerminalWorkerPoolOptions): Te
       return routed(id).captureTerminal(id, captureOptions);
     },
 
+    listTerminalSessions(workspaceId?: string) {
+      return [
+        ...new Map(
+          members().flatMap((member) =>
+            member.manager
+              .listTerminalSessions(workspaceId)
+              .map((session) => [session.id, session] as const),
+          ),
+        ).values(),
+      ];
+    },
+
+    terminalSessionCount(): number {
+      return members().reduce(
+        (count, member) => count + (member.manager.terminalSessionCount?.() ?? Infinity),
+        0,
+      );
+    },
+
     listDirectories() {
       return [...new Set(members().flatMap((member) => member.manager.listDirectories()))];
     },

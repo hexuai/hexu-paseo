@@ -256,12 +256,11 @@ pub fn render_document(
                 let view = cb.viewport();
                 let inner_w = view.width;
                 if cb.header_height > 0.0 {
-                    let divider_y = cb.header_height + cb.inset * 0.5;
                     card = card.child(
                         div()
                             .absolute()
                             .left(px(cb.border_width))
-                            .top(px(divider_y))
+                            .top(px(cb.header_divider_y))
                             .w(px((cb.width - cb.border_width * 2.0).max(0.0)))
                             .h(px(1.0))
                             .bg(hs_color(cb.divider_color)),
@@ -286,10 +285,10 @@ pub fn render_document(
                             div()
                                 .absolute()
                                 .left(px(cb.inset))
-                                .top(px(label_y))
+                                .top(px(cb.header_label_y))
                                 .w(px(inner_w))
-                                .h(px(label_h))
-                                .child(rich_text_element(&header_para, inner_w, label_h)),
+                                .h(px(cb.header_label_h))
+                                .child(rich_text_element(header_para, inner_w, cb.header_label_h)),
                         );
                     }
                 }
@@ -772,47 +771,26 @@ fn render_bullet(x: f32, y: f32, width: f32, line_height: f32, kind: &BulletKind
             };
             dot.into_any_element()
         }
-        BulletKind::Number {
-            label,
-            color,
-            size,
-            weight,
-            family,
-            line_height: lh,
-        } => {
-            let para = RichParagraph {
-                runs: vec![RichTextRun {
-                    text: label.clone(),
-                    family: family.clone(),
-                    size: *size,
-                    weight: *weight,
-                    color: *color,
-                    line_height: *lh,
-                    ..Default::default()
-                }],
-                text_align: RichTextAlign::Left,
-                max_lines: 1,
-            };
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(width.max(1.0)))
-                .h(px(line_height.max(1.0)))
-                .child(rich_text_element(
-                    &para,
-                    width.max(1.0),
-                    line_height.max(1.0),
-                ))
-                .into_any_element()
-        }
+        BulletKind::Number { paragraph, .. } => div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(width.max(1.0)))
+            .h(px(line_height.max(1.0)))
+            .child(rich_text_element(
+                paragraph,
+                width.max(1.0),
+                line_height.max(1.0),
+            ))
+            .into_any_element(),
         BulletKind::Checkbox {
             checked,
             checked_color,
             border_color,
-            checkmark_color,
             size,
             radius,
+            checkmark_paragraph,
+            ..
         } => {
             let box_top = y + ((line_height - size) * 0.5).max(0.0);
             let mut cb = div()
@@ -826,21 +804,10 @@ fn render_bullet(x: f32, y: f32, width: f32, line_height: f32, kind: &BulletKind
                 .items_center()
                 .justify_center();
             if *checked {
-                let mark = RichParagraph {
-                    runs: vec![RichTextRun {
-                        text: "✓".to_string(),
-                        size: (size * 0.72).max(10.0),
-                        weight: 700,
-                        color: *checkmark_color,
-                        line_height: *size,
-                        ..Default::default()
-                    }],
-                    text_align: RichTextAlign::Center,
-                    max_lines: 1,
-                };
-                cb = cb
-                    .bg(hs_color(*checked_color))
-                    .child(rich_text_element(&mark, *size, *size));
+                cb = cb.bg(hs_color(*checked_color));
+                if let Some(mark) = checkmark_paragraph {
+                    cb = cb.child(rich_text_element(mark, *size, *size));
+                }
             } else {
                 cb = cb.border(px(1.5)).border_color(hs_color(*border_color));
             }

@@ -353,6 +353,10 @@ class ImageSpan internal constructor(
       loadStarted = true
       loadImage()
     }
+    if (!loadStarted) {
+      loadStarted = true
+      loadImage()
+    }
   }
 
   private fun updateWidthAndRecreate(newWidth: Int) {

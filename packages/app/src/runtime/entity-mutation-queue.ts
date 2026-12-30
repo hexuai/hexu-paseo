@@ -44,6 +44,7 @@ export interface EntityMutationQueue<TEntity> {
 }
 
 interface SlotState<TEntity> {
+  slot: string;
   version: number;
   apply: (entity: TEntity) => TEntity;
   phase: "pending" | "awaiting-sync";
@@ -62,8 +63,11 @@ interface QueuedWrite<TEntity> {
 
 interface EntityQueueState<TEntity> {
   epoch: unknown;
-  slots: Map<string, SlotState<TEntity>>;
-  queue: Array<QueuedWrite<TEntity>>;
+  /** Maintained in strictly ascending `version` order. */
+  slots: Array<SlotState<TEntity>>;
+  awaitingSyncCount: number;
+  queue: Array<QueuedWrite<TEntity> | undefined>;
+  queueHead: number;
   running: boolean;
 }
 
@@ -81,12 +85,33 @@ export function createEntityMutationQueue<TEntity>(
   const entities = new Map<string, EntityQueueState<TEntity>>();
   let nextVersion = 0;
   let stopWatchingBase: (() => void) | null = null;
+  let reconcilePendingKeys: string[] | undefined;
+  let reconcilePendingDrop: boolean[] | undefined;
 
   function clearTimer(slot: SlotState<TEntity> | undefined): void {
     if (slot?.timer !== undefined) {
       clearTimeout(slot.timer);
       slot.timer = undefined;
     }
+  }
+
+  function findSlotIndex(slots: Array<SlotState<TEntity>>, slotKey: string): number {
+    for (let i = 0; i < slots.length; i += 1) {
+      if (slots[i].slot === slotKey) return i;
+    }
+    return -1;
+  }
+
+  function removeSlotAt(entry: EntityQueueState<TEntity>, idx: number): void {
+    const slots = entry.slots;
+    const slot = slots[idx];
+    clearTimer(slot);
+    if (slot.phase === "awaiting-sync") entry.awaitingSyncCount -= 1;
+    const last = slots.length - 1;
+    for (let j = idx; j < last; j += 1) {
+      slots[j] = slots[j + 1];
+    }
+    slots.length = last;
   }
 
   function syncWatcher(): void {
@@ -101,14 +126,40 @@ export function createEntityMutationQueue<TEntity>(
 
   function publish(entityKey: string): void {
     const entry = entities.get(entityKey);
-    if (!entry || entry.slots.size === 0) {
+    const size = entry ? entry.slots.length : 0;
+    if (!entry || size === 0) {
       adapter.setOverlay(entityKey, null);
-      if (entry && !entry.running && entry.queue.length === 0) entities.delete(entityKey);
+      if (entry && !entry.running && entry.queueHead >= entry.queue.length)
+        entities.delete(entityKey);
       syncWatcher();
       return;
     }
-    const ordered = Array.from(entry.slots.values()).sort((a, b) => a.version - b.version);
-    const apply = (base: TEntity) => ordered.reduce((acc, slot) => slot.apply(acc), base);
+    // `entry.slots` is maintained in ascending `version` order, so index order is already
+    // the exact overlay application order with no sorting needed.
+    const slots = entry.slots;
+    if (size === 1) {
+      adapter.setOverlay(entityKey, slots[0].apply);
+      syncWatcher();
+      return;
+    }
+    if (size === 2) {
+      const firstApply = slots[0].apply;
+      const secondApply = slots[1].apply;
+      adapter.setOverlay(entityKey, (base: TEntity) => secondApply(firstApply(base)));
+      syncWatcher();
+      return;
+    }
+    const applyFns: Array<(entity: TEntity) => TEntity> = [];
+    for (let i = 0; i < size; i += 1) {
+      applyFns.push(slots[i].apply);
+    }
+    const apply = (base: TEntity): TEntity => {
+      let acc = base;
+      for (let j = 0; j < applyFns.length; j += 1) {
+        acc = applyFns[j](acc);
+      }
+      return acc;
+    };
     adapter.setOverlay(entityKey, apply);
     syncWatcher();
   }
@@ -116,32 +167,76 @@ export function createEntityMutationQueue<TEntity>(
   function dropEntity(entityKey: string): void {
     const entry = entities.get(entityKey);
     if (!entry) return;
-    for (const slot of entry.slots.values()) clearTimer(slot);
-    entry.slots.clear();
-    for (const queued of entry.queue) queued.resolve({ status: "superseded" });
+    const slots = entry.slots;
+    for (let i = 0; i < slots.length; i += 1) clearTimer(slots[i]);
+    slots.length = 0;
+    entry.awaitingSyncCount = 0;
+    for (let i = entry.queueHead; i < entry.queue.length; i += 1) {
+      entry.queue[i]!.resolve({ status: "superseded" });
+    }
     entry.queue.length = 0;
+    entry.queueHead = 0;
     entities.delete(entityKey);
     adapter.setOverlay(entityKey, null);
     syncWatcher();
   }
 
-  function reconcile(): void {
-    for (const [entityKey, entry] of Array.from(entities.entries())) {
-      const base = adapter.getBase(entityKey);
-      const epoch = adapter.getEpoch?.(entityKey);
-      if (!base || !Object.is(epoch, entry.epoch)) {
-        dropEntity(entityKey);
-        continue;
-      }
-      let changed = false;
-      for (const [slotKey, slot] of Array.from(entry.slots.entries())) {
-        if (slot.phase !== "awaiting-sync") continue;
-        if (slot.isSynced && !slot.isSynced(base)) continue;
+  function reconcileEntry(entry: EntityQueueState<TEntity>, entityKey: string): void {
+    const base = adapter.getBase(entityKey);
+    const epoch = adapter.getEpoch?.(entityKey);
+    if (!base || !Object.is(epoch, entry.epoch)) {
+      (reconcilePendingKeys ??= []).push(entityKey);
+      (reconcilePendingDrop ??= []).push(true);
+      return;
+    }
+    if (entry.awaitingSyncCount === 0) return;
+    const slots = entry.slots;
+    const len = slots.length;
+    let writeIdx = 0;
+    let changed = false;
+    for (let i = 0; i < len; i += 1) {
+      const slot = slots[i];
+      if (slot.phase === "awaiting-sync" && (!slot.isSynced || slot.isSynced(base))) {
         clearTimer(slot);
-        entry.slots.delete(slotKey);
+        entry.awaitingSyncCount -= 1;
         changed = true;
+      } else {
+        if (writeIdx !== i) slots[writeIdx] = slot;
+        writeIdx += 1;
       }
-      if (changed) publish(entityKey);
+    }
+    if (changed) {
+      slots.length = writeIdx;
+      (reconcilePendingKeys ??= []).push(entityKey);
+      (reconcilePendingDrop ??= []).push(false);
+    }
+  }
+
+  function resetReconcileBuffers(): void {
+    reconcilePendingKeys = undefined;
+    reconcilePendingDrop = undefined;
+  }
+
+  function reconcile(): void {
+    if (entities.size === 0) return;
+    const prevKeys = reconcilePendingKeys;
+    const prevDrop = reconcilePendingDrop;
+    resetReconcileBuffers();
+    let pendingKeys: string[] | undefined;
+    let pendingDrop: boolean[] | undefined;
+    try {
+      entities.forEach(reconcileEntry);
+      pendingKeys = reconcilePendingKeys;
+      pendingDrop = reconcilePendingDrop;
+    } finally {
+      reconcilePendingKeys = prevKeys;
+      reconcilePendingDrop = prevDrop;
+    }
+    if (pendingKeys !== undefined && pendingDrop !== undefined) {
+      for (let i = 0; i < pendingKeys.length; i += 1) {
+        if (pendingDrop[i]) dropEntity(pendingKeys[i]);
+        else publish(pendingKeys[i]);
+      }
     }
   }
 
@@ -152,46 +247,57 @@ export function createEntityMutationQueue<TEntity>(
     version: number,
     isSynced: ((base: TEntity) => boolean) | undefined,
   ): void {
-    const slot = entry.slots.get(slotKey);
-    if (!slot || slot.version !== version) return;
+    const idx = findSlotIndex(entry.slots, slotKey);
+    if (idx === -1) return;
+    const slot = entry.slots[idx];
+    if (slot.version !== version) return;
     const base = adapter.getBase(entityKey);
     if (!base || !isSynced || isSynced(base)) {
-      clearTimer(slot);
-      entry.slots.delete(slotKey);
+      removeSlotAt(entry, idx);
       return;
     }
-    slot.phase = "awaiting-sync";
+    if (slot.phase !== "awaiting-sync") {
+      slot.phase = "awaiting-sync";
+      entry.awaitingSyncCount += 1;
+    }
     slot.isSynced = isSynced;
     clearTimer(slot);
     slot.timer = setTimeout(() => {
       const currentEntry = entities.get(entityKey);
-      const currentSlot = currentEntry?.slots.get(slotKey);
-      if (!currentEntry || !currentSlot || currentSlot.version !== version) return;
+      if (!currentEntry) return;
+      const currentIdx = findSlotIndex(currentEntry.slots, slotKey);
+      if (currentIdx === -1) return;
+      const currentSlot = currentEntry.slots[currentIdx];
+      if (currentSlot.version !== version) return;
       currentSlot.timer = undefined;
-      currentEntry.slots.delete(slotKey);
+      removeSlotAt(currentEntry, currentIdx);
       publish(entityKey);
     }, syncTimeoutMs);
   }
 
   function settleFailure(entry: EntityQueueState<TEntity>, slotKey: string, version: number): void {
-    const slot = entry.slots.get(slotKey);
-    if (!slot || slot.version !== version) return;
-    clearTimer(slot);
-    entry.slots.delete(slotKey);
+    const idx = findSlotIndex(entry.slots, slotKey);
+    if (idx === -1) return;
+    if (entry.slots[idx].version !== version) return;
+    removeSlotAt(entry, idx);
   }
 
   function hasCurrentSlot(entry: EntityQueueState<TEntity>, item: QueuedWrite<TEntity>): boolean {
-    if (item.patches.length === 0) return true;
-    return item.patches.some(
-      (patch, index) => entry.slots.get(patch.slot)?.version === item.versions[index],
-    );
+    const patchCount = item.patches.length;
+    if (patchCount === 0) return true;
+    const slots = entry.slots;
+    for (let i = 0; i < patchCount; i += 1) {
+      const idx = findSlotIndex(slots, item.patches[i].slot);
+      if (idx !== -1 && slots[idx].version === item.versions[i]) return true;
+    }
+    return false;
   }
 
   function enqueue(entry: EntityQueueState<TEntity>, item: QueuedWrite<TEntity>): void {
     if (item.patches.length === 1 && !item.barrier) {
       const targetSlot = item.patches[0].slot;
-      for (let i = entry.queue.length - 1; i >= 0; i -= 1) {
-        const existing = entry.queue[i];
+      for (let i = entry.queue.length - 1; i >= entry.queueHead; i -= 1) {
+        const existing = entry.queue[i]!;
         if (
           existing.patches.length === 1 &&
           existing.patches[0].slot === targetSlot &&
@@ -205,6 +311,23 @@ export function createEntityMutationQueue<TEntity>(
       }
     }
     entry.queue.push(item);
+  }
+
+  function dequeue(entry: EntityQueueState<TEntity>): QueuedWrite<TEntity> {
+    const item = entry.queue[entry.queueHead]!;
+    // Clear the slot reference so settled writes can be GC'd before compaction.
+    entry.queue[entry.queueHead] = undefined;
+    entry.queueHead += 1;
+    if (entry.queueHead === entry.queue.length) {
+      entry.queue.length = 0;
+      entry.queueHead = 0;
+    } else if (entry.queueHead >= 64 && entry.queueHead * 2 >= entry.queue.length) {
+      const remaining = entry.queue.length - entry.queueHead;
+      entry.queue.copyWithin(0, entry.queueHead);
+      entry.queue.length = remaining;
+      entry.queueHead = 0;
+    }
+    return item;
   }
 
   async function runOne(
@@ -245,13 +368,13 @@ export function createEntityMutationQueue<TEntity>(
     entry.running = true;
     void (async () => {
       try {
-        while (entities.get(entityKey) === entry && entry.queue.length > 0) {
-          await runOne(entityKey, entry, entry.queue.shift()!);
+        while (entities.get(entityKey) === entry && entry.queueHead < entry.queue.length) {
+          await runOne(entityKey, entry, dequeue(entry));
         }
       } finally {
         entry.running = false;
         if (entities.get(entityKey) === entry) {
-          if (entry.queue.length > 0) startIfIdle(entityKey, entry);
+          if (entry.queueHead < entry.queue.length) startIfIdle(entityKey, entry);
           else publish(entityKey);
         }
       }
@@ -267,16 +390,49 @@ export function createEntityMutationQueue<TEntity>(
         entry = undefined;
       }
       if (!entry) {
-        entry = { epoch, slots: new Map(), queue: [], running: false };
+        entry = {
+          epoch,
+          slots: [],
+          awaitingSyncCount: 0,
+          queue: [],
+          queueHead: 0,
+          running: false,
+        };
         entities.set(input.entityKey, entry);
       }
 
-      const versions = input.patches.map((patch) => {
+      const slots = entry.slots;
+      const patchCount = input.patches.length;
+      const versions: number[] = [];
+      for (let i = 0; i < patchCount; i += 1) {
+        const patch = input.patches[i];
         const version = ++nextVersion;
-        clearTimer(entry.slots.get(patch.slot));
-        entry.slots.set(patch.slot, { version, apply: patch.apply, phase: "pending" });
-        return version;
-      });
+        const idx = findSlotIndex(slots, patch.slot);
+        if (idx !== -1) {
+          const existing = slots[idx];
+          clearTimer(existing);
+          if (existing.phase === "awaiting-sync") entry.awaitingSyncCount -= 1;
+          existing.version = version;
+          existing.apply = patch.apply;
+          existing.phase = "pending";
+          existing.isSynced = undefined;
+          const last = slots.length - 1;
+          if (idx !== last) {
+            for (let j = idx; j < last; j += 1) {
+              slots[j] = slots[j + 1];
+            }
+            slots[last] = existing;
+          }
+        } else {
+          slots.push({
+            slot: patch.slot,
+            version,
+            apply: patch.apply,
+            phase: "pending",
+          });
+        }
+        versions.push(version);
+      }
 
       return new Promise<EntityWriteOutcome<TResult>>((resolve, reject) => {
         enqueue(entry, {
@@ -295,8 +451,14 @@ export function createEntityMutationQueue<TEntity>(
     clearEntity: dropEntity,
 
     clearPrefix(prefix: string): void {
-      for (const entityKey of Array.from(entities.keys())) {
-        if (entityKey.startsWith(prefix)) dropEntity(entityKey);
+      let toDrop: string[] | undefined;
+      for (const entityKey of entities.keys()) {
+        if (entityKey.startsWith(prefix)) (toDrop ??= []).push(entityKey);
+      }
+      if (toDrop !== undefined) {
+        for (let i = 0; i < toDrop.length; i += 1) {
+          dropEntity(toDrop[i]);
+        }
       }
     },
   };

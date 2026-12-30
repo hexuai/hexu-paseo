@@ -1,5 +1,5 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { hostQueryOptions } from "@/data/host-query";
 import { fakeHostRuntime } from "@/test/fake-host-runtime";
 import { commitFileDiffQueryOptions } from "./commit-file-diff-query";
@@ -7,6 +7,23 @@ import { commitFileDiffQueryOptions } from "./commit-file-diff-query";
 const file = { path: "a.ts", isNew: true, isDeleted: false, additions: 0, deletions: 0, hunks: [] };
 
 describe("commit file diff fetching", () => {
+  it("sends rename hints without changing the query key", async () => {
+    const getCommitFileDiff = vi.fn(async () => ({ file }));
+    const input = {
+      serverId: "host",
+      cwd: "/repo",
+      sha: "abc",
+      path: "a.ts",
+      enabled: true,
+    };
+    const hinted = commitFileDiffQueryOptions({ ...input, renameHint: true });
+    expect(hinted.queryKey).toEqual(commitFileDiffQueryOptions(input).queryKey);
+    await hinted.read({ getCommitFileDiff });
+    expect(getCommitFileDiff).toHaveBeenCalledWith("/repo", "abc", "a.ts", undefined, {
+      renameHint: true,
+    });
+  });
+
   it("reuses a cached commit body on remount and fetches on explicit refresh", async () => {
     const queryClient = new QueryClient();
     let calls = 0;

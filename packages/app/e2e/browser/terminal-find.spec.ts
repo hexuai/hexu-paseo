@@ -10,6 +10,12 @@ import {
   visibleTerminal,
 } from "../support/helpers/terminal-dsl";
 import { getTerminalBufferText, buildTerminalWorkspaceUrl } from "../support/helpers/terminal-perf";
+import {
+  expectMobileAgentSidebarHidden,
+  expectMobileAgentSidebarVisible,
+  expectMobileExplorerHidden,
+  expectMobileExplorerVisible,
+} from "../support/helpers/sidebar";
 
 function query(page: Page) {
   return page.getByRole("textbox", { name: "Find in pane", exact: true }).filter({ visible: true });
@@ -475,6 +481,18 @@ test.describe("terminal history with a finger", () => {
       await expectFingerDragSends(page, "TOUCH_BYTES:1b5b3c3634");
     });
   });
+
+  test("swiping left on the terminal opens Explorer", async ({ page }) => {
+    await openPhoneTouchProgram(page);
+    await expectMobileExplorerHidden(page);
+    await dragTerminalWithFinger(page, 24, () => expectMobileExplorerVisible(page), "left");
+  });
+
+  test("swiping right on the terminal opens the sidebar", async ({ page }) => {
+    await openPhoneTouchProgram(page);
+    await expectMobileAgentSidebarHidden(page);
+    await dragTerminalWithFinger(page, 24, () => expectMobileAgentSidebarVisible(page), "right");
+  });
 });
 
 async function expectFingerDragSends(page: Page, prefix: string) {
@@ -581,8 +599,9 @@ async function dragTerminalWithFinger(
   page: Page,
   moves: number,
   inspect: (state: { lineHeight: number; before: number }) => Promise<void>,
+  direction: "down" | "left" | "right" = "down",
 ) {
-  await test.step(`Drag history with ${moves} touch moves`, async () => {
+  await test.step(`Drag ${direction} with ${moves} touch moves`, async () => {
     const screen = page
       .getByTestId("terminal-surface")
       .filter({ visible: true })
@@ -595,14 +614,23 @@ async function dragTerminalWithFinger(
     const session = await page.context().newCDPSession(page);
     try {
       const start = { x: box.x + box.width / 2, y: box.y + box.height / 3 };
+      const directionX = { down: 0, left: -1, right: 1 }[direction];
+      const directionY = direction === "down" ? 1 : 0;
       await session.send("Input.dispatchTouchEvent", {
         type: "touchStart",
         touchPoints: [{ ...start, id: 1 }],
       });
       for (let step = 1; step <= moves; step++) {
+        const distance = (120 * step) / moves;
         await session.send("Input.dispatchTouchEvent", {
           type: "touchMove",
-          touchPoints: [{ x: start.x, y: start.y + (120 * step) / moves, id: 1 }],
+          touchPoints: [
+            {
+              x: start.x + directionX * distance,
+              y: start.y + directionY * distance,
+              id: 1,
+            },
+          ],
         });
       }
       // Check before lifting the finger to exclude inertial scrolling.

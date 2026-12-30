@@ -1988,6 +1988,65 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   });
 
   it.each([
+    { amount: Number.NaN, label: "NaN" },
+    { amount: Number.POSITIVE_INFINITY, label: "Infinity" },
+    { amount: -1, label: "negative" },
+  ])("drops a $label ACP cost instead of forwarding it as totalCostUsd", async ({ amount }) => {
+    const harness = connectorHarness({
+      handleRequest(instance, message) {
+        if (message.method !== "session/prompt") return false;
+        instance.notify("session/update", {
+          sessionId: "connector-session",
+          update: {
+            sessionUpdate: "usage_update",
+            used: 42,
+            size: 100,
+            cost: { amount, currency: "USD" },
+          },
+        });
+        instance.respond(message, { stopReason: "end_turn" });
+        return true;
+      },
+    });
+    const registration = runAcpProvider({
+      id: "usage-acp",
+      label: "Usage ACP",
+      connector: harness.connector,
+    });
+    const connection = await registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "first",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "hello" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) => event.type === "session.turn" && event.state === "completed",
+      );
+      const usage = events.flatMap((event) =>
+        event.type === "session.usage" ? [event.usage] : [],
+      );
+      expect(usage).toEqual([
+        { contextWindowUsedTokens: 42, contextWindowMaxTokens: 100, totalCostUsd: undefined },
+      ]);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it.each([
     { status: "failed", output: undefined, error: { message: "Tool failed" } },
     { status: "failed", output: null, error: { message: "Tool failed" } },
     {
@@ -2687,8 +2746,11 @@ lines.on("line", (line) => {
     await connection.close();
   });
 
-  it("escalates shutdown when an ACP process ignores SIGTERM", async () => {
-    const executable = await fakeAcp(`const readline = require("node:readline");
+  // Windows has no graceful signal: close() ends the process tree at once.
+  it.skipIf(process.platform === "win32")(
+    "escalates shutdown when an ACP process ignores SIGTERM",
+    async () => {
+      const executable = await fakeAcp(`const readline = require("node:readline");
 process.on("SIGTERM", () => {});
 const lines = readline.createInterface({ input: process.stdin });
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
@@ -2697,15 +2759,16 @@ lines.on("line", (line) => {
   if (message.method === "initialize") send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: message.params.protocolVersion, agentCapabilities: {} } });
   else if (message.method === "session/new") send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "native-1", modes: null, configOptions: [] } });
 });`);
-    const { connection, events } = await connect(executable, ["prompt.message"]);
-    await connection.send(openInput());
-    await waitForEvent(events, (event) => event.type === "session.ready");
+      const { connection, events } = await connect(executable, ["prompt.message"]);
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
 
-    const startedAt = Date.now();
-    await connection.close();
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(900);
-    expect(Date.now() - startedAt).toBeLessThan(2_500);
-  });
+      const startedAt = Date.now();
+      await connection.close();
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(900);
+      expect(Date.now() - startedAt).toBeLessThan(2_500);
+    },
+  );
 });
 
 async function hangingCatalogAgent(): Promise<{ executable: string; catalogCwd: string }> {
@@ -2932,16 +2995,16 @@ describe("runAcpProvider streamed chunks without messageId (#4699)", () => {
         : [],
     );
     expect(items).toEqual([
-      { id: "agent_message_chunk:1", text: "- **Current tem" },
-      { id: "agent_message_chunk:1", text: "- **Current temperature**: 25°C" },
-      { id: "agent_message_chunk:2", text: "next turn" },
-      { id: "agent_thought_chunk:3", text: "think A" },
+      { id: "agent_message_chunk:acp:first:1", text: "- **Current tem" },
+      { id: "agent_message_chunk:acp:first:1", text: "- **Current temperature**: 25°C" },
+      { id: "agent_message_chunk:acp:second:1", text: "next turn" },
+      { id: "agent_thought_chunk:acp:third:1", text: "think A" },
       {
         id: JSON.stringify(["agent_message_chunk", "m-explicit"]),
         messageId: "m-explicit",
         text: "say",
       },
-      { id: "agent_thought_chunk:4", text: "think B" },
+      { id: "agent_thought_chunk:acp:third:2", text: "think B" },
     ]);
     await connection.close();
   });
@@ -3364,7 +3427,7 @@ describe("ACP session history replay", () => {
       );
       expect(timelineProjection(events)).toEqual([
         { type: "user_message", id: "echo-1", text: "hello" },
-        { type: "assistant_message", id: "agent_message_chunk:1", text: "Acknowledged" },
+        { type: "assistant_message", id: "agent_message_chunk:acp:echo-1:1", text: "Acknowledged" },
       ]);
     } finally {
       await connection.close();

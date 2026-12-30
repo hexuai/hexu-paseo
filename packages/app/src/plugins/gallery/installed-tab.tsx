@@ -1,5 +1,5 @@
 import { router } from "expo-router";
-import { useCallback, useMemo, type ReactNode } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -16,6 +16,7 @@ import { PluginHostMenu } from "./host-menu";
 import { OfflineHosts } from "./host-states";
 import { installedPluginChoice, type InstallTarget } from "./install-target";
 import {
+  installedPluginIcon,
   installedVersion,
   listingAuthor,
   listingAuthorAvatar,
@@ -36,6 +37,8 @@ import { PluginRow, type PluginRowNote } from "./plugin-row";
 import type { MergedPluginDirectory } from "./queries";
 import { buildPluginPageRoute } from "./routes";
 import type { PluginGallery } from "./use-plugin-gallery";
+
+export const INSTALLED_PAGE = 50;
 
 export function installedPluginDescription(
   plugin: PluginListItem,
@@ -95,7 +98,7 @@ function useEntryRow({ entry, listing, directory }: EntryRowProps) {
   }, [directory, listingId, serverId]);
   return {
     name,
-    icon: listing?.icon,
+    icon: installedPluginIcon(entry.plugin) ?? listing?.icon,
     accessibilityLabel: name,
     onPress: open,
     onPrepareOpen: prepare,
@@ -315,6 +318,71 @@ function InstalledEverywhereRow({
   );
 }
 
+/**
+ * Installed plugins in pages: mounting hundreds of rows at once makes switching to Installed
+ * and typing in search lag. A new query starts again at the first page.
+ */
+function InstalledList({
+  gallery,
+  rows,
+  directory,
+  single,
+  hasQuery,
+  onInstall,
+  onBrowse,
+}: {
+  gallery: PluginGallery;
+  rows: readonly { entry: PluginAcrossHosts; listing?: PluginListing }[];
+  directory: MergedPluginDirectory;
+  single: boolean;
+  hasQuery: boolean;
+  onInstall(entry: PluginAcrossHosts, hosts: readonly PluginHost[]): void;
+  onBrowse?: () => void;
+}) {
+  const { t } = useTranslation();
+  const [limit, setLimit] = useState(INSTALLED_PAGE);
+  const showMore = useCallback(() => setLimit((value) => value + INSTALLED_PAGE), []);
+  if (rows.length === 0) {
+    return (
+      <SettingsCard testID="plugin-installed-list">
+        <View style={styles.empty}>
+          <Text style={styles.emptyText}>
+            {hasQuery
+              ? t("settings.plugins.gallery.empty.noMatches")
+              : t("settings.plugins.states.empty")}
+          </Text>
+          {hasQuery || !onBrowse ? null : (
+            <Button variant="outline" onPress={onBrowse}>
+              {t("settings.plugins.gallery.actions.browse")}
+            </Button>
+          )}
+        </View>
+      </SettingsCard>
+    );
+  }
+  return (
+    <>
+      <SettingsCard testID="plugin-installed-list">
+        {rows.slice(0, limit).map(({ entry, listing }) => {
+          const row = { gallery, entry, listing, directory };
+          return single ? (
+            <InstalledRow key={entry.id} {...row} copy={entry.copies[0]!} />
+          ) : (
+            <InstalledEverywhereRow key={entry.id} {...row} onInstall={onInstall} />
+          );
+        })}
+      </SettingsCard>
+      {rows.length > limit ? (
+        <View style={styles.more}>
+          <Button variant="outline" onPress={showMore} testID="plugin-installed-more">
+            {t("settings.plugins.gallery.actions.showMore")}
+          </Button>
+        </View>
+      ) : null}
+    </>
+  );
+}
+
 /** What a section can do to all its rows. Its label ends on the card's edge, like the offline note. */
 function SectionAction({ label, onPress }: { label: string; onPress(): void }) {
   return (
@@ -398,31 +466,16 @@ export function InstalledTab({
         </SettingsSection>
       ) : null}
       <SettingsSection title={t("settings.plugins.gallery.sections.installed")} trailing={offline}>
-        <SettingsCard testID="plugin-installed-list">
-          {shown.length > 0 ? (
-            shown.map(({ entry, listing }) => {
-              const row = { gallery, entry, listing, directory };
-              return single ? (
-                <InstalledRow key={entry.id} {...row} copy={entry.copies[0]!} />
-              ) : (
-                <InstalledEverywhereRow key={entry.id} {...row} onInstall={install} />
-              );
-            })
-          ) : (
-            <View style={styles.empty}>
-              <Text style={styles.emptyText}>
-                {normalizedQuery
-                  ? t("settings.plugins.gallery.empty.noMatches")
-                  : t("settings.plugins.states.empty")}
-              </Text>
-              {normalizedQuery || !onBrowse ? null : (
-                <Button variant="outline" onPress={onBrowse}>
-                  {t("settings.plugins.gallery.actions.browse")}
-                </Button>
-              )}
-            </View>
-          )}
-        </SettingsCard>
+        <InstalledList
+          key={normalizedQuery}
+          gallery={gallery}
+          rows={shown}
+          directory={directory}
+          single={single}
+          hasQuery={Boolean(normalizedQuery)}
+          onInstall={install}
+          onBrowse={onBrowse}
+        />
       </SettingsSection>
     </>
   );
@@ -432,6 +485,10 @@ const styles = StyleSheet.create((theme) => ({
   badges: { flexDirection: "row", gap: theme.spacing[2], marginVertical: -theme.spacing[1] },
   empty: { padding: theme.spacing[6], alignItems: "center", gap: theme.spacing[3] },
   emptyText: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
+  more: {
+    alignItems: "center",
+    marginTop: theme.spacing[3],
+  },
   // Only the label shows, so the padding and border around it hang past the card's edge.
   sectionAction: { marginRight: -(theme.spacing[3] + 1) },
 }));

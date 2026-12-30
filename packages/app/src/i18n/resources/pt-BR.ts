@@ -384,6 +384,8 @@ export const ptBR: TranslationResources = {
   agentStream: {
     empty: "Comece a conversar com este agente...",
     scrollToBottom: "Rolar para o fim",
+    outlineOlder: "Mensagens anteriores",
+    outlineNewer: "Mensagens mais recentes",
     historyLoadFailed: "Não foi possível carregar o histórico do agente",
     messageCapped: "Esta mensagem foi truncada ({{bytes}} bytes).",
     permission: {
@@ -783,6 +785,8 @@ export const ptBR: TranslationResources = {
         subtitle: "Abra este workspace no Electron para usar o navegador integrado.",
       },
       session: "Sessão do navegador {{browserId}}",
+      localOnly:
+        "Digite uma URL localhost para visualizá-la aqui. Outros sites abrem no seu navegador.",
       profiles: {
         default: "Padrão",
         label: "Perfil do navegador: {{profile}}",
@@ -1513,6 +1517,7 @@ export const ptBR: TranslationResources = {
       heading: "Exibição",
       sort: {
         label: "Ordenação",
+        name: "Nome",
         created: "Criação",
         manual: "Manual",
         lastPrompt: "Último prompt",

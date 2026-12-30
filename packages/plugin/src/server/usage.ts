@@ -153,7 +153,10 @@ export function windowFromUsedPct(input: {
   resetsAt?: string | null;
   tone?: UsageWindow["tone"];
 }): UsageWindow {
-  const usedPct = typeof input.utilizationPct === "number" ? input.utilizationPct : null;
+  const usedPct =
+    typeof input.utilizationPct === "number" && Number.isFinite(input.utilizationPct)
+      ? Math.max(0, input.utilizationPct)
+      : null;
   const window: UsageWindow = {
     id: input.id,
     label: input.label,
@@ -174,6 +177,7 @@ export function windowFromUsedPct(input: {
  * Named API fields (weekly, monthly, etc.) use windowFromUsedPct instead.
  */
 export function windowFromReportedDuration(input: {
+  /** Whole seconds only: a fractional duration would mint a non-identity id like `1.5s`. */
   durationSeconds: number | null;
   /** Stable quota identity and provider name for a model- or feature-scoped limit. */
   scope?: { id: string; label: string };
@@ -186,7 +190,7 @@ export function windowFromReportedDuration(input: {
 }): UsageWindow {
   const reported = input.durationSeconds;
   const duration =
-    reported !== null && Number.isFinite(reported) && reported > 0 ? reported : undefined;
+    reported !== null && Number.isSafeInteger(reported) && reported > 0 ? reported : undefined;
   const name = duration === undefined ? input.unknown : durationWindowName(duration);
   const scope = input.scope;
   return windowFromUsedPct({
@@ -226,7 +230,7 @@ function durationWindowName(seconds: number): { id: string; label: string; short
  * what the bars render today below their thresholds.
  */
 export function toneFromUsedPct(usedPct: number | null | undefined): UsageWindow["tone"] {
-  if (typeof usedPct !== "number") return "default";
+  if (typeof usedPct !== "number" || !Number.isFinite(usedPct)) return "default";
   if (usedPct > 90) return "danger";
   if (usedPct >= 70) return "warning";
   return "ok";
@@ -240,7 +244,7 @@ export function toneFromUsedPct(usedPct: number | null | undefined): UsageWindow
 export function balanceToneFromRemaining(
   remaining: number | null | undefined,
 ): UsageBalance["tone"] {
-  if (typeof remaining !== "number") return "default";
+  if (typeof remaining !== "number" || !Number.isFinite(remaining)) return "default";
   if (remaining <= 0) return "danger";
   return "ok";
 }
@@ -250,7 +254,15 @@ export function usedPctOf(
   used: number | null | undefined,
   limit: number | null | undefined,
 ): number | null {
-  if (typeof used !== "number" || typeof limit !== "number" || limit <= 0) return null;
+  if (
+    typeof used !== "number" ||
+    typeof limit !== "number" ||
+    !Number.isFinite(used) ||
+    !Number.isFinite(limit) ||
+    limit <= 0 ||
+    used < 0
+  )
+    return null;
   return (used / limit) * 100;
 }
 

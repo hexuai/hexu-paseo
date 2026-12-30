@@ -254,6 +254,7 @@ describe("AdaptiveModalSheet one wide dialog replacing another", () => {
 
     expect(getComputedStyle(overlay("first")!).pointerEvents).toBe("none");
     expect(card("first")).not.toBeNull();
+    expect(card("first")!.getBoundingClientRect().width).toBe(0);
   });
 
   it("fades the dim out once, and lets the first dialog go, when the second one closes", async () => {

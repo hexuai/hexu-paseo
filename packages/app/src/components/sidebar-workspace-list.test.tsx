@@ -1,6 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "@testing-library/react";
 import {
   createWorkspaceVisibilityPolicy,
@@ -322,15 +323,19 @@ async function renderProbe(
   return { root, container };
 }
 
+const queryClient = new QueryClient();
+
 function renderSidebarFrame(
   root: Root,
   counts: RenderCounts,
   routeStore: MemoryRouteLocationStore,
 ) {
   root.render(
-    <RouteLocationProvider store={routeStore}>
-      <SidebarFrameProbe counts={counts} />
-    </RouteLocationProvider>,
+    <QueryClientProvider client={queryClient}>
+      <RouteLocationProvider store={routeStore}>
+        <SidebarFrameProbe counts={counts} />
+      </RouteLocationProvider>
+    </QueryClientProvider>,
   );
 }
 

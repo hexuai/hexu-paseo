@@ -315,6 +315,7 @@ export function useIsolatedBottomSheetVisibility({
   visible,
   isEnabled,
   onClose,
+  onPresented,
   onBack,
   onDismissed,
   handlesBack = true,
@@ -324,6 +325,7 @@ export function useIsolatedBottomSheetVisibility({
   /** False while the sheet stays up without answering Back or dismissal, as a held dialog does. */
   handlesBack?: boolean;
   onClose: () => void;
+  onPresented?: () => void;
   /** Offered Android Back before it closes the sheet; returns true when it handled the press. */
   onBack?: () => boolean;
   /** Runs after the sheet has finished dismissing. */
@@ -331,6 +333,8 @@ export function useIsolatedBottomSheetVisibility({
 }) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onPresentedRef = useRef(onPresented);
+  onPresentedRef.current = onPresented;
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
 
@@ -338,6 +342,7 @@ export function useIsolatedBottomSheetVisibility({
     () =>
       createBottomSheetVisibilityTracker({
         onClose: () => onCloseRef.current(),
+        onPresented: () => onPresentedRef.current?.(),
         backPress: systemBackPress,
         onBack: () => onBackRef.current?.() ?? false,
       }),

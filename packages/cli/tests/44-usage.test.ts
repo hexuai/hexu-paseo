@@ -60,7 +60,11 @@ export default function contribute(server) {
   );
   const client = await connectToDaemon({ target: { kind: "instance", home: context.paseoHome } });
   try {
-    await client.patchDaemonConfig({ pluginsEnabled: true });
+    // An installed `agy` reports an account whose fetch time changes between the lists below.
+    await client.patchDaemonConfig({
+      pluginsEnabled: true,
+      providers: { antigravity: { enabled: false } },
+    });
     await client.installDirectoryPlugin(directory, "cli-usage");
   } finally {
     await client.close();

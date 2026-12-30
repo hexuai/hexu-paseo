@@ -25,7 +25,7 @@ export interface ResolvedCellStyle {
 export interface TerminalCellStyleResolver {
   readonly backgroundColor: number;
   readonly cursorColor: number;
-  resolve(cell: TerminalCell): ResolvedCellStyle;
+  resolve(cell: TerminalCell, into?: ResolvedCellStyle): ResolvedCellStyle;
 }
 
 export const NATIVE_TERMINAL_SELECTION_COLORS = {
@@ -162,24 +162,16 @@ function resolveColor(input: {
   const mode = input.mode ?? DEFAULT_COLOR_MODE;
   const value = input.value ?? 0;
 
-  if (mode === ANSI_COLOR_MODE || mode === INDEXED_COLOR_MODE) {
-    return input.palette[value] ?? input.fallback;
+  if (resolvedMode === ANSI_COLOR_MODE || resolvedMode === INDEXED_COLOR_MODE) {
+    return palette[resolvedValue] ?? fallback;
   }
-  if (mode === RGB_COLOR_MODE) {
-    return rgbColor(value);
+  if (resolvedMode === RGB_COLOR_MODE) {
+    return rgbColor(resolvedValue);
   }
-  return input.fallback;
+  return fallback;
 }
 
-function cellFlags(cell: TerminalCell): number {
-  let flags = 0;
-  if (cell.bold) flags |= PASEO_TERMINAL_STYLE_FLAGS.bold;
-  if (cell.italic) flags |= PASEO_TERMINAL_STYLE_FLAGS.italic;
-  if (cell.underline) flags |= PASEO_TERMINAL_STYLE_FLAGS.underline;
-  if (cell.strikethrough) flags |= PASEO_TERMINAL_STYLE_FLAGS.strikethrough;
-  if (cell.dim) flags |= PASEO_TERMINAL_STYLE_FLAGS.dim;
-  return flags;
-}
+// cellFlags inlined into resolve(): the frame builder calls resolve once per cell.
 
 export function createTerminalCellStyleResolver(theme: TerminalTheme): TerminalCellStyleResolver {
   const colors = resolveTerminalThemeColors(theme);

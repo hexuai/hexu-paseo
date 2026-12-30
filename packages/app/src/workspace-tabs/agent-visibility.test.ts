@@ -6,8 +6,10 @@ import { createWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import {
   buildWorkspaceTabSnapshot,
   createWorkspaceAgentVisibilitySelector,
+  createWorkspacePendingDraftSelector,
   deriveWorkspaceAgentVisibility,
   ForeignAgentIds,
+  hasForeignWorkspaceOwner,
   shouldPruneWorkspaceAgentTab,
   workspaceAgentVisibilityEqual,
 } from "@/workspace-tabs/agent-visibility";
@@ -276,6 +278,48 @@ describe("workspace agent visibility", () => {
     expect(foreignAmong(result.foreignAgentIds, ["own", "foreign", "unknown"])).toEqual(
       new Set([foreign.id]),
     );
+  });
+
+  it("checks foreign ownership by ID without collecting foreign agent IDs", () => {
+    const foreign = makeAgent({ id: "foreign", cwd: "/repo", workspaceId: "other" });
+    const peerDetail = makeAgent({ id: "peer-detail", cwd: "/repo", workspaceId: "other" });
+    const replacement = { ...foreign, workspaceId: WORKSPACE_ID };
+    const agents = new Map([[foreign.id, replacement]]);
+    const session = {
+      agents,
+      agentDetails: new Map([
+        [foreign.id, foreign],
+        [peerDetail.id, peerDetail],
+      ]),
+      agentIndex: updateSessionAgentIndex({
+        index: createSessionAgentIndex(),
+        serverId: "host",
+        previous: new Map(),
+        next: agents,
+      }),
+    };
+    const select = createWorkspaceAgentVisibilitySelector({
+      serverId: "host",
+      workspaceId: WORKSPACE_ID,
+      foreignAgentCandidates: new Set([foreign.id, peerDetail.id]),
+    });
+    const before = select({ sessions: { host: session } });
+    expect(foreignAmong(before.foreignAgentIds, [foreign.id, peerDetail.id])).toEqual(
+      new Set([peerDetail.id]),
+    );
+    expect(hasForeignWorkspaceOwner(session, WORKSPACE_ID, foreign.id)).toBe(false);
+    expect(hasForeignWorkspaceOwner(session, WORKSPACE_ID, peerDetail.id)).toBe(true);
+    expect(hasForeignWorkspaceOwner(session, WORKSPACE_ID, "absent")).toBe(false);
+
+    const other = { ...peerDetail, id: "other" };
+    const unrelated = {
+      ...session,
+      agentDetails: new Map(session.agentDetails).set(other.id, other),
+    };
+    expect(select({ sessions: { host: unrelated } })).toBe(before);
+    const next = { ...session, agentDetails: new Map() };
+    expect(select({ sessions: { host: next } })).not.toBe(before);
+    expect(hasForeignWorkspaceOwner(next, WORKSPACE_ID, peerDetail.id)).toBe(false);
   });
 
   it("recognizes foreign historical ownership without making archived or unknown agents foreign", () => {
@@ -621,6 +665,34 @@ describe("workspace agent visibility", () => {
       useSessionStore.getState().clearSession(SERVER_ID);
     });
 
+    it("reuses visibility across known nonstructural updates and refreshes after an archive", () => {
+      const agents = new Map([
+        [parent.id, parent],
+        [otherWorkspace.id, otherWorkspace],
+      ]);
+      seedSession(agents);
+      const store = useSessionStore.getState();
+      const select = createWorkspaceAgentVisibilitySelector({
+        serverId: SERVER_ID,
+        workspaceId: WORKSPACE_ID,
+      });
+      const before = select(useSessionStore.getState());
+      const withTitle = new IterationCountingMap(agents);
+      withTitle.set(otherWorkspace.id, { ...otherWorkspace, title: "Updated" });
+      store.setAgents(SERVER_ID, withTitle, otherWorkspace.id);
+      const withUsage = new IterationCountingMap(withTitle);
+      withUsage.set(parent.id, { ...parent, updatedAt: new Date() });
+      store.setAgents(SERVER_ID, withUsage, parent.id);
+      const iterations = withUsage.iterations;
+      expect(select(useSessionStore.getState())).toBe(before);
+      expect(withUsage.iterations).toBe(iterations);
+
+      const archived = new IterationCountingMap(withUsage);
+      archived.set(parent.id, { ...parent, archivedAt: new Date() });
+      store.setAgents(SERVER_ID, archived, parent.id);
+      expect(select(useSessionStore.getState()).activeAgentIds.has(parent.id)).toBe(false);
+    });
+
     it("returns the cached result without walking agents when a stream tick leaves them unchanged", () => {
       // Copies: watching reads rewrites the objects, and other tests share these fixtures.
       const agents = new IterationCountingMap<string, Agent>([
@@ -782,4 +854,26 @@ describe("workspace agent visibility", () => {
       expect(workspaceAgentVisibilityEqual(a, b)).toBe(true);
     });
   });
+});
+
+it("selects active pending creates only from drafts in this workspace and host", () => {
+  const select = createWorkspacePendingDraftSelector(
+    [{ target: { kind: "agent", agentId: "a" } }, { target: { kind: "draft", draftId: "draft" } }],
+    "host",
+  );
+  const pending = {
+    draftId: "draft",
+    serverId: "host",
+    workspaceId: "workspace",
+    agentId: null,
+    clientMessageId: "message",
+    text: "",
+    timestamp: 0,
+    lifecycle: "active" as const,
+  };
+  const unrelated = { ...pending, draftId: "unrelated" };
+  expect(select({ pendingByDraftId: { unrelated } })).toBe(false);
+  expect(select({ pendingByDraftId: { draft: { ...pending, serverId: "other" } } })).toBe(false);
+  expect(select({ pendingByDraftId: { draft: { ...pending, lifecycle: "sent" } } })).toBe(false);
+  expect(select({ pendingByDraftId: { draft: pending, unrelated } })).toBe(true);
 });

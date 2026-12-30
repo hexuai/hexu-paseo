@@ -30,6 +30,14 @@ function resolvePackageRootFromDir(startDir: string, packageName: string): strin
 }
 
 function resolveDaemonRunnerEntry(): string {
+  if ("paseoAot" in globalThis || import.meta.url.startsWith("file:///$bunfs/")) {
+    const entry = resolveServerRunnerFromDir(
+      path.join(path.dirname(process.execPath), "packages/server"),
+    );
+    if (!entry || !existsSync(entry))
+      throw new Error("Missing paseo-bun runtime; install the entire distribution directory.");
+    return entry;
+  }
   const serverExportPath = require.resolve("@getpaseo/server");
   const serverRoot = resolvePackageRootFromDir(path.dirname(serverExportPath), "@getpaseo/server");
   if (!serverRoot) {

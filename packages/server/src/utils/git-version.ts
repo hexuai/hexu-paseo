@@ -1,3 +1,4 @@
+import { getConfiguredGitExecutable } from "./run-git-command.js";
 import { execCommand } from "./spawn.js";
 
 export interface GitVersion {
@@ -21,13 +22,23 @@ export function isGitVersionAtLeast(
 }
 
 let cachedGitVersion: Promise<GitVersion | null> | null = null;
+let cachedGitExecutable: string | null = null;
 
-/** Reads `git --version` once per process. */
+export function resetCachedGitVersion(): void {
+  cachedGitVersion = null;
+  cachedGitExecutable = null;
+}
+
+/** Reads `<git|ugit> --version` once per configured git executable. */
 export function readGitVersion(): Promise<GitVersion | null> {
-  // Started like every daemon git command, directly and without a PATH lookup in Node.
-  cachedGitVersion ??= execCommand("git", ["--version"], { shell: false }).then(
-    ({ stdout }) => parseGitVersion(stdout),
-    () => null,
-  );
+  const executable = getConfiguredGitExecutable();
+  if (cachedGitVersion === null || cachedGitExecutable !== executable) {
+    cachedGitExecutable = executable;
+    // Started like every daemon git command, directly and without a PATH lookup in Node.
+    cachedGitVersion = execCommand(executable, ["--version"], { shell: false }).then(
+      ({ stdout }) => parseGitVersion(stdout),
+      () => null,
+    );
+  }
   return cachedGitVersion;
 }

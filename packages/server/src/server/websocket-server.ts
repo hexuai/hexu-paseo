@@ -1,3 +1,4 @@
+import { jsonStructurallyEqual } from "./sync/versioned-collection.js";
 import {
   FrameTransport,
   FrameTransportProtocolError,
@@ -73,7 +74,7 @@ import { join } from "path";
 import { getCachedHostMachineKind } from "./host-machine-kind.js";
 import { getHostName } from "./host-name.js";
 import { randomUUID } from "node:crypto";
-import { monitorEventLoopDelay } from "node:perf_hooks";
+import { EventLoopDelayMonitor } from "./websocket/event-loop-delay.js";
 import type {
   AgentAttentionEvent,
   AgentManager,
@@ -700,7 +701,7 @@ function areServerCapabilitiesEqual(
   current: ServerCapabilities | undefined,
   next: ServerCapabilities | undefined,
 ): boolean {
-  return JSON.stringify(current ?? null) === JSON.stringify(next ?? null);
+  return jsonStructurallyEqual(current ?? null, next ?? null);
 }
 
 function bufferFromWsData(data: Buffer | ArrayBuffer | Buffer[] | string): Buffer {
@@ -1055,7 +1056,7 @@ export class VoiceAssistantWebSocketServer {
   private runtimeMetricsInterval: ReturnType<typeof setInterval> | null = null;
   private applicationSocketLeaseInterval: ReturnType<typeof setInterval> | null = null;
   private readonly applicationSocketLease = new ApplicationSocketLease<WebSocketLike>();
-  private eventLoopDelayMonitor: ReturnType<typeof monitorEventLoopDelay> | null = null;
+  private eventLoopDelayMonitor: EventLoopDelayMonitor | null = null;
   private unsubscribeSpeechReadiness: (() => void) | null = null;
   private unsubscribeDaemonConfigChange: (() => void) | null = null;
   private unsubscribePasswordChange: (() => void) | null = null;
@@ -1517,8 +1518,7 @@ export class VoiceAssistantWebSocketServer {
 
   private startRuntimeMetricsInterval(): void {
     this.suspendGapDetector.start();
-    this.eventLoopDelayMonitor = monitorEventLoopDelay({ resolution: 10 });
-    this.eventLoopDelayMonitor.enable();
+    this.eventLoopDelayMonitor = new EventLoopDelayMonitor();
     const runtimeMetricsInterval = setInterval(() => {
       this.flushRuntimeMetrics();
     }, WS_RUNTIME_METRICS_FLUSH_MS);
@@ -1542,18 +1542,7 @@ export class VoiceAssistantWebSocketServer {
   // Main-loop stall visibility: terminal frames and agent traffic share one event
   // loop, so delay percentiles here are the ground truth for "the daemon is busy".
   private snapshotEventLoopDelay(): { p50Ms: number; p99Ms: number; maxMs: number } | null {
-    const monitor = this.eventLoopDelayMonitor;
-    if (!monitor) {
-      return null;
-    }
-    const toMs = (nanoseconds: number): number => Math.round(nanoseconds / 1e5) / 10;
-    const snapshot = {
-      p50Ms: toMs(monitor.percentile(50)),
-      p99Ms: toMs(monitor.percentile(99)),
-      maxMs: toMs(monitor.max),
-    };
-    monitor.reset();
-    return snapshot;
+    return this.eventLoopDelayMonitor?.snapshot() ?? null;
   }
 
   private verifyWsUpgrade(
@@ -1888,7 +1877,7 @@ export class VoiceAssistantWebSocketServer {
     }
     this.applicationSocketLease.clear();
     this.flushRuntimeMetrics({ final: true });
-    this.eventLoopDelayMonitor?.disable();
+    this.eventLoopDelayMonitor?.stop();
     this.eventLoopDelayMonitor = null;
 
     const uniqueConnections = this.snapshotSessionConnections();
@@ -1952,8 +1941,54 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  private canDeliverJsonToSocket(
+    ws: WebSocketLike,
+    message: WSOutboundMessage,
+    reportRejection: boolean,
+  ): boolean {
+    if (
+      message.type === "session" &&
+      this.sessions.get(ws)?.session.delivery.permits(ws, message.message) !== true
+    ) {
+      this.incrementRuntimeCounter("applicationJsonRejected");
+      // Legacy broadcasts intentionally exclude modern sockets. Targeted failures are bugs.
+      if (reportRejection)
+        this.logger.warn(
+          {
+            messageType: message.message.type,
+            status: message.message.type === "status" ? message.message.payload.status : undefined,
+          },
+          "ws_application_delivery_denied",
+        );
+      return false;
+    }
+    return this.ensureOutboundCapacity(ws, 0);
+  }
+
+  private serializeOutboundJson(
+    message: WSOutboundMessage,
+    replySockets?: WebSocketLike[],
+  ): { payload: string; bytes: number } | null {
+    let payload: string;
+    try {
+      payload = JSON.stringify(message);
+    } catch (err) {
+      this.logger.warn({ err }, "ws_serialize_failed");
+      if (replySockets) {
+        this.answerUnserializableReply(replySockets, message, err);
+      }
+      return null;
+    }
+    return { payload, bytes: outboundFrameByteLength(payload) };
+  }
+
   private sendToClient(ws: WebSocketLike, message: WSOutboundMessage): void {
-    this.sendMessageToSockets([ws], message, true);
+    if (!this.canDeliverJsonToSocket(ws, message, true)) return;
+    const serialized = this.serializeOutboundJson(message);
+    if (!serialized) return;
+    this.sendFrameToClient(ws, serialized.payload, serialized.bytes, () => {
+      this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
+    });
   }
 
   private sendMessageToSockets(
@@ -1984,40 +2019,22 @@ export class VoiceAssistantWebSocketServer {
     message: WSOutboundMessage,
     reportRejection: boolean,
   ): { sockets: WebSocketLike[]; payload: string; bytes: number } | null {
-    const writableSockets = [...sockets].filter((ws) => {
-      if (
-        message.type === "session" &&
-        this.sessions.get(ws)?.session.delivery.permits(ws, message.message) !== true
-      ) {
-        this.incrementRuntimeCounter("applicationJsonRejected");
-        // Legacy broadcasts intentionally exclude modern sockets. Targeted failures are bugs.
-        if (reportRejection)
-          this.logger.warn(
-            {
-              messageType: message.message.type,
-              status:
-                message.message.type === "status" ? message.message.payload.status : undefined,
-            },
-            "ws_application_delivery_denied",
-          );
-        return false;
+    const writableSockets: WebSocketLike[] = [];
+    for (const ws of sockets) {
+      if (this.canDeliverJsonToSocket(ws, message, reportRejection)) {
+        writableSockets.push(ws);
       }
-      return this.ensureOutboundCapacity(ws, 0);
-    });
+    }
     if (writableSockets.length === 0) {
       return null;
     }
 
-    let payload: string;
-    try {
-      payload = JSON.stringify(message);
-    } catch (err) {
-      this.logger.warn({ err }, "ws_serialize_failed");
-      this.answerUnserializableReply(writableSockets, message, err);
+    const serialized = this.serializeOutboundJson(message, writableSockets);
+    if (!serialized) {
       return null;
     }
 
-    return { sockets: writableSockets, payload, bytes: outboundFrameByteLength(payload) };
+    return { sockets: writableSockets, payload: serialized.payload, bytes: serialized.bytes };
   }
 
   // Dropping a reply leaves its caller waiting for the RPC timeout. These sockets were already
@@ -2080,10 +2097,11 @@ export class VoiceAssistantWebSocketServer {
         onProtocolError: () => {
           ws.close(1002, "Invalid frame transport");
         },
-        send: (frame, waitForDrain) => {
+        send: (frame, waitForDrain, frameBytes) => {
           const params = {
             socket: ws,
             frame,
+            frameBytes,
             onHighWater: () => this.closeAtOutboundHighWater(ws),
           };
           if (waitForDrain)
@@ -2126,10 +2144,15 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocketLike,
     message: WSOutboundMessage,
   ): Promise<void> {
-    const prepared = this.prepareJsonDelivery([ws], message, true);
-    if (!prepared) throw new Error("Source message delivery unavailable");
+    if (!this.canDeliverJsonToSocket(ws, message, true)) {
+      throw new Error("Source message delivery unavailable");
+    }
+    const serialized = this.serializeOutboundJson(message);
+    if (!serialized) {
+      throw new Error("Source message delivery unavailable");
+    }
     try {
-      await this.sendSocketFrame(ws, prepared.payload, prepared.bytes, true);
+      await this.sendSocketFrame(ws, serialized.payload, serialized.bytes, true);
       this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
     } catch (err) {
       this.logger.warn({ err }, "ws_send_failed");
@@ -3551,8 +3574,7 @@ export class VoiceAssistantWebSocketServer {
     // state cannot leak. Remove after 2027-01-12.
     existing.session.updateClientCapabilities(newClientCapabilities, ws, newAppVersion);
     if (
-      JSON.stringify(existing.clientCapabilities ?? null) !==
-      JSON.stringify(newClientCapabilities ?? null)
+      !jsonStructurallyEqual(existing.clientCapabilities ?? null, newClientCapabilities ?? null)
     ) {
       existing.clientCapabilities = newClientCapabilities;
     }
@@ -3860,6 +3882,7 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain advertisement.
         projectedSubagentTimeline: true,
         wholeTurnTimeline: true,
+        timelinePromptPages: true,
         // COMPAT(providerSubagentNesting): added in v0.7, remove gate after 2027-03-04.
         providerSubagentNesting: true,
         // COMPAT(workspacePinning): added in v0.1.107, remove gate after 2027-01-12.

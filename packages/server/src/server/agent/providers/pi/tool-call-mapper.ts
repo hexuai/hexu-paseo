@@ -238,7 +238,6 @@ function parsePiToolResultContent(rawContent: unknown): PiToolResultContent[] | 
   }
   return normalizedContent ?? (rawContent as PiToolResultContent[]);
 }
-
 function isValidPiToolResultDetails(value: unknown): boolean {
   if (!isRecord(value)) return false;
   return value.diff === undefined || typeof value.diff === "string";

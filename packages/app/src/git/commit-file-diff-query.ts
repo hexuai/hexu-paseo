@@ -7,13 +7,20 @@ export function commitFileDiffQueryOptions(input: {
   cwd: string;
   sha: string;
   path: string;
+  renameHint?: boolean;
   enabled: boolean;
 }) {
   return {
     serverId: input.serverId,
     queryKey: checkoutCommitFileDiffQueryKey(input.serverId, input.cwd, input.sha, input.path),
     read: (client: Pick<DaemonClient, "getCommitFileDiff">) =>
-      client.getCommitFileDiff(input.cwd, input.sha, input.path),
+      client.getCommitFileDiff(
+        input.cwd,
+        input.sha,
+        input.path,
+        undefined,
+        input.renameHint ? { renameHint: true } : undefined,
+      ),
     enabled: input.enabled,
     gcTime: COMMIT_FILE_DIFF_STALE_TIME,
     // Only successful file bodies are immutable. Null/error results can recover.

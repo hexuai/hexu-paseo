@@ -99,7 +99,8 @@ export interface WorkspaceUpdatesService {
 
 export interface WorkspaceUpdatesServiceDeps {
   workspaceRegistry: Pick<WorkspaceRegistry, "get" | "listActive" | "isBroadcastDeferred">;
-  workspaceDirectory: Pick<WorkspaceDirectory, "matchesFilter" | "listEmptyProjects">;
+  workspaceDirectory: Pick<WorkspaceDirectory, "matchesFilter" | "listEmptyProjects"> &
+    Partial<Pick<WorkspaceDirectory, "getEmptyProject">>;
   describeWorkspaces(
     workspaceIds: Iterable<string>,
   ): Promise<Map<string, WorkspaceDescriptorPayload>>;
@@ -296,9 +297,11 @@ export function createWorkspaceUpdatesService(
     if (!archivedWorkspace || archivedWorkspace.projectId === null) {
       return null;
     }
-    const emptyProject = (await deps.workspaceDirectory.listEmptyProjects()).find(
-      (project) => project.projectId === archivedWorkspace.projectId,
-    );
+    const emptyProject = deps.workspaceDirectory.getEmptyProject
+      ? await deps.workspaceDirectory.getEmptyProject(archivedWorkspace.projectId)
+      : (await deps.workspaceDirectory.listEmptyProjects()).find(
+          (project) => project.projectId === archivedWorkspace.projectId,
+        );
     return emptyProject ? { emptyProject } : null;
   }
 

@@ -15,10 +15,12 @@ import {
   processTimelineResponse,
   processAgentStreamEvent,
   processAgentStreamEvents,
+  retireForPage,
   type ProcessTimelineResponseInput,
   type ProcessAgentStreamEventInput,
   type AgentStreamReducerEvent,
   type TimelineCursor,
+  type TimelineRetirement,
 } from "./session-stream-reducers";
 
 it("keeps streamed reasoning together while the initial history is loading", () => {
@@ -6169,6 +6171,149 @@ describe("turn metrics", () => {
       { kind: "user_message", turnMetrics: undefined },
       { kind: "tool_call", turnMetrics: undefined },
     ]);
+  });
+});
+
+describe("retireForPage equivalence", () => {
+  function baselineRetireForPage(input: {
+    payload: { epoch: string; retirements?: TimelineRetirement[] };
+    tail: StreamItem[];
+    head: StreamItem[];
+  }): { tail: StreamItem[]; head: StreamItem[] } {
+    let tail = input.tail;
+    let head = input.head;
+    for (const retirement of input.payload.retirements ?? []) {
+      const isRetired = (item: StreamItem) => {
+        const position = item.timelineCursor;
+        return (
+          position?.epoch === input.payload.epoch &&
+          position.anchorSeq >= retirement.retireFromSeq &&
+          position.anchorSeq < retirement.seq
+        );
+      };
+      const nextTail = tail.filter((item) => !isRetired(item));
+      const nextHead = head.filter((item) => !isRetired(item));
+      tail = nextTail.length === tail.length ? tail : nextTail;
+      head = nextHead.length === head.length ? head : nextHead;
+    }
+    return { tail, head };
+  }
+
+  it("matches baseline on multi-retirement pages with overlapping, adjacent, unsorted, and empty ranges", () => {
+    const epoch = "epoch-retire-multi";
+    const tail: StreamItem[] = [];
+    const head: StreamItem[] = [];
+
+    for (let i = 0; i < 1_200; i += 1) {
+      const seq = i * 2 + 1;
+      const itemEpoch = i > 0 && i % 17 === 0 ? "other-epoch" : epoch;
+      tail.push({
+        kind: "assistant_message",
+        id: `r-tail-${i}`,
+        text: `Tail ${i}`,
+        timestamp: new Date(1_700_000_000_000 + seq * 1000),
+        ...(i > 0 && i % 23 === 0
+          ? {}
+          : { timelineCursor: { epoch: itemEpoch, seq: seq + 10, anchorSeq: seq } }),
+      });
+    }
+    for (let i = 0; i < 120; i += 1) {
+      const seq = 2_400 + i * 2 + 1;
+      head.push({
+        kind: "assistant_message",
+        id: `r-head-${i}`,
+        text: `Head ${i}`,
+        timestamp: new Date(1_700_000_000_000 + seq * 1000),
+        timelineCursor: { epoch, seq, anchorSeq: seq },
+      });
+    }
+
+    const retirements: TimelineRetirement[] = [
+      // Empty & inverted ranges (should be ignored)
+      { retireFromSeq: 50, seq: 50 },
+      { retireFromSeq: 90, seq: 80 },
+      // Overlapping & adjacent ranges
+      { retireFromSeq: 100, seq: 140 },
+      { retireFromSeq: 120, seq: 160 },
+      { retireFromSeq: 160, seq: 200 },
+      // Exact boundary checks around anchorSeq 1 and 3
+      { retireFromSeq: 1, seq: 3 },
+      // Many disjoint unsorted ranges across tail and head
+      ...Array.from({ length: 45 }, (_, idx) => ({
+        retireFromSeq: 2_500 - idx * 50,
+        seq: 2_500 - idx * 50 + 15,
+      })),
+    ];
+
+    const expected = baselineRetireForPage({
+      payload: { epoch, retirements },
+      tail,
+      head,
+    });
+    const actual = retireForPage({
+      payload: { epoch, retirements },
+      tail,
+      head,
+    });
+
+    expect(actual).toEqual(expected);
+    // Boundary check: anchorSeq === 1 retired, anchorSeq === 3 kept
+    expect(actual.tail.some((item) => item.id === "r-tail-0")).toBe(false);
+    expect(actual.tail.some((item) => item.id === "r-tail-1")).toBe(true);
+  });
+
+  it("preserves exact array identity when nothing is retired", () => {
+    const epoch = "epoch-retire-noop";
+    const tail: StreamItem[] = [
+      {
+        kind: "assistant_message",
+        id: "t-1",
+        text: "Keep",
+        timestamp: new Date(1_700_000_000_000),
+        timelineCursor: { epoch, seq: 10, anchorSeq: 10 },
+      },
+      {
+        kind: "user_message",
+        id: "t-local",
+        text: "Local send without cursor",
+        timestamp: new Date(1_700_000_001_000),
+      },
+    ];
+    const head: StreamItem[] = [
+      {
+        kind: "assistant_message",
+        id: "h-1",
+        text: "Keep head",
+        timestamp: new Date(1_700_000_002_000),
+        timelineCursor: { epoch, seq: 20, anchorSeq: 20 },
+      },
+    ];
+
+    const cases: Array<TimelineRetirement[] | undefined> = [
+      undefined,
+      [],
+      [{ retireFromSeq: 10, seq: 10 }],
+      [{ retireFromSeq: 11, seq: 20 }],
+      [
+        { retireFromSeq: 1, seq: 10 },
+        { retireFromSeq: 11, seq: 20 },
+        { retireFromSeq: 21, seq: 30 },
+      ],
+    ];
+
+    for (const retirements of cases) {
+      const res = retireForPage({ payload: { epoch, retirements }, tail, head });
+      expect(res.tail).toBe(tail);
+      expect(res.head).toBe(head);
+    }
+
+    const wrongEpoch = retireForPage({
+      payload: { epoch: "other-epoch", retirements: [{ retireFromSeq: 0, seq: 100 }] },
+      tail,
+      head,
+    });
+    expect(wrongEpoch.tail).toBe(tail);
+    expect(wrongEpoch.head).toBe(head);
   });
 });
 

@@ -4,12 +4,18 @@ import pThrottle from "p-throttle";
 export interface GitProcessPolicy {
   maxProcessesPerSecond: number;
   maxProcessConcurrency: number;
+  useUgit: boolean;
 }
 
 export const DEFAULT_GIT_PROCESS_POLICY: GitProcessPolicy = {
   maxProcessesPerSecond: 64,
   maxProcessConcurrency: 8,
+  useUgit: true,
 };
+
+export function resolveGitExecutable(policy: Pick<GitProcessPolicy, "useUgit">): "git" | "ugit" {
+  return policy.useUgit ? "ugit" : "git";
+}
 
 export interface ScheduledGitProcess<T> {
   result: Promise<T>;
@@ -29,6 +35,20 @@ function parsePositiveInteger(value: string | undefined): number | undefined {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+function parseBooleanFlag(value: string | undefined): boolean | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "0" || normalized === "false" || normalized === "no") {
+    return false;
+  }
+  return undefined;
+}
+
 export function resolveGitProcessPolicy(input: {
   env: NodeJS.ProcessEnv;
   persisted?: Partial<GitProcessPolicy>;
@@ -44,7 +64,46 @@ export function resolveGitProcessPolicy(input: {
       parsePositiveInteger(input.env.PASEO_GIT_CONCURRENCY) ??
       input.persisted?.maxProcessConcurrency ??
       DEFAULT_GIT_PROCESS_POLICY.maxProcessConcurrency,
+    useUgit:
+      parseBooleanFlag(input.env.PASEO_GIT_USE_UGIT) ??
+      input.persisted?.useUgit ??
+      DEFAULT_GIT_PROCESS_POLICY.useUgit,
   };
+}
+
+type QueuedGitProcess = () => Promise<void>;
+
+interface PriorityQueueLane {
+  items: Array<QueuedGitProcess | undefined>;
+  head: number;
+}
+
+function createPriorityQueueLane(): PriorityQueueLane {
+  return { items: [], head: 0 };
+}
+
+function enqueueLane(lane: PriorityQueueLane, job: QueuedGitProcess): void {
+  lane.items.push(job);
+}
+
+function dequeueLane(lane: PriorityQueueLane): QueuedGitProcess | undefined {
+  const { items, head } = lane;
+  if (head >= items.length) {
+    return undefined;
+  }
+  const job = items[head];
+  items[head] = undefined;
+  const nextHead = head + 1;
+  if (nextHead === items.length) {
+    items.length = 0;
+    lane.head = 0;
+  } else if (nextHead >= 64 && nextHead * 2 >= items.length) {
+    lane.items = items.slice(nextHead);
+    lane.head = 0;
+  } else {
+    lane.head = nextHead;
+  }
+  return job;
 }
 
 // Admission reserves a process slot and a start-rate token; the job runs only
@@ -53,10 +112,10 @@ export function resolveGitProcessPolicy(input: {
 // slot still takes the next start.
 export class GitProcessScheduler {
   private readonly startThrottled;
-  private readonly queues: Record<GitProcessPriority, Array<() => Promise<void>>> = {
-    high: [],
-    normal: [],
-    background: [],
+  private readonly queues: Record<GitProcessPriority, PriorityQueueLane> = {
+    high: createPriorityQueueLane(),
+    normal: createPriorityQueueLane(),
+    background: createPriorityQueueLane(),
   };
   private admitted = 0;
   private reservedStarts = 0;
@@ -87,7 +146,9 @@ export class GitProcessScheduler {
   ): Promise<T> {
     this.waiting += 1;
     return new Promise<T>((resolve, reject) => {
-      this.queues[options?.priority ?? "normal"].push(() => this.execute(start, resolve, reject));
+      enqueueLane(this.queues[options?.priority ?? "normal"], () =>
+        this.execute(start, resolve, reject),
+      );
       if (this.admitted === 0 && !this.drainScheduled) {
         this.drainOne();
       } else {
@@ -125,7 +186,9 @@ export class GitProcessScheduler {
     this.reservedStarts -= 1;
     // Every reservation is backed by a queued job: jobs leave the queues only here.
     const next =
-      this.queues.high.shift() ?? this.queues.normal.shift() ?? this.queues.background.shift();
+      dequeueLane(this.queues.high) ??
+      dequeueLane(this.queues.normal) ??
+      dequeueLane(this.queues.background);
     if (!next) {
       throw new Error("Git process start fired without a queued process");
     }

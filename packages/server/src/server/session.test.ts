@@ -5150,6 +5150,7 @@ describe("session terminal listing", () => {
       manager: () => ({
         ...createTerminalManager(),
         listDirectories: () => ["/work/repo"],
+        listTerminalSessions: undefined,
         getTerminals: async () => {
           throw new Error("worker IPC timeout");
         },
@@ -7252,7 +7253,6 @@ async function createRealSessionCommandsHarness(options?: {
       kind: "command" as const,
     },
   ];
-
   function createCommandsClient(
     provider: "claude" | "codex" | "opencode",
     commands: typeof claudeCommands | "unsupported",

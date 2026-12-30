@@ -19,6 +19,7 @@ import {
   resolveTerminalSpawnCommand,
   humanizeProcessTitle,
   normalizeProcessTitle,
+  extractLastOutputLinesFromText,
   type LocalTerminalSession as TerminalSession,
   exitOutputLines,
 } from "./terminal.js";
@@ -1892,6 +1893,26 @@ it.each([false, true])(
     }
   },
 );
+
+describe("extractLastOutputLinesFromText", () => {
+  it("handles ANSI, CRLF/CR/LF, leading/middle/trailing blanks, and limit edge cases", () => {
+    expect(extractLastOutputLinesFromText("", 5)).toEqual([]);
+    expect(extractLastOutputLinesFromText("   \n\r\n\t\r", 5)).toEqual([]);
+    expect(extractLastOutputLinesFromText("a\nb\nc", 0)).toEqual([]);
+    expect(extractLastOutputLinesFromText("a\nb\nc", -1)).toEqual([]);
+
+    const sample = "\n\n\x1b[31mfirst  \x1b[0m\r\n\r\nsecond\rthird   \r\n\n";
+    expect(extractLastOutputLinesFromText(sample, 10)).toEqual(["first", "", "second", "third"]);
+    expect(extractLastOutputLinesFromText(sample, 3)).toEqual(["", "second", "third"]);
+    expect(extractLastOutputLinesFromText(sample, 2)).toEqual(["second", "third"]);
+    expect(extractLastOutputLinesFromText(sample, 1)).toEqual(["third"]);
+
+    // Leading blanks only (no earlier non-blank before the blank inside limit window)
+    expect(extractLastOutputLinesFromText("\n\n\n\nonly\n\n", 3)).toEqual(["only"]);
+    // CR immediately followed by CRLF produces an empty line between them
+    expect(extractLastOutputLinesFromText("a\r\r\nb", 5)).toEqual(["a", "", "b"]);
+  });
+});
 
 describe("exitOutputLines", () => {
   const recentOutput = "building\r\n\x1b[31mfailed\x1b[0m\r\n";

@@ -41,9 +41,22 @@ export interface StampConfigTreesOptions {
   readonly racyAnchorMs?: number;
 }
 
+export interface GitMetadataReadScope {
+  readonly globalStamps: Map<string, Promise<GlobalAndSystemStampResult | null>>;
+  readonly configSignatures: Map<string, Promise<unknown>>;
+}
+
+export function createGitMetadataReadScope(): GitMetadataReadScope {
+  return {
+    globalStamps: new Map(),
+    configSignatures: new Map(),
+  };
+}
+
 export interface ReadGlobalAndSystemStampOptions {
   readonly stampedAtMs: number;
   readonly racyAnchorMs?: number;
+  readonly readScope?: GitMetadataReadScope;
 }
 
 export interface GlobalConfigSigner {
@@ -250,22 +263,28 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
     let hasConditionalInclude = included.hasConditionalInclude;
     let hasOnBranch = included.hasOnBranch;
     let hasRacyHash = stamped.racyHashed;
-    for (const includedPath of included.paths) {
-      const child = await stampConfigTree({
-        configPath: includedPath,
-        home,
-        visited,
-        depth: depth + 1,
-        stampedAtMs,
-        racyAnchorMs,
-      });
-      if (child === null) {
-        return null;
+    if (included.paths.length > 0) {
+      const children = await Promise.all(
+        included.paths.map((includedPath) =>
+          stampConfigTree({
+            configPath: includedPath,
+            home,
+            visited,
+            depth: depth + 1,
+            stampedAtMs,
+            racyAnchorMs,
+          }),
+        ),
+      );
+      for (const child of children) {
+        if (child === null) {
+          return null;
+        }
+        entries.push(...child.entries);
+        hasConditionalInclude ||= child.hasConditionalInclude;
+        hasOnBranch ||= child.hasOnBranch;
+        hasRacyHash ||= child.hasRacyHash;
       }
-      entries.push(...child.entries);
-      hasConditionalInclude ||= child.hasConditionalInclude;
-      hasOnBranch ||= child.hasOnBranch;
-      hasRacyHash ||= child.hasRacyHash;
     }
     return { entries, hasConditionalInclude, hasOnBranch, hasRacyHash };
   };
@@ -277,15 +296,22 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
     let hasConditionalInclude = false;
     let hasOnBranch = false;
     let hasRacyHash = false;
-    for (const configPath of input.configPaths) {
-      const tree = await stampConfigTree({
-        configPath,
-        home: input.home,
-        visited: input.visited,
-        depth: 0,
-        stampedAtMs: input.stampedAtMs,
-        racyAnchorMs: input.racyAnchorMs,
-      });
+    if (input.configPaths.length === 0) {
+      return { entries, hasConditionalInclude, hasOnBranch, hasRacyHash };
+    }
+    const trees = await Promise.all(
+      input.configPaths.map((configPath) =>
+        stampConfigTree({
+          configPath,
+          home: input.home,
+          visited: input.visited,
+          depth: 0,
+          stampedAtMs: input.stampedAtMs,
+          racyAnchorMs: input.racyAnchorMs,
+        }),
+      ),
+    );
+    for (const tree of trees) {
       if (tree === null) {
         return null;
       }
@@ -297,14 +323,12 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
     return { entries, hasConditionalInclude, hasOnBranch, hasRacyHash };
   };
 
-  const readGlobalAndSystemStamp = async (
-    stampOptions: ReadGlobalAndSystemStampOptions,
+  const computeGlobalAndSystemStamp = async (
+    env: NodeJS.ProcessEnv,
+    envKey: string,
+    stampedAtMs: number,
+    racyAnchorMs: number | undefined,
   ): Promise<GlobalAndSystemStampResult | null> => {
-    const { stampedAtMs, racyAnchorMs } = stampOptions;
-    const env = options.getEnv();
-    if (hasUnsignableGitConfigEnv(env)) {
-      return null;
-    }
     const { home, xdgConfigHome } = resolveGitHomeDirectories(env);
     let globalPaths: string[];
     if (env.GIT_CONFIG_GLOBAL === undefined) {
@@ -336,7 +360,7 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
       return null;
     }
     return {
-      envKey: buildConfigEnvSignatureKey(env),
+      envKey,
       home,
       entries: tree.entries,
       visitedKeys,
@@ -345,6 +369,27 @@ export function createGlobalConfigSigner(options: GlobalConfigSignerOptions): Gl
       hasOnBranch: tree.hasOnBranch,
       hasRacyHash: tree.hasRacyHash,
     };
+  };
+
+  const readGlobalAndSystemStamp = async (
+    stampOptions: ReadGlobalAndSystemStampOptions,
+  ): Promise<GlobalAndSystemStampResult | null> => {
+    const { stampedAtMs, racyAnchorMs, readScope } = stampOptions;
+    const env = options.getEnv();
+    if (hasUnsignableGitConfigEnv(env)) {
+      return null;
+    }
+    const envKey = buildConfigEnvSignatureKey(env);
+    if (readScope && racyAnchorMs === undefined) {
+      const existing = readScope.globalStamps.get(envKey);
+      if (existing) {
+        return existing;
+      }
+      const pending = computeGlobalAndSystemStamp(env, envKey, stampedAtMs, undefined);
+      readScope.globalStamps.set(envKey, pending);
+      return pending;
+    }
+    return computeGlobalAndSystemStamp(env, envKey, stampedAtMs, racyAnchorMs);
   };
 
   return {

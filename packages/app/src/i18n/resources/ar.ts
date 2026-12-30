@@ -391,6 +391,8 @@ export const ar: TranslationResources = {
   agentStream: {
     empty: "ابدأ الدردشة مع هذا الوكيل...",
     scrollToBottom: "قم بالتمرير إلى الأسفل",
+    outlineOlder: "المطالبات الأقدم",
+    outlineNewer: "المطالبات الأحدث",
     historyLoadFailed: "تعذر تحميل سجل الوكيل",
     messageCapped: "تم اقتطاع هذه الرسالة ({{bytes}} بايت).",
     permission: {
@@ -789,6 +791,7 @@ export const ar: TranslationResources = {
         subtitle: "افتح مساحة العمل هذه في Electron لاستخدام المتصفح المدمج.",
       },
       session: "جلسة المتصفح{{browserId}}",
+      localOnly: "أدخل عنوان localhost لمعاينته هنا. تُفتح المواقع الأخرى في متصفحك.",
       profiles: {
         default: "افتراضي",
         label: "ملف المتصفح: {{profile}}",
@@ -1549,6 +1552,7 @@ export const ar: TranslationResources = {
       heading: "العرض",
       sort: {
         label: "الترتيب",
+        name: "الاسم",
         created: "تاريخ الإنشاء",
         manual: "يدوي",
         lastPrompt: "آخر طلب",

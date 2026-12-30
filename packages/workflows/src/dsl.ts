@@ -2,6 +2,7 @@ import { z } from "zod";
 import { parseDurationMs, type DurationInput } from "./internal/duration.js";
 import {
   buildTemplateExpr,
+  cloneJsonStripUndefined,
   isJsonObject,
   isJsonValue,
   parseExprPath,
@@ -969,7 +970,7 @@ export function defineTrigger<TOutcome extends string = "ok">(
 
 /** Idempotently validate and return pure JSON `WorkflowIR`. */
 export function compileWorkflow(workflow: WorkflowIR): WorkflowIR {
-  return validateWorkflowIR(JSON.parse(JSON.stringify(workflow)));
+  return validateWorkflowIR(cloneJsonStripUndefined(workflow));
 }
 
 function normalizeTriggers(on: readonly TriggerIR[]): readonly TriggerIR[] {

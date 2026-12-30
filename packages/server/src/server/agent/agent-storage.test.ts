@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach, afterEach } from "vitest";
+import { describe, expect, test, beforeEach, afterEach, vi } from "vitest";
 import os from "node:os";
 import path from "node:path";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
@@ -6,6 +6,7 @@ import { promises as fs } from "node:fs";
 import { Session as InspectorSession } from "node:inspector/promises";
 import type { HeapProfiler } from "node:inspector";
 
+import { ZodError } from "zod";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { openDaemonDatabase, type DaemonDatabase } from "../database/index.js";
 import { interceptDatabase, queryPlan, type RecordedQuery } from "../test-utils/database.js";
@@ -263,6 +264,7 @@ describe("AgentStorage", () => {
     await storage.flush();
     const reloaded = openStorage();
     expect((await reloaded.listActive()).map((r) => r.id)).toEqual(["a"]);
+    expect((await reloaded.listByWorkspaces(["two"])).map((r) => r.id)).toEqual(["a"]);
     expect(
       await reloaded.lastUserMessageAtByWorkspace(["two"], { excludeAgentIds: ["a"] }),
     ).toEqual(new Map());
@@ -320,6 +322,97 @@ describe("AgentStorage", () => {
     await storage.upsert(record);
 
     await expect(storage.get("a")).resolves.toMatchObject({ id: "a" });
+  });
+
+  test("skips archived workspace rows and follows restore, workspace changes, and deletion", async () => {
+    const base = {
+      id: "chat",
+      provider: "codex",
+      cwd: tmpDir,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      workspaceId: "workspace",
+    };
+    await storage.upsert(base);
+    await storage.upsert({ ...base, archivedAt: base.createdAt });
+    expect(await storage.listByWorkspaces(["workspace"])).toEqual([]);
+    expect(await storage.listByWorkspaces(["workspace"], { includeArchived: true })).toHaveLength(
+      1,
+    );
+
+    await storage.upsert({ ...base, archivedAt: null });
+    expect(await storage.listByWorkspaces(["workspace", "workspace"])).toHaveLength(1);
+    await storage.upsert({ ...base, workspaceId: "other" });
+    expect(await storage.listByWorkspaces(["workspace"])).toEqual([]);
+    expect(await storage.listByWorkspaces(["other"])).toHaveLength(1);
+    await storage.remove(base.id);
+    expect(await storage.listByWorkspaces(["other"])).toEqual([]);
+  });
+
+  test("tracks tied latest prompts through exclusions, moves, and removal", async () => {
+    const older = "2026-01-01T00:00:00.000Z";
+    const latest = "2026-01-02T00:00:00.000Z";
+    const base = {
+      provider: "codex",
+      cwd: tmpDir,
+      createdAt: older,
+      updatedAt: latest,
+      labels: {},
+    };
+    await storage.upsert({ ...base, id: "old", workspaceId: "one", lastUserMessageAt: older });
+    for (const id of ["first", "second"]) {
+      await storage.upsert({ ...base, id, workspaceId: "one", lastUserMessageAt: latest });
+    }
+    expect(
+      await storage.lastUserMessageAtByWorkspace(["one"], { excludeAgentIds: ["first"] }),
+    ).toEqual(new Map([["one", latest]]));
+    expect(
+      await storage.lastUserMessageAtByWorkspace(["one"], { excludeAgentIds: ["first", "second"] }),
+    ).toEqual(new Map([["one", older]]));
+
+    await storage.upsert({ ...base, id: "first", workspaceId: "two", lastUserMessageAt: latest });
+    await storage.remove("second");
+    expect(await storage.lastUserMessageAtByWorkspace()).toEqual(
+      new Map([
+        ["one", older],
+        ["two", latest],
+      ]),
+    );
+    const single = new Set([...Array.from({ length: 100 }, (_, index) => String(index)), "two"]);
+    const iterateSingle = vi.spyOn(single, Symbol.iterator);
+    expect((await storage.listByWorkspaces(single)).map(({ id }) => id)).toEqual(["first"]);
+    expect(await storage.lastUserMessageAtByWorkspace(single)).toEqual(new Map([["two", latest]]));
+    expect(iterateSingle).not.toHaveBeenCalled();
+    expect(
+      await storage.lastUserMessageAtByWorkspace(single, { excludeAgentIds: ["first"] }),
+    ).toEqual(new Map());
+    const both = new Set([...single, "one"]);
+    expect(Array.from((await storage.lastUserMessageAtByWorkspace(both)).keys())).toEqual([
+      "two",
+      "one",
+    ]);
+    expect((await storage.listByWorkspaces(both)).map(({ id }) => id)).toEqual(["first", "old"]);
+    const iterateBoth = vi.spyOn(both, Symbol.iterator);
+    const unordered = await storage.listByWorkspaces(both, { workspaceOrder: "storage" });
+    expect(await storage.lastUserMessageAtByWorkspace(both, { workspaceOrder: "storage" })).toEqual(
+      new Map([
+        ["one", older],
+        ["two", latest],
+      ]),
+    );
+    expect(unordered.map(({ id }) => id).toSorted()).toEqual(["first", "old"]);
+    expect(iterateBoth).not.toHaveBeenCalled();
+    await storage.upsert({ ...base, id: "old", workspaceId: "one", lastUserMessageAt: latest });
+    expect(await storage.lastUserMessageAtByWorkspace()).toEqual(
+      new Map([
+        ["one", latest],
+        ["two", latest],
+      ]),
+    );
+    await storage.upsert({ ...base, id: "old", workspaceId: "one", lastUserMessageAt: older });
+    expect(
+      await storage.lastUserMessageAtByWorkspace(["one"], { excludeAgentIds: ["old"] }),
+    ).toEqual(new Map());
   });
 
   test("single-agent lookups keep allocations bounded with a large stored history", async () => {
@@ -606,6 +699,25 @@ describe("AgentStorage", () => {
     const reloaded = openStorage();
     const persisted = await reloaded.get("agent-2");
     expect(persisted?.title).toBe("Fix Login Bug");
+  });
+
+  test("concurrent setTitle and snapshot do not lose either change", async () => {
+    const agentId = "agent-concurrent";
+    await storage.applySnapshot(createManagedAgent({ id: agentId, currentModeId: "plan" }));
+    await Promise.all([
+      storage.setTitle(agentId, "Concurrent Title"),
+      storage.applySnapshot(
+        createManagedAgent({
+          id: agentId,
+          lifecycle: "running",
+          currentModeId: "build",
+          updatedAt: new Date("2025-01-02T00:00:00.000Z"),
+        }),
+      ),
+    ]);
+    const record = await storage.get(agentId);
+    expect(record?.title).toBe("Concurrent Title");
+    expect(record?.lastModeId).toBe("build");
   });
 
   test("setTitle throws when the agent record does not exist", async () => {
@@ -1440,5 +1552,153 @@ describe("AgentStorage", () => {
 
     database.close();
     expect(peekStorage.peekSync("archived-1")).toBeUndefined();
+  });
+});
+
+describe("parseStoredAgentRecord structural validator parity", () => {
+  const minimalBase = {
+    id: "agent-1",
+    provider: "claude",
+    cwd: "/tmp/repo",
+    createdAt: "2026-03-01T00:00:00.000Z",
+    updatedAt: "2026-03-01T00:00:00.000Z",
+  };
+
+  test("fills defaults and preserves missing optional fields", () => {
+    const parsed = parseStoredAgentRecord(minimalBase);
+    expect(parsed).toEqual({
+      ...minimalBase,
+      labels: {},
+      metadata: {},
+      lastStatus: "closed",
+      config: undefined,
+    });
+    expect("config" in parsed).toBe(true);
+    expect("controls" in parsed).toBe(false);
+    expect("workspaceId" in parsed).toBe(false);
+  });
+
+  test("strips unknown keys at top-level and nested objects", () => {
+    const parsed = parseStoredAgentRecord({
+      ...minimalBase,
+      unknownTopLevel: "drop-me",
+      config: {
+        model: "claude-sonnet-4-6",
+        unknownConfigKey: 123,
+      },
+      runtimeInfo: {
+        provider: "claude",
+        sessionId: "sess-1",
+        unknownRuntimeKey: true,
+      },
+      persistence: {
+        provider: "claude",
+        sessionId: "sess-1",
+        unknownPersistenceKey: "drop",
+      },
+      previousSessions: [{ provider: "claude", sessionId: "prev-1", extraKey: 42 }],
+      controls: [{ type: "toggle", key: "fast", label: "Fast", extraControlKey: "drop" }],
+      sessionMetrics: [{ label: "Tokens", value: "100", extraMetricKey: "drop" }],
+      owner: { kind: "daemon", daemonId: "d1", executionId: "e1", extraOwnerKey: "drop" },
+    });
+
+    expect("unknownTopLevel" in parsed).toBe(false);
+    expect("unknownConfigKey" in (parsed.config ?? {})).toBe(false);
+    expect("unknownRuntimeKey" in (parsed.runtimeInfo ?? {})).toBe(false);
+    expect("unknownPersistenceKey" in (parsed.persistence ?? {})).toBe(false);
+    expect("extraKey" in (parsed.previousSessions?.[0] ?? {})).toBe(false);
+    expect("extraControlKey" in (parsed.controls?.[0] ?? {})).toBe(false);
+    expect("extraMetricKey" in (parsed.sessionMetrics?.[0] ?? {})).toBe(false);
+    expect("extraOwnerKey" in (parsed.owner ?? {})).toBe(false);
+  });
+
+  test("folds legacy featureValues, features, and daemon-owned toolPolicy defaults", () => {
+    const parsedLegacy = parseStoredAgentRecord({
+      ...minimalBase,
+      config: {
+        model: "gpt-5",
+        featureValues: { fast_mode: true, shared: "from-legacy" },
+        providerOptions: { shared: "from-options", explicit: 1 },
+      },
+      features: [
+        { type: "toggle", id: "fast_mode", label: "Fast", value: true },
+        {
+          type: "select",
+          id: "effort",
+          label: "Effort",
+          desktopTrigger: "icon",
+          value: "high",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High", isDefault: true, description: "Deep" },
+          ],
+        },
+      ],
+      owner: { kind: "daemon", daemonId: "daemon-1", executionId: "exec-1" },
+    });
+
+    expect(parsedLegacy.config).toEqual({
+      model: "gpt-5",
+      providerOptions: { fast_mode: true, shared: "from-options", explicit: 1 },
+      toolPolicy: { preapproved: [], unmatched: "deny" },
+    });
+    expect("featureValues" in (parsedLegacy.config ?? {})).toBe(false);
+    expect("features" in parsedLegacy).toBe(false);
+    expect(parsedLegacy.controls).toEqual([
+      { type: "toggle", key: "fast_mode", label: "Fast" },
+      {
+        type: "select",
+        key: "effort",
+        label: "Effort",
+        desktopTrigger: "icon",
+        defaultValue: "high",
+        choices: [
+          { value: "low", label: "Low" },
+          { value: "high", label: "High", description: "Deep" },
+        ],
+      },
+    ]);
+  });
+
+  test("falls back to ZodError on malformed records and strict toolPolicy keys", () => {
+    const malformedInputs: unknown[] = [
+      null,
+      [],
+      "not-an-object",
+      { ...minimalBase, id: 123 },
+      { ...minimalBase, lastStatus: "invalid-status" },
+      { ...minimalBase, labels: { a: 42 } },
+      { ...minimalBase, attentionReason: "unknown-reason" },
+      {
+        ...minimalBase,
+        config: {
+          toolPolicy: { preapproved: [], extraStrictKey: true },
+        },
+      },
+      {
+        ...minimalBase,
+        config: {
+          toolPolicy: {
+            preapproved: [{ kind: "tool", name: "bash", unexpected: 1 }],
+          },
+        },
+      },
+      {
+        ...minimalBase,
+        controls: [{ type: "select", key: "k", label: "L", choices: "not-array" }],
+      },
+      {
+        ...minimalBase,
+        sessionMetrics: [{ label: "Tokens", value: "10", tone: "invalid" }],
+      },
+      {
+        ...minimalBase,
+        owner: { kind: "unknown", daemonId: "d1", executionId: "e1" },
+      },
+    ];
+
+    for (const input of malformedInputs) {
+      expect(() => parseStoredAgentRecord(input)).toThrow(ZodError);
+    }
   });
 });

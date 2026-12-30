@@ -381,6 +381,8 @@ export const en = {
   agentStream: {
     empty: "Start chatting with this agent...",
     scrollToBottom: "Scroll to bottom",
+    outlineOlder: "Older prompts",
+    outlineNewer: "Newer prompts",
     historyLoadFailed: "Couldn't load agent history",
     messageCapped: "This message was capped ({{bytes}} bytes).",
     permission: {
@@ -780,6 +782,7 @@ export const en = {
         subtitle: "Open this workspace in Electron to use the built-in browser.",
       },
       session: "Browser session {{browserId}}",
+      localOnly: "Enter a localhost URL to preview it here. Other sites open in your browser.",
       profiles: {
         default: "Default",
         label: "Browser profile: {{profile}}",
@@ -1507,6 +1510,7 @@ export const en = {
       heading: "Display",
       sort: {
         label: "Sort",
+        name: "Name",
         created: "Created",
         manual: "Manual",
         lastPrompt: "Last prompt",

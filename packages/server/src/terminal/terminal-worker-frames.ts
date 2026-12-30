@@ -1,5 +1,10 @@
 import type { Socket } from "node:net";
 import { deserialize, serialize } from "node:v8";
+import { deserializeV8, serializeV8 } from "./terminal-worker-v8-codec.js";
+
+const native = process.versions.v8 === "0.0.0";
+const serializePayload = native ? serializeV8 : serialize;
+const deserializePayload = native ? deserializeV8 : deserialize;
 
 // Frames on the terminal worker socket always begin with a 4-byte big-endian payload length.
 //
@@ -255,6 +260,14 @@ export function encodeFrame(
   return codec.encodeFrame(value);
 }
 
+function readFrameLength(buffer: Buffer, offset: number): number {
+  const length = buffer.readUInt32BE(offset);
+  if (length > MAX_FRAME_BYTES) {
+    throw new TerminalWorkerFrameError(`Terminal worker frame of ${length} bytes is too large`);
+  }
+  return length;
+}
+
 export class FrameDecoder {
   private buffered: Buffer = EMPTY_BUFFER;
   private readonly codec: TerminalWorkerFrameCodec;
@@ -264,12 +277,38 @@ export class FrameDecoder {
   }
 
   push(chunk: Buffer): unknown[] {
-    this.buffered = this.buffered.length === 0 ? chunk : Buffer.concat([this.buffered, chunk]);
     const messages: unknown[] = [];
-    while (this.buffered.length >= FRAME_HEADER_BYTES) {
-      const length = this.buffered.readUInt32BE(0);
-      if (length > MAX_FRAME_BYTES) {
-        throw new TerminalWorkerFrameError(`Terminal worker frame of ${length} bytes is too large`);
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.length === null) {
+        if (this.headerUsed === 0 && chunk.length - offset >= FRAME_HEADER_BYTES) {
+          this.length = readFrameLength(chunk, offset);
+          offset += FRAME_HEADER_BYTES;
+        } else {
+          const copied = chunk.copy(this.header, this.headerUsed, offset);
+          offset += copied;
+          this.headerUsed += copied;
+          if (this.headerUsed < FRAME_HEADER_BYTES) break;
+          this.length = readFrameLength(this.header, 0);
+          this.headerUsed = 0;
+        }
+      }
+      const remaining = this.length - this.payloadUsed;
+      if (!this.payload && chunk.length - offset >= remaining) {
+        messages.push(deserializePayload(chunk.subarray(offset, offset + remaining)));
+        offset += remaining;
+        this.length = null;
+        continue;
+      }
+      const copied = Math.min(remaining, chunk.length - offset);
+      if (copied === 0) break;
+      this.appendPayload(chunk, offset, copied, this.length);
+      offset += copied;
+      if (this.payloadUsed === this.length) {
+        messages.push(deserializePayload(this.payload!.subarray(0, this.length)));
+        this.length = null;
+        this.payload = null;
+        this.payloadUsed = 0;
       }
       const end = FRAME_HEADER_BYTES + length;
       if (this.buffered.length < end) break;
@@ -278,6 +317,19 @@ export class FrameDecoder {
       messages.push(this.codec.decodePayload(payload));
     }
     return messages;
+  }
+
+  private appendPayload(chunk: Buffer, offset: number, copied: number, length: number): void {
+    const needed = this.payloadUsed + copied;
+    const capacity = this.payload?.length ?? 0;
+    if (needed > capacity) {
+      // The length is announced by the peer. Grow only as bytes actually arrive.
+      const next = Buffer.allocUnsafe(Math.min(length, Math.max(needed, capacity * 2)));
+      this.payload?.copy(next, 0, 0, this.payloadUsed);
+      this.payload = next;
+    }
+    chunk.copy(this.payload!, this.payloadUsed, offset, offset + copied);
+    this.payloadUsed = needed;
   }
 }
 

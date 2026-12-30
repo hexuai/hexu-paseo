@@ -23,7 +23,11 @@ function parseDurationWithPattern(
       const adjective = allowZero ? "non-negative" : "positive";
       throw new Error(`${fieldName} must be a ${adjective} finite number of milliseconds`);
     }
-    return Math.trunc(value);
+    const total = Math.trunc(value);
+    if (!Number.isSafeInteger(total) || total <= 0) {
+      throw new Error(`${fieldName} is out of range: ${JSON.stringify(value)}`);
+    }
+    return total;
   }
   const trimmed = value.trim();
   const match = pattern.exec(trimmed);

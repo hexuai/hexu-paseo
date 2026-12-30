@@ -26,6 +26,8 @@ import {
   parseManagedSubagentsList,
   parseRawStep,
   parseRawToolCalls,
+  parseSwarmAdded,
+  parseSwarmStatus,
   type RawTranscriptStep,
   type RawTranscriptToolCall,
   resolveAntigravityAppDataDir,
@@ -34,10 +36,13 @@ import {
   stepCompletedTimestamp,
   stripTimestampHeaders,
   SUBAGENT_CREATED_MARKER,
+  SWARM_BOARD_MESSAGE_RE,
+  SWARM_BOARD_WAKE_RE,
+  SWARM_MODEL_SWITCH_RE,
+  type SwarmAddedRecord,
   trimmedString,
 } from "./subagent-transcript.js";
 import {
-  type AntigravityInvokeSubagentInput,
   buildSubAgentDetail,
   type JsonValue,
   mapTranscriptToolDetail,
@@ -45,11 +50,13 @@ import {
   parseInvokeSubagentInput,
   parseManageSubagentsInput,
   parseSendMessageInput,
+  parseSwarmInput,
 } from "./tool-calls.js";
 
 export { resolveAntigravityAppDataDir } from "./subagent-transcript.js";
 
 const POLL_INTERVAL_MS = 250;
+const POLL_READ_CONCURRENCY = 16;
 const UNMATCHED_INVOKE_GRACE_MS = 10_000;
 const MAX_CHILD_EMITTED_BYTES = 2 * 1024 * 1024;
 const MAX_CHILD_ITEMS = 200;
@@ -64,6 +71,7 @@ interface PendingTranscriptToolCall {
   name: string;
   args: JsonValue;
   isInvokeSubagent: boolean;
+  isSwarmAdd: boolean;
   todoItem: Extract<ProviderTimelineItem, { type: "todo" }> | null;
   emittedRunning: boolean;
 }
@@ -71,6 +79,7 @@ interface PendingTranscriptToolCall {
 interface AcpInvokeInvocation {
   toolCallId: string;
   rawName: string;
+  isSwarm: boolean;
   role?: string;
   typeName?: string;
   prompt?: string;
@@ -86,6 +95,7 @@ interface TranscriptOwnerState {
   transcriptPath: string;
   reader: JsonlFileReader;
   pendingToolCalls: PendingTranscriptToolCall[];
+  pendingToolCallHead: number;
   fallbackStepIndex: number;
   depth: number;
 }
@@ -112,6 +122,7 @@ interface ChildState extends TranscriptOwnerState {
   role?: string;
   typeName?: string;
   prompt?: string;
+  swarmName?: string;
   cwd: string;
   lifecycle: ChildLifecycle;
   turnNumber: number;
@@ -175,12 +186,39 @@ function isOpenChild(child: ChildState): boolean {
   return child.lifecycle.phase === "idle" || child.lifecycle.phase === "running";
 }
 
+function hasPendingToolCalls(owner: TranscriptOwnerState): boolean {
+  return owner.pendingToolCallHead < owner.pendingToolCalls.length;
+}
+
+function clearPendingToolCalls(owner: TranscriptOwnerState): void {
+  owner.pendingToolCalls.length = 0;
+  owner.pendingToolCallHead = 0;
+}
+
+function shiftPendingToolCall(owner: TranscriptOwnerState): PendingTranscriptToolCall | undefined {
+  if (owner.pendingToolCallHead >= owner.pendingToolCalls.length) {
+    return undefined;
+  }
+  const pending = owner.pendingToolCalls[owner.pendingToolCallHead++];
+  if (owner.pendingToolCallHead >= owner.pendingToolCalls.length) {
+    owner.pendingToolCalls.length = 0;
+    owner.pendingToolCallHead = 0;
+  } else if (
+    owner.pendingToolCallHead >= 64 &&
+    owner.pendingToolCallHead * 2 >= owner.pendingToolCalls.length
+  ) {
+    owner.pendingToolCalls.splice(0, owner.pendingToolCallHead);
+    owner.pendingToolCallHead = 0;
+  }
+  return pending;
+}
+
 function isTurnSettled(child: ChildState): boolean {
   return (
     child.lifecycle.phase === "running" &&
     child.lifecycle.sawPlannerResponse &&
     !child.lifecycle.lastPlannerHadToolCalls &&
-    child.pendingToolCalls.length === 0
+    !hasPendingToolCalls(child)
   );
 }
 
@@ -197,6 +235,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private lane: Promise<void> = Promise.resolve();
   private pollQueued = false;
+  private prefetchedLines: Map<string, string[]> | null = null;
 
   constructor(
     private readonly context: AcpSessionObserverContext,
@@ -209,6 +248,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       transcriptPath: rootTranscriptPath,
       reader: new JsonlFileReader(rootTranscriptPath),
       pendingToolCalls: [],
+      pendingToolCallHead: 0,
       fallbackStepIndex: 0,
       depth: 0,
     };
@@ -223,6 +263,17 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     if (this.closed) return;
     if (toolCall.name === "invoke_subagent") {
       this.recordInvokeSubagent(toolCall, toolCall.name);
+      return;
+    }
+    if (toolCall.name === "swarm") {
+      const parsed = parseSwarmInput(toolCall.input);
+      if (parsed?.action === "add") {
+        this.recordSwarmAdd(toolCall);
+        return;
+      }
+      if (this.inReplay || toolCall.status !== "completed") return;
+      if (this.handledTerminalCalls.has(toolCall.id)) return;
+      if (this.handleSwarmAction(toolCall.input)) this.handledTerminalCalls.add(toolCall.id);
       return;
     }
     if (this.inReplay || toolCall.status !== "completed") return;
@@ -257,7 +308,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       await this.enqueue(async () => {
         this.suppressTranscriptWakes = true;
         try {
-          await this.pollAll(true);
+          await this.pollAll(!this.context.stillRunning);
         } finally {
           this.suppressTranscriptWakes = false;
         }
@@ -279,16 +330,41 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
 
   private recordInvokeSubagent(toolCall: AcpToolCallSnapshot, rawName: string): void {
     const parsed = parseInvokeSubagentInput(toolCall.input);
+    this.recordSpawnInvocation(toolCall, rawName, false, {
+      role: parsed?.role,
+      typeName: parsed?.typeName,
+      prompt: parsed?.prompt,
+      model: parsed?.model,
+    });
+  }
+
+  private recordSwarmAdd(toolCall: AcpToolCallSnapshot): void {
+    const parsed = parseSwarmInput(toolCall.input);
+    this.recordSpawnInvocation(toolCall, toolCall.name ?? "swarm", true, {
+      role: parsed?.name,
+      typeName: "swarm",
+      prompt: parsed?.brief,
+      model: parsed?.model,
+    });
+  }
+
+  private recordSpawnInvocation(
+    toolCall: AcpToolCallSnapshot,
+    rawName: string,
+    isSwarm: boolean,
+    fields: { role?: string; typeName?: string; prompt?: string; model?: string },
+  ): void {
     const existing = this.acpInvocations.get(toolCall.id);
     const status = toolSnapshotStatus(toolCall.status);
     const error = status === "failed" ? (toolCall.output ?? { message: "Tool failed" }) : null;
     const invocation: AcpInvokeInvocation = {
       toolCallId: toolCall.id,
       rawName,
-      role: parsed?.role ?? existing?.role,
-      typeName: parsed?.typeName ?? existing?.typeName,
-      prompt: parsed?.prompt ?? existing?.prompt,
-      model: parsed?.model ?? existing?.model,
+      isSwarm,
+      role: fields.role ?? existing?.role,
+      typeName: fields.typeName ?? existing?.typeName,
+      prompt: fields.prompt ?? existing?.prompt,
+      model: fields.model ?? existing?.model,
       status,
       error,
       matchedChildId: existing?.matchedChildId ?? null,
@@ -328,7 +404,8 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       if (
         child.lifecycle.phase === "hidden" ||
         child.toolCallId !== null ||
-        child.parentId !== this.rootOwner.id
+        child.parentId !== this.rootOwner.id ||
+        (child.swarmName !== undefined) !== invocation.isSwarm
       ) {
         continue;
       }
@@ -347,17 +424,14 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
 
   private claimAcpInvocation(
     childId: string,
-    invokeInput: AntigravityInvokeSubagentInput | undefined,
+    args: InvocationDescriptor,
+    isSwarm: boolean,
   ): AcpInvokeInvocation | null {
     let best: AcpInvokeInvocation | null = null;
     let bestScore = 0;
-    const args = {
-      role: invokeInput?.role,
-      typeName: invokeInput?.typeName,
-      prompt: invokeInput?.prompt,
-    };
     for (const candidate of this.acpInvocations.values()) {
       if (candidate.matchedChildId !== null) continue;
+      if (candidate.isSwarm !== isSwarm) continue;
       if (candidate.status === "failed" || candidate.status === "canceled") continue;
       const score = invokeMatchScore(candidate, args);
       if (score > bestScore) {
@@ -441,6 +515,32 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       this.schedulePoll();
     }
     return true;
+  }
+
+  private handleSwarmAction(input: JsonValue): boolean {
+    const parsed = parseSwarmInput(input);
+    if (!parsed?.action) return false;
+    if (parsed.action === "kill" && parsed.name) {
+      const name = parsed.name;
+      this.enqueueAfterPoll(() => {
+        for (const child of this.findSwarmWorkersByName(this.rootOwner, name)) {
+          this.closeChildTree(child.id);
+        }
+      });
+    } else if (parsed.action === "status") {
+      this.schedulePoll();
+    }
+    return true;
+  }
+
+  private findSwarmWorkersByName(owner: TranscriptOwnerState, name: string): ChildState[] {
+    const direct = (this.childrenByParent.get(owner.id) ?? []).filter(
+      (child) => child.swarmName === name && isOpenChild(child),
+    );
+    if (direct.length > 0 || owner.id !== this.rootOwner.id) return direct;
+    return [...this.children.values()].filter(
+      (child) => child.swarmName === name && isOpenChild(child),
+    );
   }
 
   // --- Polling and serialization lane ---
@@ -547,16 +647,46 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       this.rootOwner,
       ...[...this.children.values()].filter(isOpenChild),
     ];
-    for (const owner of owners) {
+    if (owners.length === 0) return false;
+
+    const prefetched = new Map<string, string[]>();
+    for (let start = 0; start < owners.length; start += POLL_READ_CONCURRENCY) {
       if (this.closed) return progressed;
-      // The snapshot is stale once an earlier owner's lines killed this one.
-      if (!this.isOpenOwner(owner.id)) continue;
-      const lines = await owner.reader.readNewLines();
-      if (lines.length === 0) continue;
-      progressed = true;
-      await this.processLines(owner, lines);
+      const end = Math.min(start + POLL_READ_CONCURRENCY, owners.length);
+      const batch = owners.slice(start, end);
+      const batchLines = await Promise.all(
+        batch.map((owner) => (this.isOpenOwner(owner.id) ? owner.reader.readNewLines() : [])),
+      );
+      for (let i = 0; i < batch.length; i += 1) {
+        prefetched.set(batch[i]!.id, batchLines[i]!);
+      }
     }
-    return progressed;
+
+    this.prefetchedLines = prefetched;
+    try {
+      for (const owner of owners) {
+        if (this.closed) return progressed;
+        // The snapshot is stale once an earlier owner's lines killed this one.
+        if (!this.isOpenOwner(owner.id)) continue;
+        const lines = prefetched.get(owner.id);
+        prefetched.delete(owner.id);
+        if (!lines || lines.length === 0) continue;
+        progressed = true;
+        await this.processLines(owner, lines);
+      }
+      return progressed;
+    } finally {
+      this.prefetchedLines = null;
+    }
+  }
+
+  private async readOwnerLines(owner: TranscriptOwnerState): Promise<string[]> {
+    const prefetched = this.prefetchedLines?.get(owner.id);
+    if (prefetched !== undefined) {
+      this.prefetchedLines!.delete(owner.id);
+      if (prefetched.length > 0) return prefetched;
+    }
+    return owner.reader.readNewLines();
   }
 
   private async processLines(owner: TranscriptOwnerState, lines: string[]): Promise<void> {
@@ -590,12 +720,12 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   private finishReplayTurns(): void {
     for (const child of this.children.values()) {
       if (!isOpenChild(child)) continue;
-      if (child.pendingToolCalls.length > 0) {
+      if (hasPendingToolCalls(child)) {
         // A transcript can end between a planner tool call and its GENERIC result (for example
         // an interrupted CLI run). Replay does not poll again once the child stops running, so
         // settle admitted rows before closing the turn.
         this.cancelPendingToolCalls(child);
-        child.pendingToolCalls.length = 0;
+        clearPendingToolCalls(child);
       }
       if (child.lifecycle.phase === "running") {
         this.finishChildTurn(
@@ -678,6 +808,20 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       );
       return;
     }
+    if (ctx.childOwner?.swarmName !== undefined && ctx.emit) {
+      const body = extractSystemMessageBody(content);
+      const isSwarmWake =
+        (sender === "system" && SWARM_BOARD_MESSAGE_RE.test(body)) ||
+        SWARM_BOARD_WAKE_RE.test(content) ||
+        SWARM_MODEL_SWITCH_RE.test(content);
+      if (isSwarmWake) {
+        if (ctx.childOwner.lifecycle.phase === "idle") {
+          const wakeTimestamp = messageTimestamp(content) ?? parseIsoTimestamp(ctx.step.created_at);
+          this.startChildTurn(ctx.childOwner, wakeTimestamp);
+        }
+        return;
+      }
+    }
     if (!sender || sender === "system") return;
     if (await this.handleSentChildMessage(ctx, sender, content)) return;
     this.handleParentMessage(ctx, sender, content);
@@ -699,7 +843,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     ) {
       return;
     }
-    if (target.pendingToolCalls.length > 0) return;
+    if (hasPendingToolCalls(target)) return;
     this.finishChildTurn(
       target,
       plannerTerminalState(target.lifecycle.lastPlannerStatus),
@@ -799,7 +943,8 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   /** Flushes trailing running calls from an earlier planner step that produced no GENERIC line. */
   private flushTrailingToolCalls({ owner, childOwner, timestamp, emit }: StepContext): void {
     if (childOwner && emit) {
-      for (const pending of owner.pendingToolCalls) {
+      for (let i = owner.pendingToolCallHead; i < owner.pendingToolCalls.length; i += 1) {
+        const pending = owner.pendingToolCalls[i]!;
         if (!pending.emittedRunning) continue;
         this.emitChildItem(
           childOwner,
@@ -813,7 +958,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
         );
       }
     }
-    owner.pendingToolCalls.length = 0;
+    clearPendingToolCalls(owner);
   }
 
   private recordPlannerState(ctx: StepContext, hadToolCalls: boolean): void {
@@ -866,6 +1011,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       name,
       args,
       isInvokeSubagent: name === "invoke_subagent",
+      isSwarmAdd: name === "swarm" && parseSwarmInput(args)?.action === "add",
       todoItem,
       emittedRunning,
     });
@@ -885,7 +1031,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
 
   private async processGenericStep(ctx: StepContext): Promise<void> {
     const { owner, childOwner, step, stepStatus, timestamp, emit } = ctx;
-    const pending = owner.pendingToolCalls.shift();
+    const pending = shiftPendingToolCall(owner);
     const rawContent = typeof step.content === "string" ? stripTimestampHeaders(step.content) : "";
     const outputText = rawContent.trim().length > 0 ? rawContent : undefined;
 
@@ -916,13 +1062,89 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
         return;
       }
     }
+    if (pending?.isSwarmAdd && status === "completed") {
+      const added = parseSwarmAdded(rawContent);
+      if (added) {
+        if (
+          !this.handleDiscoveredSwarmWorker(owner, pending, added, { emit, timestamp }) &&
+          childOwner &&
+          emit
+        ) {
+          this.emitChildItem(
+            childOwner,
+            buildToolCallItem({
+              id: pending.callId,
+              name: pending.name,
+              status: "completed",
+              detail: {
+                type: "plain_text",
+                label: pending.name,
+                text: `Swarm worker ${added.name ?? added.conversationId} was not expanded`,
+              },
+            }),
+            timestamp,
+          );
+        }
+        return;
+      }
+    }
     if (pending?.name === "manage_subagents" && status === "completed") {
       const listTimestamp = stepCompletedTimestamp(step.content, step.created_at);
       await this.applyManageSubagentsResult(owner, pending.args, rawContent, emit, listTimestamp);
+    } else if (pending?.name === "swarm" && status === "completed") {
+      const listTimestamp = stepCompletedTimestamp(step.content, step.created_at);
+      await this.applySwarmResult(owner, pending.args, rawContent, emit, listTimestamp);
     }
     this.scheduleTranscriptSendWake(childOwner, emit, pending, status);
     if (childOwner && emit && pending) {
       this.emitGenericToolResult(childOwner, pending, ctx, outputText);
+    }
+    if (
+      pending?.name === "swarm_wait" &&
+      status === "completed" &&
+      childOwner &&
+      emit &&
+      childOwner.lifecycle.phase === "running" &&
+      !hasPendingToolCalls(owner)
+    ) {
+      this.finishChildTurn(
+        childOwner,
+        plannerTerminalState(childOwner.lifecycle.lastPlannerStatus),
+        childOwner.lifecycle.lastError,
+      );
+    }
+  }
+
+  private async applySwarmResult(
+    owner: TranscriptOwnerState,
+    args: JsonValue,
+    rawContent: string,
+    emit: boolean,
+    listTimestamp: number | null,
+  ): Promise<void> {
+    const parsed = parseSwarmInput(args);
+    if (parsed?.action === "kill" && parsed.name) {
+      for (const target of this.findSwarmWorkersByName(owner, parsed.name)) {
+        if (emit) await this.drainChildTree(target);
+        this.closeChildTree(target.id);
+      }
+    } else if (parsed?.action === "status") {
+      const members = parseSwarmStatus(rawContent);
+      if (!members) return;
+      for (const member of members) {
+        if (member.role === "coordinator") continue;
+        const targets = this.findSwarmWorkersByName(owner, member.name);
+        if (member.killed || member.state === "killed") {
+          for (const target of targets) {
+            if (emit) await this.drainChildTree(target);
+            this.closeChildTree(target.id);
+          }
+        } else if (emit && (member.state === "waiting" || member.state === "stopped")) {
+          for (const target of targets) {
+            await this.settleIdleChild(target.id, true, listTimestamp);
+          }
+        }
+      }
     }
   }
 
@@ -1013,7 +1235,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   private async drainChildLines(child: ChildState, idleTimestamp: number | null): Promise<boolean> {
     if (!isOpenChild(child) || this.closed) return false;
     let crossed = false;
-    let lines = await child.reader.readNewLines();
+    let lines = await this.readOwnerLines(child);
     while (lines.length > 0 && !this.closed && isOpenChild(child)) {
       for (const line of lines) {
         if (this.closed || !isOpenChild(child)) break;
@@ -1053,21 +1275,86 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     created: CreatedSubagentRecord,
     options: { emit: boolean; timestamp?: string },
   ): boolean {
-    const childId = created.conversationId;
+    const invokeInput = parseInvokeSubagentInput(pending.args);
+    return this.registerDiscoveredChild(
+      owner,
+      pending,
+      {
+        childId: created.conversationId,
+        role: invokeInput?.role,
+        typeName: invokeInput?.typeName,
+        prompt: invokeInput?.prompt,
+        cwd: fileUriToLocalPath(created.workspaceUris?.[0]),
+        logAbsoluteUri: created.logAbsoluteUri,
+        isSwarm: false,
+      },
+      options,
+    );
+  }
+
+  private handleDiscoveredSwarmWorker(
+    owner: TranscriptOwnerState,
+    pending: PendingTranscriptToolCall,
+    added: SwarmAddedRecord,
+    options: { emit: boolean; timestamp?: string },
+  ): boolean {
+    const swarmInput = parseSwarmInput(pending.args);
+    const swarmName = added.name ?? swarmInput?.name;
+    return this.registerDiscoveredChild(
+      owner,
+      pending,
+      {
+        childId: added.conversationId,
+        role: swarmName,
+        typeName: "swarm",
+        prompt: swarmInput?.brief,
+        cwd: added.workspace ?? null,
+        swarmName,
+        isSwarm: true,
+      },
+      options,
+    );
+  }
+
+  private registerDiscoveredChild(
+    owner: TranscriptOwnerState,
+    pending: PendingTranscriptToolCall,
+    spec: {
+      childId: string;
+      role?: string;
+      typeName?: string;
+      prompt?: string;
+      cwd: string | null;
+      logAbsoluteUri?: string;
+      swarmName?: string;
+      isSwarm: boolean;
+    },
+    options: { emit: boolean; timestamp?: string },
+  ): boolean {
+    const { childId } = spec;
     if (childId === this.context.nativeSessionId || this.children.has(childId)) return false;
     if (!canHaveSubagents(owner)) return false;
     // A session that was killed has no place in the tree for a new descendant.
     if (this.children.get(owner.id)?.lifecycle.phase === "closed") return false;
 
-    const invokeInput = parseInvokeSubagentInput(pending.args);
     const isRootOwner = owner.id === this.rootOwner.id;
     const matchedInvocation =
-      options.emit && isRootOwner ? this.claimAcpInvocation(childId, invokeInput) : null;
+      options.emit && isRootOwner
+        ? this.claimAcpInvocation(
+            childId,
+            { role: spec.role, typeName: spec.typeName, prompt: spec.prompt },
+            spec.isSwarm,
+          )
+        : null;
     const child = this.createChildState({
       childId,
       owner,
-      created,
-      invokeInput,
+      role: spec.role,
+      typeName: spec.typeName,
+      prompt: spec.prompt,
+      cwd: spec.cwd,
+      logAbsoluteUri: spec.logAbsoluteUri,
+      swarmName: spec.swarmName,
       matchedInvocation,
       toolCallId: matchedInvocation?.toolCallId ?? (isRootOwner ? null : pending.callId),
     });
@@ -1090,32 +1377,45 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
   private createChildState(params: {
     childId: string;
     owner: TranscriptOwnerState;
-    created: CreatedSubagentRecord;
-    invokeInput: AntigravityInvokeSubagentInput | undefined;
+    role?: string;
+    typeName?: string;
+    prompt?: string;
+    cwd: string | null;
+    logAbsoluteUri?: string;
+    swarmName?: string;
     matchedInvocation: AcpInvokeInvocation | null;
     toolCallId: string | null;
   }): ChildState {
-    const { childId, owner, created, invokeInput, matchedInvocation, toolCallId } = params;
+    const {
+      childId,
+      owner,
+      role,
+      typeName,
+      prompt,
+      cwd,
+      logAbsoluteUri,
+      swarmName,
+      matchedInvocation,
+      toolCallId,
+    } = params;
     const parentCwd =
       owner.id === this.rootOwner.id
         ? this.context.cwd
         : (this.children.get(owner.id)?.cwd ?? this.context.cwd);
-    const transcriptPath = resolveChildTranscriptPath(
-      this.appDataDir,
-      childId,
-      created.logAbsoluteUri,
-    );
+    const transcriptPath = resolveChildTranscriptPath(this.appDataDir, childId, logAbsoluteUri);
     return {
       id: childId,
       parentId: owner.id,
       toolCallId,
-      role: invokeInput?.role ?? matchedInvocation?.role,
-      typeName: invokeInput?.typeName ?? matchedInvocation?.typeName,
-      prompt: invokeInput?.prompt ?? matchedInvocation?.prompt,
-      cwd: fileUriToLocalPath(created.workspaceUris?.[0]) ?? parentCwd,
+      role: role ?? matchedInvocation?.role,
+      typeName: typeName ?? matchedInvocation?.typeName,
+      prompt: prompt ?? matchedInvocation?.prompt,
+      swarmName,
+      cwd: cwd ?? parentCwd,
       transcriptPath,
       reader: new JsonlFileReader(transcriptPath),
       pendingToolCalls: [],
+      pendingToolCallHead: 0,
       fallbackStepIndex: 0,
       depth: owner.depth + 1,
       lifecycle: { phase: "hidden" },
@@ -1249,7 +1549,7 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
       this.cancelPendingToolCalls(child);
       this.emitEvent({ type: "session.closed", sessionId: child.id }, options);
     }
-    child.pendingToolCalls.length = 0;
+    clearPendingToolCalls(child);
     child.lifecycle = { phase: "closed" };
   }
 
@@ -1261,7 +1561,8 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
 
   /** Closed children are never polled again, so their running rows need a terminal state here. */
   private cancelPendingToolCalls(child: ChildState): void {
-    for (const pending of child.pendingToolCalls) {
+    for (let i = child.pendingToolCallHead; i < child.pendingToolCalls.length; i += 1) {
+      const pending = child.pendingToolCalls[i]!;
       if (!pending.emittedRunning) continue;
       // Teardown sets `closed` before this runs on shutdown, so use the close-safe path; it still
       // enforces the emitted-item and payload budgets.
@@ -1317,13 +1618,15 @@ class AntigravitySubagentObserver implements AcpSessionObserver {
     const seen = child.emittedItemIds.has(item.id);
     if (!seen && child.emittedItemIds.size >= MAX_CHILD_ITEMS) return false;
     let outgoing = item;
-    if (child.emittedBytes + JSON.stringify(item).length > MAX_CHILD_EMITTED_BYTES) {
+    let outgoingBytes = JSON.stringify(item).length;
+    if (child.emittedBytes + outgoingBytes > MAX_CHILD_EMITTED_BYTES) {
       // A call already on screen still needs its terminal status when its payload is over budget.
       if (item.type !== "tool_call" || !seen || item.status === "running") return false;
       outgoing = omitToolCallPayload(item);
+      outgoingBytes = JSON.stringify(outgoing).length;
     }
     child.emittedItemIds.add(item.id);
-    child.emittedBytes += JSON.stringify(outgoing).length;
+    child.emittedBytes += outgoingBytes;
     this.emitEvent(
       {
         type: "timeline.item",

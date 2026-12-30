@@ -222,7 +222,7 @@ function ProviderSubagentPanel() {
   const { descriptor, timeline } = useProviderSubagentStore(
     useShallow((state) => ({
       descriptor: getProviderSubagentDescriptor(state.descriptors, key) ?? null,
-      timeline: state.timelines.get(key) ?? null,
+      timeline: state.timelines.getItem(key) ?? null,
     })),
   );
   const parent = useSessionStore(

@@ -5,41 +5,12 @@ import type {
   StandardSchemaWithJSON,
 } from "@modelcontextprotocol/server";
 
-import { addModelVisibleStructuredContent } from "./tools/paseo-tool-serialization.js";
+import { createPaseoMcpServer } from "./mcp-server-core.js";
 import { createPaseoToolCatalog, type PaseoToolHostDependencies } from "./tools/paseo-tools.js";
-import type { PaseoToolCatalog, PaseoToolResult } from "./tools/types.js";
 
 export type AgentMcpServerOptions = PaseoToolHostDependencies;
 
-type McpToolContext = ServerContext;
-
-function toMcpToolResult(result: PaseoToolResult): CallToolResult {
-  const modelVisibleResult = addModelVisibleStructuredContent(result);
-  return {
-    content: modelVisibleResult.content as CallToolResult["content"],
-    ...(modelVisibleResult.structuredContent !== undefined
-      ? {
-          structuredContent:
-            modelVisibleResult.structuredContent as CallToolResult["structuredContent"],
-        }
-      : {}),
-    ...(modelVisibleResult.isError !== undefined ? { isError: modelVisibleResult.isError } : {}),
-  };
-}
-
-function createProgressNotifier(context?: McpToolContext): (() => void) | undefined {
-  const progressToken = context?.mcpReq?._meta?.progressToken;
-  if (progressToken === undefined) {
-    return undefined;
-  }
-  let progress = 0;
-  return () => {
-    progress += 1;
-    void context!.mcpReq
-      .notify({ method: "notifications/progress", params: { progressToken, progress } })
-      .catch(() => {});
-  };
-}
+export { createPaseoMcpServer };
 
 export async function createAgentMcpServer(options: AgentMcpServerOptions): Promise<McpServer> {
   return createPaseoMcpServer(await createPaseoToolCatalog(options), {

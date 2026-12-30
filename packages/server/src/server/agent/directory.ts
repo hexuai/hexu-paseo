@@ -163,6 +163,7 @@ export interface QueryAgentsInput {
   includeProjectless?: boolean;
   limit?: number;
   cursor?: string;
+  signal?: AbortSignal;
 }
 
 export interface QueryAgentHistoryInput extends Omit<QueryAgentsInput, "order"> {
@@ -494,6 +495,7 @@ interface BoundedQueryContext {
   providers: ReadonlySet<string>;
   getPlacement: (workspaceId: string | undefined) => Promise<ProjectPlacementPayload | null>;
   getWorkspaceRecord: (workspaceId: string | undefined) => Promise<PersistedWorkspaceRecord | null>;
+  signal?: AbortSignal;
 }
 
 type BoundedQueryPlan =
@@ -947,6 +949,7 @@ export class AgentDirectory {
     hasMore: boolean;
     nextCursor: string | null;
   }> {
+    input.signal?.throwIfAborted();
     const queryText = input.query?.trim() ?? "";
     const plan = this.decodeBoundedQueryPlan(input, queryText);
     const filter = normalizeBoundedFilter(input, {
@@ -973,6 +976,7 @@ export class AgentDirectory {
       providers: new Set(this.deps.registeredProviders()),
       getPlacement,
       getWorkspaceRecord,
+      signal: input.signal,
     };
 
     if (plan.kind === "ranked_query") {
@@ -1512,6 +1516,7 @@ export class AgentDirectory {
 
     const pullUntil = async (targetCount: number | null): Promise<void> => {
       while (!streamDone) {
+        ctx.signal?.throwIfAborted();
         if (targetCount !== null && bufferedSlim.length >= targetCount) break;
         const next = await iterator.next();
         if (next.done) {
@@ -1559,6 +1564,7 @@ export class AgentDirectory {
     items: readonly EligibleDirectoryItem[],
     ctx: BoundedQueryContext,
   ): Promise<QueryAgentsEntry[]> {
+    ctx.signal?.throwIfAborted();
     const storedIds = items
       .filter((entry) => entry.item.kind === "stored")
       .map((entry) => entry.item.id);

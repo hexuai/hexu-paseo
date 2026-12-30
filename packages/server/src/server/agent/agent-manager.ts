@@ -1,5 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { setImmediate } from "node:timers/promises";
+import type { AgentProcessStore } from "./agent-process/agent-process-store.js";
+import { SharedTimelineSearches } from "./timeline/internal/shared-searches.js";
+import { compileSearchPageFilter } from "./timeline/internal/page-filter.js";
+import { readSearchBatches, searchTimeline } from "./timeline/internal/search.js";
 import type {
   AttachedAgentTool,
   PluginSessionsRuntime,
@@ -144,6 +148,7 @@ import type { AgentOwner } from "./agent-owner.js";
 import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
+  TimelinePromptWindow,
 } from "./agent-timeline-store-types.js";
 import {
   AgentTimeline,
@@ -838,6 +843,8 @@ export interface AgentManagerOptions {
   terminalManager?: TerminalManager | null;
   mcpBaseUrl?: string;
   mcpTokenRegistry?: AgentMcpTokenRegistry;
+  /** Runs provider processes so that they survive this daemon. */
+  agentProcesses?: AgentProcessStore;
   pluginSessions?: PluginSessionsRuntime;
   paseoToolsEnabled?: boolean;
   paseoToolCatalogFactory?: PaseoToolCatalogFactory;
@@ -1232,11 +1239,102 @@ interface AgentMetadataPatch {
   metadata?: Record<string, JsonValue | null>;
 }
 
-type SessionEventQueueItem =
+export type SessionEventQueueItem =
   | ({ kind: "event" } & SessionEvent)
   | { kind: "barrier"; wait: Promise<unknown> };
 
 const MAX_PROVIDER_SUBAGENT_TIMELINE_BATCH = 256;
+const SESSION_EVENT_QUEUE_COMPACT_MIN_HEAD = 1024;
+
+export interface SessionEventQueue {
+  items: Array<SessionEventQueueItem | undefined>;
+  head: number;
+}
+
+export function createSessionEventQueue(): SessionEventQueue {
+  return { items: [], head: 0 };
+}
+
+export function getSessionEventQueueLength(queue: SessionEventQueue): number {
+  return queue.items.length - queue.head;
+}
+
+export function compactSessionEventQueue(queue: SessionEventQueue): void {
+  if (queue.head === queue.items.length) {
+    queue.items.length = 0;
+    queue.head = 0;
+  } else if (
+    queue.head >= SESSION_EVENT_QUEUE_COMPACT_MIN_HEAD &&
+    queue.head * 2 >= queue.items.length
+  ) {
+    queue.items = queue.items.slice(queue.head);
+    queue.head = 0;
+  }
+}
+
+export function shiftSessionEventQueue(
+  queue: SessionEventQueue,
+): SessionEventQueueItem | undefined {
+  if (queue.head >= queue.items.length) {
+    return undefined;
+  }
+  const item = queue.items[queue.head];
+  queue.items[queue.head] = undefined;
+  queue.head += 1;
+  compactSessionEventQueue(queue);
+  return item;
+}
+
+type ProviderSubagentTimelineEvent = ProviderSubagentStreamEvent & {
+  event: Extract<ProviderSubagentStreamEvent["event"], { type: "timeline" }>;
+};
+
+function isTimelineOf(
+  event: AgentStreamEvent,
+  provider: AgentProvider,
+  subagentId: string,
+): event is ProviderSubagentTimelineEvent {
+  return (
+    event.type === "provider_subagent" &&
+    event.provider === provider &&
+    event.event.type === "timeline" &&
+    event.event.id === subagentId
+  );
+}
+
+export function takeProviderSubagentTimelineBatchFromQueue(
+  queue: SessionEventQueue,
+  provider: AgentProvider,
+  subagentId: string,
+  first: { item: AgentTimelineItem; timestamp?: string },
+): Array<{ item: AgentTimelineItem; timestamp?: string }> {
+  const batch = [first];
+  const { items } = queue;
+  let head = queue.head;
+  const len = items.length;
+  while (batch.length < MAX_PROVIDER_SUBAGENT_TIMELINE_BATCH && head < len) {
+    const next = items[head];
+    // A later position covers this one, so it need not split the batch.
+    if (next?.kind === "event" && next.event.type === "process_output_handled") {
+      const following = items[head + 1];
+      if (following?.kind === "event" && isTimelineOf(following.event, provider, subagentId)) {
+        items[head] = undefined;
+        head += 1;
+        continue;
+      }
+      break;
+    }
+    if (next?.kind !== "event" || !isTimelineOf(next.event, provider, subagentId)) break;
+    items[head] = undefined;
+    head += 1;
+    batch.push({ item: next.event.event.item, timestamp: next.event.event.timestamp });
+  }
+  if (head !== queue.head) {
+    queue.head = head;
+    compactSessionEventQueue(queue);
+  }
+  return batch;
+}
 
 const SYSTEM_ERROR_PREFIX = "[System Error]";
 const HISTORY_SAVE_ERROR_PREFIX = "Conversation history could not be saved";
@@ -1622,6 +1720,9 @@ const PROVIDER_AVAILABILITY_TTL_MS = 60_000;
 const PROVIDER_AVAILABILITY_ERROR_TTL_MS = 10_000;
 
 export class AgentManager {
+  private readonly searches = new SharedTimelineSearches<
+    Awaited<ReturnType<typeof searchTimeline>> & { epoch: string; retirementCount: number }
+  >();
   private readonly pluginLifecycle: PluginLifecycle | undefined;
   private readonly retiredInternalAgents = new Map<
     string,
@@ -1656,7 +1757,7 @@ export class AgentManager {
   private awaitedAgents?: AwaitedAgents;
   private readonly agentsAwaitingInitialSnapshotPersist = new Set<string>();
   private readonly sessionEventTails = new Map<string, Promise<void>>();
-  private readonly sessionEventQueues = new Map<string, SessionEventQueueItem[]>();
+  private readonly sessionEventQueues = new Map<string, SessionEventQueue>();
   private readonly steerEventBarriers = new Map<string, SteerEventBarrier>();
   private readonly foregroundMutationTails = new Map<string, Promise<void>>();
   private readonly replacementMutationTails = new Map<string, Promise<void>>();
@@ -1709,6 +1810,9 @@ export class AgentManager {
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
   private mcpBaseUrl: string | null;
   private readonly mcpTokenRegistry: AgentMcpTokenRegistry;
+  private readonly agentProcesses: AgentProcessStore | undefined;
+  /** Positions waiting for buffered stream output to be recorded; see `saveHandledOutput`. */
+  private readonly unsavedPositions = new Map<string, () => void>();
   private readonly launchingAgents = new Set<string>();
   private readonly pluginSessions: PluginSessionsRuntime | undefined;
   private paseoToolsEnabled = true;
@@ -1746,6 +1850,7 @@ export class AgentManager {
     this.onWorkspaceStateMayHaveChanged = options?.onWorkspaceStateMayHaveChanged;
     this.mcpBaseUrl = options?.mcpBaseUrl ?? null;
     this.mcpTokenRegistry = options?.mcpTokenRegistry ?? new AgentMcpTokenRegistry();
+    this.agentProcesses = options.agentProcesses;
     this.configurePaseoTools(options);
     this.resolvePaseoToolPolicy = options.resolvePaseoToolPolicy ?? (() => undefined);
     this.resolveWorkspaceProjectResourceApproval = options.resolveWorkspaceProjectResourceApproval;
@@ -1772,6 +1877,7 @@ export class AgentManager {
           }),
         );
       },
+      onFlushed: (agentId) => this.saveFlushedPosition(agentId),
     });
     this.updateProviderRegistry({
       providerDefinitions: options.providerDefinitions ?? {},
@@ -2375,6 +2481,17 @@ export class AgentManager {
       .map((agent) => Object.assign({}, agent));
   }
 
+  listAgentsReadonly(options?: { includeInternal?: boolean }): ManagedAgent[] {
+    const includeInternal = options?.includeInternal === true;
+    const result: ManagedAgent[] = [];
+    for (const agent of this.agents.values()) {
+      if (includeInternal || !agent.internal) {
+        result.push(agent);
+      }
+    }
+    return result;
+  }
+
   /** Archived internal agents still readable by id; see getRetiredInternalAgent. */
   listRetiredInternalAgents(): RetiredInternalAgent[] {
     const now = Date.now();
@@ -2440,14 +2557,21 @@ export class AgentManager {
         }
       }),
     );
-    const sessions = providerResults.flatMap((result) => result.sessions);
-
     const limit = options?.limit ?? 20;
+    const providerSessionLists: ManagedImportableProviderSession[][] = [];
+    const providerErrors: ImportableSessionProviderError[] = [];
+    for (const result of providerResults) {
+      if (result.sessions.length > 0) {
+        providerSessionLists.push(result.sessions);
+      }
+      if (result.error) {
+        providerErrors.push(result.error);
+      }
+    }
+
     return {
-      sessions: sessions
-        .sort((a, b) => b.lastActivityAt.getTime() - a.lastActivityAt.getTime())
-        .slice(0, limit),
-      providerErrors: providerResults.flatMap((result) => (result.error ? [result.error] : [])),
+      sessions: mergeTopImportableProviderSessions(providerSessionLists, limit),
+      providerErrors,
     };
   }
 
@@ -2802,6 +2926,45 @@ export class AgentManager {
     return head;
   }
 
+  async searchAgentTimeline(
+    id: string,
+    query: string,
+    cursor?: number,
+    signal?: AbortSignal,
+    pageSize?: number,
+  ) {
+    signal?.throwIfAborted();
+    await this.requireHistory(id);
+    const scope = { agentId: id };
+    const before = await this.timeline.describe(scope);
+    if (!before) throw new Error("History changed; search again");
+    const key = JSON.stringify([
+      id,
+      before.epoch,
+      before.seq,
+      before.retirementCount,
+      query,
+      cursor,
+      pageSize,
+    ]);
+    return this.searches.run(key, signal, async (sharedSignal) => {
+      const filter = compileSearchPageFilter(query);
+      const batches = readSearchBatches(
+        (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq, filter),
+        before.seq,
+        cursor,
+        sharedSignal,
+      );
+      const result = await searchTimeline({ batches, query, pageSize });
+      sharedSignal.throwIfAborted();
+      const after = await this.timeline.describe(scope);
+      if (after?.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
+        throw new Error("History changed; search again");
+      }
+      return { ...result, epoch: before.epoch, retirementCount: before.retirementCount };
+    });
+  }
+
   /** What the agent's history shows of messages sent to it, without reading the rest of it. */
   async findDeliveryEvidence(id: string, keys: DeliveryKeys): Promise<DeliveryEvidence> {
     await this.requireHistory(id);
@@ -2809,9 +2972,9 @@ export class AgentManager {
   }
 
   /** The agent's active prompt rows and timeline head, without its replies or tool output. */
-  async getTimelinePrompts(id: string): Promise<TimelinePrompts> {
+  async getTimelinePrompts(id: string, window?: TimelinePromptWindow): Promise<TimelinePrompts> {
     await this.requireHistory(id);
-    return await this.timeline.readPrompts({ agentId: id });
+    return await this.timeline.readPrompts({ agentId: id }, window);
   }
 
   /** The timeline head of a loaded agent, or null when this agent is not loaded. Never loads. */
@@ -2972,7 +3135,9 @@ export class AgentManager {
   }
 
   /** The children each loaded public agent's current runtime reports running. */
-  async listProviderSubagentActivity(): Promise<ProviderSubagentDescriptor[]> {
+  async listProviderSubagentActivity(
+    parentIds?: Iterable<string>,
+  ): Promise<ProviderSubagentDescriptor[]> {
     // A provider can already be persisting a start before it enters the live set.
     if (this.pendingProviderStarts.size) await Promise.allSettled(this.pendingProviderStarts);
     if (!this.runningProviderSubagents.size) return [];
@@ -2982,8 +3147,9 @@ export class AgentManager {
     }
     const reads: ParentActivity[] = [];
     const batch: Promise<ParentActivity>[] = [];
+    const selected = parentIds === undefined ? null : new Set(parentIds);
     for (const parent of this.agents.values()) {
-      if (parent.internal) continue;
+      if (parent.internal || (selected && !selected.has(parent.id))) continue;
       const ids = this.runningProviderSubagents.get(parent.id);
       if (!ids?.size) continue;
       batch.push(
@@ -3143,6 +3309,7 @@ export class AgentManager {
         metadata: options.metadata ?? {},
         approveProjectResources: options.approveProjectResources === true,
         internal: storedConfig.internal === true,
+        persistSession: options.persistSession,
         caller: options.caller,
       },
     );
@@ -3367,12 +3534,14 @@ export class AgentManager {
       toolSupport,
     );
     const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
-    const session = await client.resumeSession(
-      resumeHandle,
-      providerLaunchConfig,
+    const session = await this.openResumedSession({
+      agentId: resolvedAgentId,
+      client,
+      handle: resumeHandle,
+      config: providerLaunchConfig,
       launchContext,
-      currentResumeOptions,
-    );
+      options: currentResumeOptions,
+    });
     if (purpose === "history") this.historySessions.add(session);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
     const registered = await this.registerSession(session, storedConfig, resolvedAgentId, {
@@ -4536,9 +4705,7 @@ export class AgentManager {
     const running = this.runningProviderSubagents.get(parentAgentId);
     this.runningProviderSubagents.delete(parentAgentId);
     if (!running?.size) return;
-    for (const subagent of await this.providerSubagents.list(parentAgentId, {
-      ids: running,
-    })) {
+    for (const subagent of await this.providerSubagents.list(parentAgentId, running)) {
       const event = await this.providerSubagents.apply(parentAgentId, subagent.provider, {
         type: "upsert",
         id: subagent.id,
@@ -8356,6 +8523,7 @@ export class AgentManager {
     cancelReason: string,
   ): Promise<ManagedAgentClosed> {
     this.agentStreamCoalescer.flushAndDiscard(agent.id);
+    this.unsavedPositions.delete(agent.id);
     // The flushed output belongs before the closed state.
     await this.timeline.settled({ agentId: agent.id });
     this.agents.delete(agent.id);
@@ -8482,10 +8650,10 @@ export class AgentManager {
   private enqueueSessionQueueItem(agentId: string, item: SessionEventQueueItem): void {
     let queue = this.sessionEventQueues.get(agentId);
     if (!queue) {
-      queue = [];
+      queue = createSessionEventQueue();
       this.sessionEventQueues.set(agentId, queue);
     }
-    queue.push(item);
+    queue.items.push(item);
     if (this.sessionEventTails.has(agentId)) {
       return;
     }
@@ -8495,34 +8663,19 @@ export class AgentManager {
   }
 
   private takeProviderSubagentTimelineBatch(
-    queue: SessionEventQueueItem[],
+    queue: SessionEventQueue,
     provider: AgentProvider,
     subagentId: string,
     first: { item: AgentTimelineItem; timestamp?: string },
   ): Array<{ item: AgentTimelineItem; timestamp?: string }> {
-    const batch = [first];
-    while (batch.length < MAX_PROVIDER_SUBAGENT_TIMELINE_BATCH && queue.length > 0) {
-      const next = queue[0];
-      if (
-        next.kind !== "event" ||
-        next.event.type !== "provider_subagent" ||
-        next.event.provider !== provider ||
-        next.event.event.type !== "timeline" ||
-        next.event.event.id !== subagentId
-      ) {
-        break;
-      }
-      queue.shift();
-      batch.push({ item: next.event.event.item, timestamp: next.event.event.timestamp });
-    }
-    return batch;
+    return takeProviderSubagentTimelineBatchFromQueue(queue, provider, subagentId, first);
   }
 
   private async dispatchQueuedEvent(
     agentId: string,
     current: ActiveManagedAgent,
     { event, delivery }: SessionEvent,
-    queue: SessionEventQueueItem[],
+    queue: SessionEventQueue,
   ): Promise<void> {
     if (event.type === "provider_subagent" && event.event.type === "timeline") {
       const batch = this.takeProviderSubagentTimelineBatch(queue, event.provider, event.event.id, {
@@ -8557,11 +8710,11 @@ export class AgentManager {
     try {
       while (true) {
         const queue = this.sessionEventQueues.get(agentId);
-        if (!queue || queue.length === 0) {
+        const head = queue ? shiftSessionEventQueue(queue) : undefined;
+        if (!queue || !head) {
           this.sessionEventQueues.delete(agentId);
           return;
         }
-        const head = queue.shift()!;
         if (head.kind === "barrier") {
           await head.wait.catch(() => undefined);
           continue;
@@ -8581,7 +8734,7 @@ export class AgentManager {
       }
     } finally {
       const remaining = this.sessionEventQueues.get(agentId);
-      if (!remaining || remaining.length === 0) {
+      if (!remaining || getSessionEventQueueLength(remaining) === 0) {
         this.sessionEventQueues.delete(agentId);
         this.sessionEventTails.delete(agentId);
       } else {
@@ -8610,6 +8763,27 @@ export class AgentManager {
     }
   }
 
+  /**
+   * A daemon that takes the process over later starts after the saved position, so the position
+   * is saved only once the timeline holds everything the output before it said.
+   */
+  private async saveHandledOutput(agentId: string, save: () => void): Promise<void> {
+    if (this.agentStreamCoalescer.hasBuffered(agentId)) {
+      this.unsavedPositions.set(agentId, save);
+      return;
+    }
+    this.unsavedPositions.delete(agentId);
+    await this.timeline.settled({ agentId });
+    save();
+  }
+
+  private saveFlushedPosition(agentId: string): void {
+    const save = this.unsavedPositions.get(agentId);
+    if (!save) return;
+    this.unsavedPositions.delete(agentId);
+    this.trackBackgroundTask(this.timeline.settled({ agentId }).then(save, () => undefined));
+  }
+
   private async dispatchSessionEvent(
     agent: ActiveManagedAgent,
     event: AgentStreamEvent,
@@ -8628,6 +8802,10 @@ export class AgentManager {
       }
       if (!update) return;
       this.publishProviderSubagent(update);
+      return;
+    }
+    if (event.type === "process_output_handled") {
+      await this.saveHandledOutput(agent.id, event.save);
       return;
     }
     if (event.type === "usage_observed") {
@@ -10442,6 +10620,7 @@ export class AgentManager {
       metadata?: AgentMetadata;
       approveProjectResources?: boolean;
       internal?: boolean;
+      persistSession?: boolean;
       caller?: DaemonCaller;
     },
   ): Promise<{ launchContext: AgentLaunchContext; toolSupport: SessionToolSupport }> {
@@ -10509,6 +10688,7 @@ export class AgentManager {
       toolSupport,
     });
     await this.attachProjectResourceApproval(launchContext, cwd, opening);
+    if (toolSupport.isInteractive) this.attachProcessHost(launchContext, client, opening);
     return { launchContext, toolSupport };
   }
 
@@ -10553,6 +10733,55 @@ export class AgentManager {
         ...(useNativeTools && voiceActive && !generalEnabled ? { voiceOnly: true } : {}),
       });
       if (useNativeTools) context.paseoTools = catalog;
+    }
+  }
+
+  /** An agent that must leave nothing behind keeps a process that ends with the daemon. */
+  private attachProcessHost(
+    launchContext: AgentLaunchContext,
+    client: AgentClient,
+    opening?: { internal?: boolean; persistSession?: boolean },
+  ): void {
+    const { agentId } = launchContext;
+    if (!this.agentProcesses || !agentId) return;
+    if (opening?.internal || opening?.persistSession === false) return;
+    const token = this.agentProcesses.interruptedMcpToken(agentId);
+    if (token) this.mcpTokenRegistry.restore(agentId, token);
+    launchContext.processHost = this.agentProcesses.host({
+      agentId,
+      provider: client.provider,
+      mcpToken: () => this.mcpTokenRegistry.get(agentId),
+    });
+  }
+
+  /**
+   * Opens the stored session, on the process an earlier daemon left running when there is one.
+   * A process that cannot be taken over is ended and the session starts a new one.
+   */
+  private async openResumedSession(input: {
+    agentId: string;
+    client: AgentClient;
+    handle: AgentPersistenceHandle;
+    config: AgentSessionConfig;
+    launchContext: AgentLaunchContext;
+    options: AgentResumeSessionOptions;
+  }): Promise<AgentSession> {
+    const { agentId, client, handle, config, launchContext, options } = input;
+    const host = launchContext.processHost;
+    const resume = () => client.resumeSession(handle, config, launchContext, options);
+    if (!host?.interrupted) return resume();
+    try {
+      const session = await resume();
+      if (host.interrupted) await host.discardInterrupted();
+      else this.agentProcesses?.confirmTakeover(agentId);
+      return session;
+    } catch (error) {
+      this.logger.warn(
+        { err: error, agentId, provider: client.provider },
+        "Could not take over the running agent process; starting a new one",
+      );
+      await host.discardInterrupted();
+      return resume();
     }
   }
 
@@ -10750,6 +10979,264 @@ function matchesImportableSessionQuery(
   return [session.firstPromptPreview, session.lastPromptPreview].some((value) =>
     value?.toLowerCase().includes(query),
   );
+}
+
+const IMPORTABLE_SESSION_TOP_K_HEAP_THRESHOLD = 1024;
+
+function isWorseImportableSessionCandidate(
+  timeA: number,
+  indexA: number,
+  timeB: number,
+  indexB: number,
+): boolean {
+  if (timeA !== timeB) {
+    if (timeA !== timeA) {
+      // NaN timestamps are ordered after all valid timestamps, preserving input order on ties.
+      return timeB === timeB || indexA > indexB;
+    }
+    if (timeB !== timeB) {
+      return false;
+    }
+    return timeA < timeB;
+  }
+  return indexA > indexB;
+}
+
+function siftDownImportableSessionMinHeap(
+  sessions: ManagedImportableProviderSession[],
+  times: Float64Array,
+  indices: Int32Array,
+  startIndex: number,
+  size: number,
+): void {
+  const session = sessions[startIndex]!;
+  const time = times[startIndex]!;
+  const index = indices[startIndex]!;
+  let pos = startIndex;
+  const half = size >>> 1;
+
+  while (pos < half) {
+    let worstChild = (pos << 1) + 1;
+    const rightChild = worstChild + 1;
+    if (
+      rightChild < size &&
+      isWorseImportableSessionCandidate(
+        times[rightChild]!,
+        indices[rightChild]!,
+        times[worstChild]!,
+        indices[worstChild]!,
+      )
+    ) {
+      worstChild = rightChild;
+    }
+
+    if (!isWorseImportableSessionCandidate(times[worstChild]!, indices[worstChild]!, time, index)) {
+      break;
+    }
+
+    sessions[pos] = sessions[worstChild]!;
+    times[pos] = times[worstChild]!;
+    indices[pos] = indices[worstChild]!;
+    pos = worstChild;
+  }
+
+  sessions[pos] = session;
+  times[pos] = time;
+  indices[pos] = index;
+}
+
+function buildImportableSessionMinHeap(
+  sessions: ManagedImportableProviderSession[],
+  times: Float64Array,
+  indices: Int32Array,
+  size: number,
+): void {
+  for (let i = (size >>> 1) - 1; i >= 0; i -= 1) {
+    siftDownImportableSessionMinHeap(sessions, times, indices, i, size);
+  }
+}
+
+function extractImportableSessionHeapDescending(
+  sessions: ManagedImportableProviderSession[],
+  times: Float64Array,
+  indices: Int32Array,
+  size: number,
+): ManagedImportableProviderSession[] {
+  const result: ManagedImportableProviderSession[] = [];
+  result.length = size;
+  let remaining = size;
+  for (let outIndex = size - 1; outIndex >= 0; outIndex -= 1) {
+    result[outIndex] = sessions[0]!;
+    remaining -= 1;
+    if (remaining > 0) {
+      sessions[0] = sessions[remaining]!;
+      times[0] = times[remaining]!;
+      indices[0] = indices[remaining]!;
+      siftDownImportableSessionMinHeap(sessions, times, indices, 0, remaining);
+    }
+  }
+  return result;
+}
+
+function comparePreExtractedImportableSessions(
+  a: { time: number; index: number },
+  b: { time: number; index: number },
+): number {
+  const timeA = a.time;
+  const timeB = b.time;
+  if (timeA !== timeB) {
+    if (timeA !== timeA) {
+      return timeB === timeB ? 1 : a.index - b.index;
+    }
+    if (timeB !== timeB) {
+      return -1;
+    }
+    return timeB - timeA;
+  }
+  return a.index - b.index;
+}
+
+function selectSingleBestImportableProviderSession(
+  providerResults: readonly (readonly ManagedImportableProviderSession[])[],
+): ManagedImportableProviderSession[] {
+  let bestSession: ManagedImportableProviderSession | undefined;
+  let bestTime = Number.NaN;
+  for (let p = 0; p < providerResults.length; p += 1) {
+    const list = providerResults[p]!;
+    for (let i = 0; i < list.length; i += 1) {
+      const session = list[i]!;
+      const time = session.lastActivityAt.getTime();
+      if (
+        bestSession === undefined ||
+        time > bestTime ||
+        (bestTime !== bestTime && time === time)
+      ) {
+        bestSession = session;
+        bestTime = time;
+      }
+    }
+  }
+  return bestSession === undefined ? [] : [bestSession];
+}
+
+function selectTopKImportableProviderSessionsWithHeap(
+  providerResults: readonly (readonly ManagedImportableProviderSession[])[],
+  maxItems: number,
+): ManagedImportableProviderSession[] {
+  const heapSessions: ManagedImportableProviderSession[] = [];
+  heapSessions.length = maxItems;
+  const heapTimes = new Float64Array(maxItems);
+  const heapIndices = new Int32Array(maxItems);
+  let seen = 0;
+  let worstTime = Number.NaN;
+
+  for (let p = 0; p < providerResults.length; p += 1) {
+    const list = providerResults[p]!;
+    for (let i = 0; i < list.length; i += 1) {
+      const session = list[i]!;
+      const time = session.lastActivityAt.getTime();
+      if (seen < maxItems) {
+        heapSessions[seen] = session;
+        heapTimes[seen] = time;
+        heapIndices[seen] = seen;
+        seen += 1;
+        if (seen === maxItems) {
+          buildImportableSessionMinHeap(heapSessions, heapTimes, heapIndices, maxItems);
+          worstTime = heapTimes[0]!;
+        }
+        continue;
+      }
+      if (time > worstTime || (worstTime !== worstTime && time === time)) {
+        heapSessions[0] = session;
+        heapTimes[0] = time;
+        heapIndices[0] = seen;
+        siftDownImportableSessionMinHeap(heapSessions, heapTimes, heapIndices, 0, maxItems);
+        worstTime = heapTimes[0]!;
+      }
+      seen += 1;
+    }
+  }
+
+  return extractImportableSessionHeapDescending(heapSessions, heapTimes, heapIndices, maxItems);
+}
+
+function sortAllImportableProviderSessions(
+  providerResults: readonly (readonly ManagedImportableProviderSession[])[],
+  totalCount: number,
+  maxItems: number,
+): ManagedImportableProviderSession[] {
+  const collected: Array<{
+    session: ManagedImportableProviderSession;
+    time: number;
+    index: number;
+  }> = [];
+  collected.length = totalCount;
+  let index = 0;
+  for (let p = 0; p < providerResults.length; p += 1) {
+    const list = providerResults[p]!;
+    for (let i = 0; i < list.length; i += 1) {
+      const session = list[i]!;
+      collected[index] = {
+        session,
+        time: session.lastActivityAt.getTime(),
+        index,
+      };
+      index += 1;
+    }
+  }
+  collected.sort(comparePreExtractedImportableSessions);
+
+  const result: ManagedImportableProviderSession[] = [];
+  result.length = maxItems;
+  for (let i = 0; i < maxItems; i += 1) {
+    result[i] = collected[i]!.session;
+  }
+  return result;
+}
+
+/**
+ * Merges importable sessions across provider result arrays and returns the top `limit`
+ * ordered by descending `lastActivityAt` (with stable input-order tie-breaking and
+ * invalid/`NaN` dates deterministically placed after valid dates).
+ *
+ * Uses O(K) bounded min-heap selection when `1 < limit < totalCount` and `limit <= 1024`,
+ * avoiding `flatMap` array materialization and O(N log N) full sorting.
+ */
+export function mergeTopImportableProviderSessions(
+  providerResults: readonly (readonly ManagedImportableProviderSession[])[],
+  limit: number,
+): ManagedImportableProviderSession[] {
+  if (Number.isNaN(limit) || limit <= 0) {
+    return [];
+  }
+
+  let totalCount = 0;
+  for (let p = 0; p < providerResults.length; p += 1) {
+    totalCount += providerResults[p]!.length;
+  }
+  if (totalCount === 0) {
+    return [];
+  }
+
+  let maxItems: number;
+  if (!Number.isFinite(limit) || limit >= totalCount) {
+    maxItems = totalCount;
+  } else {
+    maxItems = Math.trunc(limit);
+    if (maxItems <= 0) {
+      return [];
+    }
+  }
+
+  if (maxItems === 1) {
+    return selectSingleBestImportableProviderSession(providerResults);
+  }
+
+  if (maxItems < totalCount && maxItems <= IMPORTABLE_SESSION_TOP_K_HEAP_THRESHOLD) {
+    return selectTopKImportableProviderSessionsWithHeap(providerResults, maxItems);
+  }
+
+  return sortAllImportableProviderSessions(providerResults, totalCount, maxItems);
 }
 
 export function commandMayHaveChangedExternalState(command: string): boolean {

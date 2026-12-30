@@ -65,7 +65,14 @@ test("recovery saves intent before normalization, clears before dispatch, and re
       },
       report: () => {},
     });
+    const writes = vi.spyOn(storage, "upsert");
     await recovery.prepareStartup();
+    expect(writes.mock.calls.map(([agent]) => agent.id).sort()).toEqual([
+      "broken",
+      "initializing",
+      "stuck",
+      "working",
+    ]);
     expect((await storage.get("working"))?.resumeOnStartup).toBe(true);
     expect((await storage.get("working"))?.lastStatus).toBe("closed");
     recovery.resumePending();
@@ -77,6 +84,71 @@ test("recovery saves intent before normalization, clears before dispatch, and re
     const stopped = new AbortController();
     stopped.abort();
     await expect(recovery.waitForResume("stuck", stopped.signal)).rejects.toBeDefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("agents whose process still runs are taken over, and only the others are told to resume", async () => {
+  const root = await mkdtemp(join(tmpdir(), "restart-recovery-"));
+  try {
+    const storage = new AgentStorage(root, createTestLogger());
+    for (const extra of [
+      { id: "working" },
+      { id: "ended" },
+      { id: "failing" },
+      { id: "background", lastStatus: "idle" },
+      { id: "archived", archivedAt: "today" },
+    ]) {
+      await storage.upsert(
+        parseStoredAgentRecord({
+          lastStatus: "running",
+          provider: "codex",
+          cwd: root,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          ...extra,
+        }),
+      );
+    }
+    const dispatched: string[] = [];
+    const takenOver: string[] = [];
+    const discarded: string[] = [];
+    const failures: string[] = [];
+    const recovery = createRestartRecovery({
+      storage,
+      processes: {
+        agentIds: () => ["working", "failing", "background", "archived", "unknown"],
+        takeOver: async (id) => {
+          if (id === "failing") throw new Error("unavailable");
+          takenOver.push(id);
+          return true;
+        },
+        discard: async (id) => {
+          discarded.push(id);
+        },
+      },
+      settings: () => ({ enabled: true, prompt: "Resume working." }),
+      eligible: async () => true,
+      dispatch: async (id) => {
+        dispatched.push(id);
+      },
+      report: (id) => failures.push(id),
+    });
+    await recovery.prepareStartup();
+    recovery.resumePending();
+    const running = new AbortController().signal;
+    for (const id of ["working", "ended", "failing", "background"]) {
+      await recovery.waitForResume(id, running);
+    }
+
+    expect(takenOver.sort()).toEqual(["background", "working"]);
+    expect(dispatched.sort()).toEqual(["ended", "failing"]);
+    expect(discarded.sort()).toEqual(["archived", "failing", "unknown"]);
+    expect(failures).toEqual(["failing"]);
+    expect((await readAllTestAgentRecords(storage)).some((record) => record.resumeOnStartup)).toBe(
+      false,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

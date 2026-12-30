@@ -522,6 +522,32 @@ describe("start", () => {
     });
   });
 
+  test("runs command.run.before with purpose port when preparing a service script", async () => {
+    const hookRequests: Array<{ name: string; request: unknown }> = [];
+    const lifecycle: Pick<PluginLifecycle, "before"> = {
+      async before(name, hookRequest) {
+        hookRequests.push({ name, request: hookRequest });
+        return hookRequest;
+      },
+    };
+    const { service, spawnCalls } = buildService({ lifecycle });
+    await service.start(request);
+    await spawnCalls[0].prepareCommand?.({ command: "/usr/bin/portmake", env: {} });
+
+    expect(hookRequests).toEqual([
+      {
+        name: "command.run.before",
+        request: {
+          workspaceId: "ws-1",
+          cwd: "/tmp/repo",
+          purpose: "port",
+          command: "/usr/bin/portmake",
+          env: {},
+        },
+      },
+    ]);
+  });
+
   test("hands command.run.before the caller that starts the script", async () => {
     const hookCallers: Array<DaemonCaller | undefined> = [];
     const lifecycle: Pick<PluginLifecycle, "before"> = {

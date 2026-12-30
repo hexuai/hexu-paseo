@@ -64,7 +64,6 @@ describe("workspace label projection", () => {
     });
     expect(replica.readLabels()).toEqual([]);
   });
-
   test("publishes host status changes while suppressing identical replica publications", () => {
     const state = useWorkspaceLabels.getState();
     try {
@@ -201,6 +200,26 @@ describe("workspace label projection", () => {
       { name: "Blocked", color: "red", assigned: true },
       { name: "Needs review", color: "sky", assigned: false },
     ]);
+  });
+
+  test("uses the replacement catalog after a host publishes new label definitions", () => {
+    const original: WorkspaceLabelHostSnapshot = {
+      serverId: "host",
+      status: "online",
+      error: null,
+      labels: [{ name: "Urgent", color: "red" }],
+    };
+    const names = ["urgent"];
+    expect(
+      selectWorkspaceLabelDefinitions({ hostsById: { host: original }, serverId: "host", names }),
+    ).toEqual([{ name: "Urgent", color: "red" }]);
+    const updated: WorkspaceLabelHostSnapshot = {
+      ...original,
+      labels: [{ name: "Urgent", color: "sky" }],
+    };
+    expect(
+      selectWorkspaceLabelDefinitions({ hostsById: { host: updated }, serverId: "host", names }),
+    ).toEqual([{ name: "Urgent", color: "sky" }]);
   });
 
   test("picker shows a catalog color change with unchanged assignments", () => {

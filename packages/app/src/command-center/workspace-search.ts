@@ -1,11 +1,14 @@
-import { compareMatchClasses, type MatchClass } from "@getpaseo/protocol/search/text-match";
+import {
+  compareMatchClasses,
+  tokenizeQuery,
+  type MatchClass,
+} from "@getpaseo/protocol/search/text-match";
 import {
   compareByRecency,
   compareCommandCenterScores,
-  scoreSearchFields,
-  searchFieldsMatchClass,
+  scoreWorkspaceAgentTitle,
+  scoreWorkspaceBaseFields,
   type CommandCenterScore,
-  type CommandCenterSearchFields,
   type CommandCenterWorkspaceAgent,
   type CommandCenterWorkspaceResult,
 } from "./results";
@@ -40,27 +43,41 @@ export type WorkspaceVisitOrder = readonly { serverId: string; workspaceId: stri
 const NO_VISITS: WorkspaceVisitOrder = [];
 
 /** Position in the visit order; a workspace outside it comes after every visited one. */
-type VisitRanks = ReadonlyMap<string, number>;
+type VisitRanks = ReadonlyMap<string, ReadonlyMap<string, number>>;
 
-function visitKey(workspace: { serverId: string; workspaceId: string }): string {
-  return `${workspace.serverId}:${workspace.workspaceId}`;
+const EMPTY_VISIT_RANKS: VisitRanks = new Map();
+
+function buildVisitRanks(visitOrder: WorkspaceVisitOrder): VisitRanks {
+  if (visitOrder.length === 0) return EMPTY_VISIT_RANKS;
+  const visits = new Map<string, Map<string, number>>();
+  for (let position = 0; position < visitOrder.length; position += 1) {
+    const visit = visitOrder[position];
+    let byWorkspace = visits.get(visit.serverId);
+    if (!byWorkspace) {
+      byWorkspace = new Map();
+      visits.set(visit.serverId, byWorkspace);
+    }
+    byWorkspace.set(visit.workspaceId, position);
+  }
+  return visits;
 }
 
-/** Visited workspaces come first, most recently visited first; two unvisited workspaces tie. */
-function visitComparator(visits: VisitRanks) {
-  return (left: CommandCenterWorkspaceResult, right: CommandCenterWorkspaceResult): number => {
-    const leftRank = visits.get(visitKey(left)) ?? Number.POSITIVE_INFINITY;
-    const rightRank = visits.get(visitKey(right)) ?? Number.POSITIVE_INFINITY;
-    // Infinity - Infinity is NaN, so equal ranks are decided here.
-    return leftRank === rightRank ? 0 : leftRank - rightRank;
-  };
+function getVisitRank(
+  visits: VisitRanks,
+  workspace: { serverId: string; workspaceId: string },
+): number {
+  return visits.get(workspace.serverId)?.get(workspace.workspaceId) ?? Number.POSITIVE_INFINITY;
 }
 
 /** Visit order first, then status recency for workspaces the visit order does not separate. */
 function visitThenRecencyComparator(visits: VisitRanks) {
-  const compareByVisit = visitComparator(visits);
-  return (left: CommandCenterWorkspaceResult, right: CommandCenterWorkspaceResult): number =>
-    compareByVisit(left, right) || compareByRecency(left, right);
+  return (left: CommandCenterWorkspaceResult, right: CommandCenterWorkspaceResult): number => {
+    const leftRank = getVisitRank(visits, left);
+    const rightRank = getVisitRank(visits, right);
+    // Infinity - Infinity is NaN, so equal ranks are decided here.
+    const visitDelta = leftRank === rightRank ? 0 : leftRank - rightRank;
+    return visitDelta || compareByRecency(left, right);
+  };
 }
 
 /** How a row matched: its class decides first, its score within the class. */
@@ -76,24 +93,6 @@ interface ScoredWorkspace {
   candidate: Candidate | null;
   agent: CommandCenterWorkspaceAgent | null;
   changeRequestHit: boolean;
-}
-
-function ownSearchFields(workspace: CommandCenterWorkspaceResult) {
-  return { visible: [workspace.title, workspace.subtitle], hidden: [] };
-}
-
-/** An agent is found through its own title and its workspace's text together. */
-function agentSearchFields(
-  workspace: CommandCenterWorkspaceResult,
-  agent: CommandCenterWorkspaceAgent,
-) {
-  return { visible: [workspace.title, workspace.subtitle, agent.title], hidden: [] };
-}
-
-function scoreCandidate(query: string, fields: CommandCenterSearchFields): Candidate | null {
-  const score = scoreSearchFields(query, fields);
-  const matchClass = searchFieldsMatchClass(query, fields);
-  return score && matchClass ? { matchClass, score } : null;
 }
 
 function compareCandidates(left: Candidate, right: Candidate): number {
@@ -131,18 +130,50 @@ interface AgentMatch extends Candidate {
   agent: CommandCenterWorkspaceAgent;
 }
 
+const MAX_RETAINED_AGENT_MATCHES = 256;
+type AgentMatches = WeakMap<
+  CommandCenterWorkspaceResult,
+  { tokens: readonly string[]; agents: CommandCenterWorkspaceAgent[] }
+>;
+
+function extendsQuery(previous: readonly string[], next: readonly string[]): boolean {
+  return previous.every((token, index) =>
+    index === previous.length - 1 ? next[index]?.startsWith(token) : next[index] === token,
+  );
+}
+
 /**
  * The workspace's best-matching agent. Each agent is scored together with the workspace's
  * text, so a query split across the two finds it. Agents arrive most recent first, so a tie
  * keeps the newer one.
  */
-function agentMatch(workspace: CommandCenterWorkspaceResult, query: string): AgentMatch | null {
+function agentMatch(
+  workspace: CommandCenterWorkspaceResult,
+  tokens: readonly string[],
+  baseRanks: readonly (number | null)[],
+  order: readonly number[],
+  priorMatches: AgentMatches,
+): AgentMatch | null {
+  const previous = priorMatches.get(workspace);
+  const catalog = workspace.agents;
+  const agents = previous && extendsQuery(previous.tokens, tokens) ? previous.agents : catalog;
+  // shortcut: broad matches fall back to a full scan, revisit with an indexed agent catalog.
+  const retained: CommandCenterWorkspaceAgent[] | null =
+    catalog.length > MAX_RETAINED_AGENT_MATCHES ? [] : null;
   let best: AgentMatch | null = null;
-  for (const agent of workspace.agents) {
-    const candidate = scoreCandidate(query, agentSearchFields(workspace, agent));
+  for (let i = 0; i < agents.length; i += 1) {
+    const agent = agents[i];
+    const candidate = scoreWorkspaceAgentTitle(tokens, baseRanks, order, agent.title);
+    if (candidate && retained && retained.length <= MAX_RETAINED_AGENT_MATCHES)
+      retained.push(agent);
     if (candidate && (!best || compareCandidates(candidate, best) < 0)) {
       best = { agent, ...candidate };
     }
+  }
+  if (retained && retained.length <= MAX_RETAINED_AGENT_MATCHES) {
+    priorMatches.set(workspace, { tokens, agents: retained });
+  } else {
+    priorMatches.delete(workspace);
   }
   return best;
 }
@@ -171,6 +202,7 @@ export type WorkspaceRanker = (input: {
  * workspaces need not be ranked again for the same query.
  */
 export function createWorkspaceRanker(): WorkspaceRanker {
+  const priorMatches: AgentMatches = new WeakMap();
   const viaAgent = new WeakMap<
     CommandCenterWorkspaceResult,
     Map<string, CommandCenterWorkspaceResult>
@@ -215,20 +247,33 @@ export function createWorkspaceRanker(): WorkspaceRanker {
     query: string,
     visitOrder: WorkspaceVisitOrder,
   ): CommandCenterWorkspaceResult[] {
-    const visits: VisitRanks = new Map(
-      visitOrder.map((visit, position) => [visitKey(visit), position]),
-    );
+    const visits = buildVisitRanks(visitOrder);
     const compareByVisitThenRecency = visitThenRecencyComparator(visits);
     if (!query.trim()) return [...workspaces].sort(compareByVisitThenRecency);
 
     const changeRequestNumber = parseChangeRequestQuery(query);
+    const tokens = tokenizeQuery(query);
+    const baseRanks: (number | null)[] = [];
+    const order: number[] = [];
     const matches: ScoredWorkspace[] = [];
-    for (const workspace of workspaces) {
+    for (let i = 0; i < workspaces.length; i += 1) {
+      const workspace = workspaces[i];
       const changeRequestHit =
         changeRequestNumber !== null && workspace.changeRequestNumber === changeRequestNumber;
-      const own = scoreCandidate(query, ownSearchFields(workspace));
+      const own = scoreWorkspaceBaseFields(tokens, workspace.title, workspace.subtitle, baseRanks);
       // A change-request hit is the workspace's own answer to the query.
-      const throughAgent = changeRequestHit ? null : agentMatch(workspace, query);
+      let throughAgent: AgentMatch | null = null;
+      if (!changeRequestHit && own?.matchClass !== "word" && workspace.agents.length > 0) {
+        // Reject agent titles missing a required token before checking tokens that already matched.
+        let cursor = 0;
+        for (let t = 0; t < baseRanks.length; t += 1) {
+          if (baseRanks[t] === null) order[cursor++] = t;
+        }
+        for (let t = 0; t < baseRanks.length; t += 1) {
+          if (baseRanks[t] !== null) order[cursor++] = t;
+        }
+        throughAgent = agentMatch(workspace, tokens, baseRanks, order, priorMatches);
+      }
       // An agent is named only when it matches in a closer class than the workspace's own text.
       if (
         throughAgent &&

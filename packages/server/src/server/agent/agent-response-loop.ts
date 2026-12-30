@@ -185,10 +185,10 @@ function buildJsonSchemaValidator<T>(schema: JsonSchema): SchemaValidator<T> {
   };
 }
 
-function buildValidator<T>(
+async function buildValidator<T>(
   schema: z.ZodType<T> | JsonSchema,
   schemaName: string,
-): SchemaValidator<T> {
+): Promise<SchemaValidator<T>> {
   if (isZodSchema(schema)) {
     return buildZodValidator(schema, schemaName);
   }
@@ -210,8 +210,10 @@ export function buildStructuredAgentResponsePrompt(options: {
   schema: z.ZodType | JsonSchema;
   schemaName?: string;
 }): string {
-  const validator = buildValidator(options.schema, options.schemaName ?? "Response");
-  return buildBasePrompt(options.prompt, validator.jsonSchema);
+  const jsonSchema = isZodSchema(options.schema)
+    ? buildZodValidator(options.schema, options.schemaName ?? "Response").jsonSchema
+    : options.schema;
+  return buildBasePrompt(options.prompt, jsonSchema);
 }
 
 function buildRetryPrompt(basePrompt: string, errors: string[]): string {
@@ -331,7 +333,7 @@ export async function getStructuredAgentResponse<T>(
   options: StructuredAgentResponseOptions<T>,
 ): Promise<T> {
   const { caller, prompt, schema, maxRetries = 2, schemaName = "Response" } = options;
-  const validator = buildValidator(schema, schemaName);
+  const validator = await buildValidator(schema, schemaName);
   const basePrompt = buildBasePrompt(prompt, validator.jsonSchema);
 
   let attemptPrompt = basePrompt;

@@ -41,7 +41,10 @@ test.describe("Startup loading presentation", () => {
     });
     try {
       await openAgentRoute(page, agent);
-      await expect(page.getByText(PLAIN_TEXT_REPLY, { exact: true })).toBeVisible();
+      // Metro compiles the lazily imported bundles on this first visit.
+      await expect(page.getByText(PLAIN_TEXT_REPLY, { exact: true })).toBeVisible({
+        timeout: 60_000,
+      });
 
       const startup = await startupScenario(page).withModuleEvaluationRecording().openRoot();
 

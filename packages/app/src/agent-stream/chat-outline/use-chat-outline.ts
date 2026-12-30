@@ -20,6 +20,11 @@ import {
 const NO_PROMPTS: ChatOutlinePrompt[] = [];
 const NO_STREAM_ITEMS: StreamItem[] = [];
 
+interface PromptPage {
+  direction: "before" | "after";
+  cursorSeq: number;
+}
+
 interface PendingPromptJump {
   requestId: number;
   seq: number;
@@ -46,6 +51,8 @@ export interface ChatOutline {
   activePrompt: ActivePromptSource;
   jumpToPrompt: (seq: number) => void;
   reportReadingPosition: (seq: number | null) => void;
+  loadOlder: (() => void) | undefined;
+  loadNewer: (() => void) | undefined;
 }
 
 function latestPromptSeqIn(items: StreamItem[], timelineEpoch: string | null): number {
@@ -66,23 +73,16 @@ function findLoadedItem(
   return tail.find(predicate) ?? head.find(predicate);
 }
 
-export function useChatOutline({
-  agentId,
-  serverId,
-  timelineEpoch,
-  tail,
-  head,
-  enabled,
-  viewportRef,
-  onJumpError,
-  mountedHistoryMessageIds,
-  revealLoadedMessage,
-}: UseChatOutlineInput): ChatOutline {
+function usePromptIndex(
+  agentId: string,
+  serverId: string,
+  timelineEpoch: string | null,
+  enabled: boolean,
+  latestPromptSeq: number,
+) {
   const [index, setIndex] = useState<AgentTimelinePromptIndexPayload | null>(null);
-  const [pendingJump, setPendingJump] = useState<PendingPromptJump | null>(null);
-  const [activePrompt] = useState(createActivePromptPublisher);
-  const readingSeqRef = useRef<number | null>(null);
-  const nextJumpRequestIdRef = useRef(0);
+  const [page, setPage] = useState<PromptPage | null>(null);
+  const [loadedPage, setLoadedPage] = useState<PromptPage | null>(null);
   const nextIndexRequestIdRef = useRef(0);
   // The newest loaded prompt the held index was requested for.
   const indexedPromptSeqRef = useRef<number | null>(null);
@@ -92,6 +92,8 @@ export function useChatOutline({
   const loadedTail = enabled ? tail : NO_STREAM_ITEMS;
   const loadedHead = enabled ? (head ?? NO_STREAM_ITEMS) : NO_STREAM_ITEMS;
   const prompts = enabled ? (index?.prompts ?? NO_PROMPTS) : NO_PROMPTS;
+  const refreshSeq = page === null ? latestPromptSeq : null;
+  const revertPage = useStableEvent(() => setPage(loadedPage));
 
   // The viewed timeline already owns live delivery and reconnect catch-up. Its complete
   // loaded items (including rows outside the mounted window) invalidate the prompt index.
@@ -121,7 +123,7 @@ export function useChatOutline({
     const refresh = () => {
       const requestId = ++nextIndexRequestIdRef.current;
       void client
-        .listAgentTimelinePrompts(agentId)
+        .listAgentTimelinePrompts(agentId, { page: page ?? { direction: "before" } })
         .then((payload) => {
           if (
             active &&
@@ -133,7 +135,11 @@ export function useChatOutline({
           }
           return undefined;
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (active && requestId === nextIndexRequestIdRef.current) {
+            revertPage();
+          }
+        });
     };
     refresh();
     return () => {
@@ -142,7 +148,7 @@ export function useChatOutline({
   }, [agentId, client, enabled, isConnected, timelineEpoch, latestPromptSeq]);
 
   // The transcript resolves display rows (including Markdown blocks and plugin cards) to
-  // timeline positions. The outline uses the complete index, including unloaded prompts.
+  // timeline positions. The outline includes prompts outside the loaded transcript.
   const publishActivePrompt = useStableEvent(() => {
     activePrompt.publish(resolveActivePromptSeq(prompts, readingSeqRef.current));
   });
@@ -233,5 +239,12 @@ export function useChatOutline({
       });
   });
 
-  return { prompts, activePrompt, jumpToPrompt, reportReadingPosition };
+  return {
+    prompts,
+    activePrompt,
+    jumpToPrompt,
+    reportReadingPosition,
+    loadOlder,
+    loadNewer,
+  };
 }

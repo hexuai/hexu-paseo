@@ -346,6 +346,9 @@ function buildAgentStorageSpies() {
     upsert: vi.fn().mockResolvedValue(undefined),
     applySnapshot: vi.fn(),
     listActive,
+    listByWorkspace: vi.fn(async (workspaceId: string) =>
+      (await listActive()).filter((record) => record.workspaceId === workspaceId),
+    ),
     listByWorkspaces: vi.fn().mockResolvedValue([]),
     queryRows: vi.fn(async (query: AgentRowQuery) =>
       queryStubAgents(

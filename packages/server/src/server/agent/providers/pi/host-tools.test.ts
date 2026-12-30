@@ -751,7 +751,6 @@ describe("renderPiPaseoToolsExtensionBridge", () => {
     expect(errResult.content).toEqual([{ type: "text", text: "Plugin failed" }]);
     expect(errResult).not.toHaveProperty("structuredContent");
   });
-
   test("serializes and projects generic inlineImageOutput tools after model-visible text generation without leaking base64", async () => {
     const sampleBase64 = "c2FtcGxlLWltYWdlLWJ5dGVz";
     let projectCalledForError = false;

@@ -17,6 +17,7 @@ import { glob, readFile, readdir, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { isExternalTracePath } from "./trace-path.mjs";
 import { isMainModule } from "./is-main-module.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -41,6 +42,7 @@ export async function traceRuntimeClosure({
   runtimeDependencies = new Map(),
   additionalInputs = [],
   ignore = [],
+  conditions,
 }) {
   const canonicalRepoRoot = await realpath(repoRoot);
 
@@ -74,6 +76,7 @@ export async function traceRuntimeClosure({
   const { fileList, reasons, warnings } = await nodeFileTrace(resolvedEntries, {
     base: canonicalRepoRoot,
     processCwd: canonicalRepoRoot,
+    ...(conditions ? { conditions } : {}),
     async readFile(file) {
       let source;
       try {
@@ -120,7 +123,9 @@ export async function traceRuntimeClosure({
   const expanded = new Set(fileList);
   for (const pattern of additionalInputs) {
     if (pattern.includes("*")) {
-      for await (const file of glob(pattern, { cwd: canonicalRepoRoot })) {
+      for await (const file of glob(pattern.split(path.sep).join("/"), {
+        cwd: canonicalRepoRoot,
+      })) {
         expanded.add(path.relative(canonicalRepoRoot, path.resolve(canonicalRepoRoot, file)));
       }
     } else {
@@ -154,6 +159,7 @@ async function main() {
     ).href
   );
 
+  const traceBun = process.env.PASEO_TRACE_BUN === "1";
   const traceDesktop = process.env.PASEO_TRACE_DESKTOP === "1";
   const terminalModule = "packages/server/dist/server/terminal/terminal.js";
   const sherpaModule =
@@ -200,9 +206,11 @@ async function main() {
   // them separately. The desktop derivation opts into tracing its Electron main
   // process and preloads as well.
   const entries = [
+    ...(traceBun ? ["packages/desktop-bun/src/ui-host-entry.js"] : []),
     "packages/cli/dist/index.js",
     "packages/server/dist/scripts/supervisor-entrypoint.js",
     "packages/server/dist/server/terminal/terminal-worker-process.js",
+    "packages/server/dist/server/server/plugins/compiler-build.js",
     "packages/server/dist/server/server/speech/providers/local/worker-process.js",
     ...(traceDesktop
       ? [
@@ -229,6 +237,13 @@ async function main() {
     // Server runtime config files (read by path, not require)
     "packages/server/.env.example",
     ...ptyNativeFiles,
+    ...(traceBun && process.platform === "win32"
+      ? [
+          path.join(ptyLibrary, "worker/**"),
+          path.join(ptyLibrary, "shared/**"),
+          path.join(ptyLibrary, "conpty_console_list_agent.js"),
+        ]
+      : []),
     // Resolve native speech packages from the same modules as the runtime.
     resolvedPackageFiles(repoRoot, sherpaModule, "sherpa-onnx-node"),
     resolvedPackageFiles(repoRoot, sherpaPackageEntry, sherpaPlatformPackageName()),
@@ -245,7 +260,9 @@ async function main() {
   // sherpa-onnx-${platform}-${arch} package resolution (the host package
   // is copied explicitly above), and a handful of test-only requires that
   // get tree-shaken out by tsc.
-  const ignore = [
+  const ignoredPatterns = [
+    ".git/**",
+    "dist/**",
     // Cross-platform native packages for the sherpa speech runtime;
     // only the host platform package is needed at runtime.
     "sherpa-onnx-*/**",
@@ -270,7 +287,10 @@ async function main() {
     entries,
     runtimeDependencies,
     additionalInputs,
-    ignore,
+    conditions: traceBun ? ["bun", "node"] : undefined,
+    ignore: (file) =>
+      isExternalTracePath(file) ||
+      ignoredPatterns.some((pattern) => path.matchesGlob(file.split(path.sep).join("/"), pattern)),
   });
 
   // Surface non-trivial trace warnings so the Nix build log captures them.

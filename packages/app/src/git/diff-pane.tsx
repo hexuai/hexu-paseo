@@ -76,22 +76,6 @@ export function resolveDiffLayout(
   return canUseSplitLayout ? layout : "unified";
 }
 
-function computeSelectedDiffStat(
-  files: ParsedDiffFile[],
-  isLoading: boolean,
-): { additions: number; deletions: number } | null {
-  if (isLoading) {
-    return null;
-  }
-  return files.reduce(
-    (total, file) => ({
-      additions: total.additions + file.additions,
-      deletions: total.deletions + file.deletions,
-    }),
-    { additions: 0, deletions: 0 },
-  );
-}
-
 function useDiscardChangesAction({
   serverId,
   cwd,
@@ -824,6 +808,7 @@ export function ChangesSurface({
   const desktopTreeVisible = instanceState.treeVisible;
   const effectiveLayout = resolveDiffLayout(preferences.layout, canUseSplitLayout);
   const collapsedFilePaths = instanceState.collapsedFilePaths;
+  const collapsedFilePathSet = useMemo(() => new Set(collapsedFilePaths), [collapsedFilePaths]);
   const updateCollapsedFilePaths = useCallback(
     (paths: string[]) => updateState({ ...instanceState, collapsedFilePaths: paths }),
     [instanceState, updateState],
@@ -833,8 +818,12 @@ export function ChangesSurface({
     [instanceState, updateState],
   );
   const collapseState = useMemo(
-    () => ({ paths: collapsedFilePaths, onChange: updateCollapsedFilePaths }),
-    [collapsedFilePaths, updateCollapsedFilePaths],
+    () => ({
+      paths: collapsedFilePaths,
+      pathSet: collapsedFilePathSet,
+      onChange: updateCollapsedFilePaths,
+    }),
+    [collapsedFilePaths, collapsedFilePathSet, updateCollapsedFilePaths],
   );
 
   const handleToggleWrapLines = useCallback(() => {
@@ -997,14 +986,16 @@ export function ChangesSurface({
   });
   const showJumpToFile = jumpToFileInset > 0;
   const selectedDiffStat = useMemo(
-    () => computeSelectedDiffStat(files, isDiffLoading),
-    [files, isDiffLoading],
+    () => (isDiffLoading ? null : sumDiffHeaders(treeFiles)),
+    [treeFiles, isDiffLoading],
   );
-  const allFilesCollapsed =
-    hasChanges && files.every((file) => collapsedFilePaths.includes(file.path));
+  const allFilesCollapsed = useMemo(
+    () => !isDiffLoading && areAllDiffFilesCollapsed(treeFiles, collapsedFilePathSet),
+    [collapsedFilePathSet, isDiffLoading, treeFiles],
+  );
   const handleCollapseAllFiles = useCallback(
-    () => updateCollapsedFilePaths(files.map((file) => file.path)),
-    [files, updateCollapsedFilePaths],
+    () => updateCollapsedFilePaths(treeFiles.map((file) => file.path)),
+    [treeFiles, updateCollapsedFilePaths],
   );
   const handleExpandAllFiles = useCallback(
     () => updateCollapsedFilePaths([]),
@@ -1177,7 +1168,7 @@ export function ChangesSurface({
       <View style={styles.diffContainer}>
         {bodyContent}
         {showJumpToFile ? (
-          <JumpToFile files={files} mode={workingMode} onSelectFile={handleSelectTreeFile} />
+          <JumpToFile files={treeFiles} mode={workingMode} onSelectFile={handleSelectTreeFile} />
         ) : null}
       </View>
 

@@ -1,6 +1,5 @@
-import { findRevealIndex, type ExplorerListRow } from "./list-rows";
 import { useCallback, useEffect, useMemo, useState, type RefObject } from "react";
-import type { FlatList, LayoutChangeEvent } from "react-native";
+import type { VirtualizedList, LayoutChangeEvent } from "react-native";
 import type { WorkspaceRef } from "@/workspace/ref";
 import { selectRevealedExplorerPath, useExplorerRevealStore } from "./reveal-request";
 
@@ -13,18 +12,21 @@ const CENTERED = 0.5;
 export function useScrollToRevealedEntry({
   workspace,
   listRef,
-  rows,
+  indexOfPath,
   onLayout,
 }: {
   workspace: WorkspaceRef;
-  listRef: RefObject<FlatList<ExplorerListRow> | null>;
-  rows: readonly ExplorerListRow[];
+  listRef: RefObject<Pick<VirtualizedList<unknown>, "scrollToIndex" | "scrollToOffset"> | null>;
+  indexOfPath: (path: string) => number;
   onLayout: (event: LayoutChangeEvent) => void;
 }) {
   const requestedPath = useExplorerRevealStore((state) =>
     selectRevealedExplorerPath(state, workspace),
   );
-  const index = useMemo(() => findRevealIndex(rows, requestedPath), [requestedPath, rows]);
+  const index = useMemo(
+    () => (requestedPath === null ? -1 : indexOfPath(requestedPath)),
+    [requestedPath, indexOfPath],
+  );
   // A tree behind another tab has no height, and scrolling it does nothing.
   const [height, setHeight] = useState(0);
 

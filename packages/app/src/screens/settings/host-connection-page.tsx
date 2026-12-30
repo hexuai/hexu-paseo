@@ -8,7 +8,11 @@ import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-moda
 import { SettingsCard, SettingsRow, SettingsSection } from "@/components/settings";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
-import { startDesktopDaemon, stopDesktopDaemon } from "@/desktop/daemon/desktop-daemon";
+import {
+  shouldUseDesktopDaemon,
+  startDesktopDaemon,
+  stopDesktopDaemon,
+} from "@/desktop/daemon/desktop-daemon";
 import { useDaemonStatus } from "@/desktop/hooks/use-daemon-status";
 import { useDesktopSettings } from "@/desktop/settings/desktop-settings";
 import { useIsConfirmedNotLocalDaemon, useIsLocalDaemon } from "@/hooks/use-is-local-daemon";
@@ -285,7 +289,7 @@ function RemoveHostSection({
     const remove = async () => {
       let didDisableDaemonManagement = false;
       let didStopDaemon = false;
-      if (isLocalDaemon) {
+      if (isLocalDaemon && shouldUseDesktopDaemon()) {
         try {
           await updateSettings({ daemon: { manageBuiltInDaemon: false } });
           didDisableDaemonManagement = true;

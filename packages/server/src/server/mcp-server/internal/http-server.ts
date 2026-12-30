@@ -16,6 +16,24 @@ import {
 } from "./oauth.js";
 import { codePage, errorPage, sendPage, setPageSecurityHeaders, waitingPage } from "./pages.js";
 
+interface McpHttpModules {
+  createMcpHandler: typeof import("@modelcontextprotocol/server").createMcpHandler;
+  toNodeHandler: typeof import("@modelcontextprotocol/node").toNodeHandler;
+}
+
+let mcpHttpModulesPromise: Promise<McpHttpModules> | null = null;
+
+function loadMcpHttpModules(): Promise<McpHttpModules> {
+  mcpHttpModulesPromise ??= Promise.all([
+    import("@modelcontextprotocol/server"),
+    import("@modelcontextprotocol/node"),
+  ]).then(([serverMod, nodeMod]) => ({
+    createMcpHandler: serverMod.createMcpHandler,
+    toNodeHandler: nodeMod.toNodeHandler,
+  }));
+  return mcpHttpModulesPromise;
+}
+
 const MCP_BODY_LIMIT = "4mb";
 const FORM_BODY_LIMIT = "16kb";
 const PROTECTED_RESOURCE_PATH = "/.well-known/oauth-protected-resource";
@@ -236,7 +254,7 @@ export function createMcpServerRoutes(
         legacy: "stateless",
         onerror: (err: Error) => deps.logger.warn({ err }, "MCP Server transport error"),
       });
-      await toNodeHandler(handler)(req, res, req.body);
+      await mcpHttp.toNodeHandler(handler)(req, res, req.body);
     } catch (err) {
       deps.logger.error({ err }, "MCP Server request failed");
       if (!res.headersSent) {
