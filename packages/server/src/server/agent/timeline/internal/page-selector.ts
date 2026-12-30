@@ -62,7 +62,8 @@ export interface TimelinePageSource {
   retirementAt(seq: number): TimelineRetirement | undefined;
   retirementsInRange(startSeq: number, endSeq: number): readonly TimelineRetirement[];
   readActiveRows(range: { fromSeq: number; beforeSeq?: number }): ProjectedTimelineRow[];
-  readRowAt(seqStart: number): ProjectedTimelineRow;
+  /** The rows anchored at `seqStarts`, which ascend, in that order. */
+  readRowsAt(seqStarts: readonly number[]): ProjectedTimelineRow[];
 }
 
 export interface ProjectedTimelinePageOptions {
@@ -256,9 +257,7 @@ function selectAfter(
       if (retirement) retirements.push(retirement);
     }
   }
-  const entries = [...anchors]
-    .sort((left, right) => left - right)
-    .map((anchor) => source.readRowAt(anchor));
+  const entries = source.readRowsAt([...anchors].sort((left, right) => left - right));
   const endSeq = contiguousCoverageEnd(entries, covered, startSeq, input.bounds.maxSeq);
   return {
     entries,

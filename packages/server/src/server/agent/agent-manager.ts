@@ -2,8 +2,6 @@ import { isDeepStrictEqual } from "node:util";
 import { setImmediate } from "node:timers/promises";
 import type { AgentProcessStore } from "./agent-process/agent-process-store.js";
 import { SharedTimelineSearches } from "./timeline/internal/shared-searches.js";
-import { compileSearchPageFilter } from "./timeline/internal/page-filter.js";
-import { readSearchBatches, searchTimeline } from "./timeline/internal/search.js";
 import type {
   AttachedAgentTool,
   PluginSessionsRuntime,
@@ -1703,9 +1701,7 @@ const PROVIDER_AVAILABILITY_TTL_MS = 60_000;
 const PROVIDER_AVAILABILITY_ERROR_TTL_MS = 10_000;
 
 export class AgentManager {
-  private readonly searches = new SharedTimelineSearches<
-    Awaited<ReturnType<typeof searchTimeline>> & { epoch: string; retirementCount: number }
-  >();
+  private readonly searches = new SharedTimelineSearches<TimelineSearchResult>();
   private readonly pluginLifecycle: PluginLifecycle | undefined;
   private readonly retiredInternalAgents = new Map<
     string,
@@ -2907,45 +2903,6 @@ export class AgentManager {
     return head;
   }
 
-  async searchAgentTimeline(
-    id: string,
-    query: string,
-    cursor?: number,
-    signal?: AbortSignal,
-    pageSize?: number,
-  ) {
-    signal?.throwIfAborted();
-    await this.requireHistory(id);
-    const scope = { agentId: id };
-    const before = await this.timeline.describe(scope);
-    if (!before) throw new Error("History changed; search again");
-    const key = JSON.stringify([
-      id,
-      before.epoch,
-      before.seq,
-      before.retirementCount,
-      query,
-      cursor,
-      pageSize,
-    ]);
-    return this.searches.run(key, signal, async (sharedSignal) => {
-      const filter = compileSearchPageFilter(query);
-      const batches = readSearchBatches(
-        (afterSeq, throughSeq) => this.timeline.searchRows(scope, afterSeq, throughSeq, filter),
-        before.seq,
-        cursor,
-        sharedSignal,
-      );
-      const result = await searchTimeline({ batches, query, pageSize });
-      sharedSignal.throwIfAborted();
-      const after = await this.timeline.describe(scope);
-      if (after?.epoch !== before.epoch || after.retirementCount !== before.retirementCount) {
-        throw new Error("History changed; search again");
-      }
-      return { ...result, epoch: before.epoch, retirementCount: before.retirementCount };
-    });
-  }
-
   /** What the agent's history shows of messages sent to it, without reading the rest of it. */
   async findDeliveryEvidence(id: string, keys: DeliveryKeys): Promise<DeliveryEvidence> {
     await this.requireHistory(id);
@@ -2980,9 +2937,26 @@ export class AgentManager {
     yield* this.timeline.walkBack({ agentId: id }, options);
   }
 
-  async searchTimeline(id: string, options: TimelineSearchOptions): Promise<TimelineSearchResult> {
+  /** Concurrent identical searches of the same history share one scan. */
+  async searchTimeline(
+    id: string,
+    { signal, ...options }: TimelineSearchOptions,
+  ): Promise<TimelineSearchResult> {
+    signal?.throwIfAborted();
     await this.requireHistory(id);
-    return await this.timeline.search({ agentId: id }, options);
+    const scope = { agentId: id };
+    const head = await this.timeline.describe(scope);
+    const key = JSON.stringify([
+      id,
+      head?.epoch,
+      head?.seq,
+      head?.retirementCount,
+      options.query,
+      options.cursor,
+    ]);
+    return this.searches.run(key, signal, (shared) =>
+      this.timeline.search(scope, { ...options, signal: shared }),
+    );
   }
 
   async listProviderSubagents(

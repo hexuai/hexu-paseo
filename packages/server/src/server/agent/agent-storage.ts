@@ -11,6 +11,7 @@ import {
   AgentStatusSchema,
 } from "../messages.js";
 import { toStoredAgentRecord } from "./agent-projections.js";
+import { importPreviousForkAgents } from "../previous-fork-import.js";
 import { importLegacyAgentRecords } from "./agent-storage-legacy.js";
 import {
   AgentStorageTable,
@@ -1230,7 +1231,8 @@ export class AgentStorage {
     if (workspaceIds === undefined) {
       return table.readLastUserMessageTimes({ workspaceIds: undefined, excludeAgentIds });
     }
-    if (workspaceIds instanceof Set && (options?.workspaceOrder === "storage" || workspaceIds.size > 64)) {
+    // Both queries return workspaces in id order. One scan is cheaper than looking up many.
+    if (workspaceIds instanceof Set && workspaceIds.size > 64) {
       const allTimes = table.readLastUserMessageTimes({ workspaceIds: undefined, excludeAgentIds });
       const filtered = new Map<string, string>();
       for (const [workspaceId, at] of allTimes) {
@@ -1473,6 +1475,13 @@ export class AgentStorage {
     const table = new AgentStorageTable(this.database, (json, agentId) =>
       this.decodeRecord(json, agentId),
     );
+    await importPreviousForkAgents({
+      database: this.database,
+      table,
+      directory: this.baseDir,
+      parse: parseStoredAgentRecord,
+      logger: this.logger,
+    });
     const imported =
       table.readLegacyImport() ??
       (await importLegacyAgentRecords({
