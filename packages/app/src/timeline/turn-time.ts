@@ -36,7 +36,11 @@ const EMPTY_OPEN_TURN: OpenTurn = {
   previousItem: null,
 };
 
-function closeTurn(turn: OpenTurn, into: Map<string, TurnTiming>): void {
+function closeTurn(
+  turn: OpenTurn,
+  carriedIds: readonly string[],
+  into: Map<string, TurnTiming>,
+): void {
   if (!turn.lastItemAt) {
     return;
   }
@@ -44,6 +48,9 @@ function closeTurn(turn: OpenTurn, into: Map<string, TurnTiming>): void {
     completedAt: turn.lastItemAt,
     durationMs: turn.userAt ? Math.max(0, turn.lastItemAt.getTime() - turn.userAt.getTime()) : null,
   };
+  for (const id of carriedIds) {
+    into.set(id, timing);
+  }
   for (const id of turn.itemIds) {
     into.set(id, timing);
   }
@@ -53,34 +60,28 @@ function walkTurns(
   items: readonly StreamItem[],
   from: OpenTurn,
   into: Map<string, TurnTiming>,
-): OpenTurn {
+): { turn: OpenTurn; carriedIds: readonly string[] } {
   let userAt = from.userAt;
   let lastItemAt = from.lastItemAt;
-  // The carried ids are copied only once this walk extends them, so a walk that adds no
-  // item to the open turn returns it without allocating.
-  let itemIds: readonly string[] = from.itemIds;
-  let ownIds: string[] | null = null;
+  let carriedIds = from.itemIds;
+  let itemIds: string[] = [];
   let previousItem = from.previousItem;
   for (const item of items) {
     const trigger = isTurnTrigger(item);
     if (startsNewTurn(item, previousItem)) {
-      closeTurn({ userAt, lastItemAt, itemIds, previousItem }, into);
+      closeTurn({ userAt, lastItemAt, itemIds, previousItem }, carriedIds, into);
       userAt = trigger ? item.timestamp : null;
       lastItemAt = null;
-      ownIds = [];
-      itemIds = ownIds;
+      carriedIds = EMPTY_OPEN_TURN.itemIds;
+      itemIds = [];
     }
     lastItemAt = item.timestamp;
     if (!trigger) {
-      if (ownIds === null) {
-        ownIds = [...itemIds];
-        itemIds = ownIds;
-      }
-      ownIds.push(item.id);
+      itemIds.push(item.id);
     }
     previousItem = item;
   }
-  return { userAt, lastItemAt, itemIds, previousItem };
+  return { turn: { userAt, lastItemAt, itemIds, previousItem }, carriedIds };
 }
 
 function areTimingsEqual(a: Map<string, TurnTiming>, b: Map<string, TurnTiming>): boolean {
@@ -111,7 +112,7 @@ function getTailTurnTiming(tail: StreamItem[]): TailTurnTiming {
     return cached;
   }
   const completed = new Map<string, TurnTiming>();
-  const openTurn = walkTurns(tail, EMPTY_OPEN_TURN, completed);
+  const { turn: openTurn } = walkTurns(tail, EMPTY_OPEN_TURN, completed);
   const timing: TailTurnTiming = { completed, openTurn, lastHead: null };
   tailTurnTimingCache.set(tail, timing);
   return timing;
@@ -201,9 +202,9 @@ export function deriveStreamTurnTiming(params: {
 }): StreamTurnTiming {
   const tail = getTailTurnTiming(params.tail);
   const additions = new Map<string, TurnTiming>();
-  const openTurn = walkTurns(params.head, tail.openTurn, additions);
+  const { turn, carriedIds } = walkTurns(params.head, tail.openTurn, additions);
   if (!params.isTurnActive) {
-    closeTurn(openTurn, additions);
+    closeTurn(turn, carriedIds, additions);
   }
   return {
     byItemId: resolveByItemId(tail, additions),
