@@ -22,6 +22,7 @@ type WorkerLifecycleMessage =
       type: "paseo:shutdown";
       reason?: string;
       keepTerminals: boolean;
+      keepAgents: boolean;
     }
   | {
       type: "paseo:ready";
@@ -33,11 +34,13 @@ type WorkerLifecycleMessage =
       type: "paseo:restart";
       reason?: string;
       keepTerminals: boolean;
+      keepAgents: boolean;
     }
   | {
       type: "paseo:fatal";
       reason?: string;
       keepTerminals: boolean;
+      keepAgents: boolean;
     };
 
 interface SupervisorHeartbeatMessage {
@@ -48,6 +51,7 @@ interface SupervisorGracefulShutdownMessage {
   type: "paseo:graceful-shutdown";
   reason: string;
   keepTerminals: boolean;
+  keepAgents: boolean;
 }
 
 export type SupervisorLifecycleLog = (message: string, fields?: Record<string, unknown>) => void;
@@ -87,7 +91,10 @@ interface SupervisorOptions {
 }
 
 export interface SupervisorController {
-  requestShutdown(reason: string, options?: { keepTerminals?: boolean }): void;
+  requestShutdown(
+    reason: string,
+    options?: { keepTerminals?: boolean; keepAgents?: boolean },
+  ): void;
 }
 
 function describeExit(code: number | null, signal: NodeJS.Signals | null): string {
@@ -129,6 +136,7 @@ function parseLifecycleMessage(msg: unknown): WorkerLifecycleMessage | null {
       type: "paseo:shutdown",
       ...(reason ? { reason } : {}),
       keepTerminals: record.keepTerminals === true,
+      keepAgents: record.keepAgents === true,
     };
   }
   if (type === "paseo:restart") {
@@ -136,6 +144,8 @@ function parseLifecycleMessage(msg: unknown): WorkerLifecycleMessage | null {
       type: "paseo:restart",
       ...(reason ? { reason } : {}),
       keepTerminals: record.keepTerminals === true,
+      // Older workers omit keepAgents on restart; default to preserving active agents.
+      keepAgents: record.keepAgents !== false,
     };
   }
   if (type === "paseo:fatal") {
@@ -143,6 +153,7 @@ function parseLifecycleMessage(msg: unknown): WorkerLifecycleMessage | null {
       type: "paseo:fatal",
       ...(reason ? { reason } : {}),
       keepTerminals: false,
+      keepAgents: false,
     };
   }
   return null;
@@ -236,9 +247,10 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
   let restarting = false;
   let shuttingDown = false;
   let shutdownExitCode = 0;
-  // The resolved terminal decision of the pending restart or stop. It survives the force-kill
-  // path, so a hung kill restart still closes terminals before the respawn.
+  // The resolved terminal/agent decisions of the pending restart or stop. They survive the
+  // force-kill path, so a hung kill restart still cleans up before the respawn.
   let pendingKeepTerminals = false;
+  let pendingKeepAgents = false;
   let exiting = false;
   let lifecycleFailed = false;
   let publication = Promise.resolve();
@@ -285,8 +297,8 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
     }
   };
 
-  const runAgentCleanup = async (): Promise<void> => {
-    if (!shuttingDown || lifecycleFailed || !options.cleanupAgents) return;
+  const runAgentCleanup = async (force = false): Promise<void> => {
+    if ((!force && (!shuttingDown || lifecycleFailed)) || !options.cleanupAgents) return;
     try {
       await options.cleanupAgents(writeLifecycleLog);
     } catch (error) {
@@ -295,16 +307,21 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
     }
   };
 
-  const exitSupervisor = (code: number, exitOptions: { keepTerminals?: boolean } = {}): void => {
+  const exitSupervisor = (
+    code: number,
+    exitOptions: { keepTerminals?: boolean; keepAgents?: boolean } = {},
+  ): void => {
     if (exiting) {
       return;
     }
     exiting = true;
-    const cleanup =
+    const terminalCleanup =
       exitOptions.keepTerminals === true
         ? Promise.resolve()
         : runTerminalCleanup("supervisor_exit");
-    Promise.all([cleanup, runAgentCleanup()])
+    const agentCleanup =
+      exitOptions.keepAgents === true ? Promise.resolve() : runAgentCleanup();
+    Promise.all([terminalCleanup, agentCleanup])
       .then(() => options.onSupervisorExit?.())
       .catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
@@ -461,8 +478,12 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
         writeLifecycleLog("Worker requested shutdown", {
           reason,
           keepTerminals: lifecycleMessage.keepTerminals,
+          keepAgents: lifecycleMessage.keepAgents,
         });
-        requestShutdown(reason, { keepTerminals: lifecycleMessage.keepTerminals });
+        requestShutdown(reason, {
+          keepTerminals: lifecycleMessage.keepTerminals,
+          keepAgents: lifecycleMessage.keepAgents,
+        });
         return;
       }
 
@@ -471,8 +492,9 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
         writeLifecycleLog("Worker reported fatal error; shutting down without restart", {
           reason,
           keepTerminals: false,
+          keepAgents: false,
         });
-        requestShutdown(reason, { keepTerminals: false, exitCode: 1 });
+        requestShutdown(reason, { keepTerminals: false, keepAgents: false, exitCode: 1 });
         return;
       }
 
@@ -480,8 +502,12 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
       writeLifecycleLog("Worker requested restart", {
         reason,
         keepTerminals: lifecycleMessage.keepTerminals,
+        keepAgents: lifecycleMessage.keepAgents,
       });
-      requestRestart(reason, lifecycleMessage.keepTerminals);
+      requestRestart(reason, {
+        keepTerminals: lifecycleMessage.keepTerminals,
+        keepAgents: lifecycleMessage.keepAgents,
+      });
     });
 
     child.on("error", (error) => {
@@ -514,6 +540,7 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
           log(`Worker exited (${exitDescriptor}). Supervisor shutting down.`);
           exitSupervisor(lifecycleFailed ? 1 : shutdownExitCode, {
             keepTerminals: pendingKeepTerminals,
+            keepAgents: pendingKeepAgents,
           });
           return;
         }
@@ -524,19 +551,24 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
 
         if (restarting || crashed) {
           const closeTerminals = restarting && !pendingKeepTerminals;
+          const closeAgents = restarting && !pendingKeepAgents;
           restarting = false;
           pendingKeepTerminals = false;
+          pendingKeepAgents = false;
           log(
             crashed && !closeTerminals
               ? `Worker crashed (${exitDescriptor}). Restarting worker...`
               : `Worker exited (${exitDescriptor}). Restarting worker...`,
           );
-          if (!closeTerminals) {
+          if (!closeTerminals && !closeAgents) {
             spawnWorker();
             return;
           }
-          // The replacement daemon must never adopt terminals the user asked to close.
-          void runTerminalCleanup("before_respawn").then(() => {
+          // The replacement daemon must never adopt terminals or agents the user asked to close.
+          void Promise.all([
+            closeTerminals ? runTerminalCleanup("before_respawn") : Promise.resolve(),
+            closeAgents ? runAgentCleanup(true) : Promise.resolve(),
+          ]).then(() => {
             if (!shuttingDown) {
               spawnWorker();
             }
@@ -561,10 +593,12 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
       type: "paseo:graceful-shutdown",
       reason,
       keepTerminals: pendingKeepTerminals,
+      keepAgents: pendingKeepAgents,
     };
     writeLifecycleLog("Supervisor requesting graceful worker shutdown", {
       reason,
       keepTerminals: pendingKeepTerminals,
+      keepAgents: pendingKeepAgents,
       supervisorPid: process.pid,
       workerPid: currentChild.pid ?? null,
     });
@@ -588,13 +622,21 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
     });
   };
 
-  const requestRestart = (reason: string, keepTerminals: boolean) => {
+  const requestRestart = (
+    reason: string,
+    restartOptions: { keepTerminals: boolean; keepAgents: boolean },
+  ) => {
     if (!child || restarting || shuttingDown) {
       return;
     }
     restarting = true;
-    pendingKeepTerminals = keepTerminals;
-    writeLifecycleLog("Restart requested", { reason, keepTerminals });
+    pendingKeepTerminals = restartOptions.keepTerminals;
+    pendingKeepAgents = restartOptions.keepAgents;
+    writeLifecycleLog("Restart requested", {
+      reason,
+      keepTerminals: pendingKeepTerminals,
+      keepAgents: pendingKeepAgents,
+    });
     log(`${reason}. Stopping worker for restart...`);
     requestWorkerShutdown(reason);
     scheduleForceKill(reason);
@@ -602,7 +644,7 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
 
   const requestShutdown = (
     reason: string,
-    shutdownOptions: { keepTerminals?: boolean; exitCode?: number } = {},
+    shutdownOptions: { keepTerminals?: boolean; keepAgents?: boolean; exitCode?: number } = {},
   ) => {
     if (shutdownOptions.exitCode !== undefined && shutdownOptions.exitCode !== 0) {
       shutdownExitCode = shutdownOptions.exitCode;
@@ -613,9 +655,11 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
     shuttingDown = true;
     restarting = false;
     pendingKeepTerminals = shutdownOptions.keepTerminals === true;
+    pendingKeepAgents = shutdownOptions.keepAgents === true;
     writeLifecycleLog("Supervisor shutdown requested", {
       reason,
       keepTerminals: pendingKeepTerminals,
+      keepAgents: pendingKeepAgents,
       exitCode: shutdownExitCode,
     });
     log(`${reason}. Stopping worker...`);
@@ -623,6 +667,7 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
       void publication.then(() => {
         exitSupervisor(lifecycleFailed ? 1 : shutdownExitCode, {
           keepTerminals: pendingKeepTerminals,
+          keepAgents: pendingKeepAgents,
         });
         return;
       });

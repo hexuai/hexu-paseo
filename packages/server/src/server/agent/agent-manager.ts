@@ -2157,6 +2157,40 @@ export class AgentManager {
     this.acceptingAgentRegistrations = false;
   }
 
+  /**
+   * Detaches active agents whose surviving processes will be taken over by the replacement daemon.
+   * Drains already-queued session events, unsubscribes from further provider events so teardown
+   * noise cannot modify persisted state, detaches provider-local streams, and removes the agents
+   * from memory without closing their processes or writing a closed snapshot.
+   */
+  async detachAgentsForHandover(agentIds: ReadonlySet<string>): Promise<void> {
+    if (agentIds.size === 0) return;
+    await Promise.all(
+      Array.from(agentIds).map(async (agentId) => {
+        const agent = this.agents.get(agentId);
+        if (!agent) return;
+        await this.drainSessionEvents(agentId).catch((error) => {
+          this.logger.warn(
+            { err: error, agentId },
+            "Failed to drain session events before handover detach",
+          );
+        });
+        if (this.agents.get(agentId) !== agent) return;
+        agent.unsubscribeSession?.();
+        agent.unsubscribeSession = null;
+        try {
+          agent.session.detachForHandover?.();
+        } catch (error) {
+          this.logger.warn(
+            { err: error, agentId },
+            "Failed to detach provider session for handover",
+          );
+        }
+        this.agents.delete(agentId);
+      }),
+    );
+  }
+
   setPaseoToolsEnabled(enabled: boolean): void {
     this.paseoToolsEnabled = enabled;
   }

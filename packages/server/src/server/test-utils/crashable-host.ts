@@ -54,6 +54,12 @@ export class CrashableHost {
     await this.client.close();
   }
 
+  /** Gracefully stops the daemon with keepTerminals + keepAgents (upgrade handover). */
+  async handoverStop(): Promise<void> {
+    await this.end((daemon) => daemon.send("handover"));
+    await this.client.close();
+  }
+
   async waitForExit(): Promise<NodeJS.Signals | null> {
     if (!this.daemon) throw new Error("No test daemon is running");
     const [, signal] = (await once(this.daemon, "exit")) as [number | null, NodeJS.Signals | null];

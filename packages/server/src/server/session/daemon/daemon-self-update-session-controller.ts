@@ -20,6 +20,7 @@ interface DaemonSelfUpdateRestartIntent {
   requestId: string;
   reason: string;
   keepTerminals: boolean;
+  keepAgents: boolean;
 }
 
 export interface DaemonSelfUpdateSessionControllerOptions {
@@ -89,8 +90,9 @@ export class DaemonSelfUpdateSessionController {
         clientId: this.clientId,
         requestId: msg.requestId,
         reason: "daemon_update",
-        // A self-update restart keeps terminals: the worker outlives the daemon.
+        // A self-update restart keeps terminals and active agents running across the handover.
         keepTerminals: true,
+        keepAgents: true,
       });
     } catch (error) {
       if (error instanceof DaemonSelfUpdateInProgressError) {

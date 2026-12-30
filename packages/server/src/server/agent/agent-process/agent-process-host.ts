@@ -78,6 +78,7 @@ export interface AgentProcessHostOptions {
   /** Ends an interrupted process nobody took over. */
   abandon: (process: InterruptedProcess) => Promise<void>;
   mcpToken: () => string | null;
+  onDisposed?: (host: AgentProcessHost) => void;
 }
 
 interface FollowOptions {
@@ -95,6 +96,10 @@ interface FollowOptions {
 export class AgentProcessHost {
   private interruptedProcess: InterruptedProcess | null;
   private current: ProcessFiles | null = null;
+  private surviving: SurvivingChildProcess | null = null;
+  private sharedServerPid: number | null = null;
+  private readonly commands = new Set<SurvivingCommand>();
+  private detachedForHandover = false;
   /** Counts turns begun, so output from before one began cannot settle it. */
   private turnCount = 0;
   /** The last offset passed to `handled` for the current process. */
@@ -102,6 +107,44 @@ export class AgentProcessHost {
 
   constructor(private readonly options: AgentProcessHostOptions) {
     this.interruptedProcess = options.interrupted;
+  }
+
+  /** Whether this host was detached so its running process survives daemon handover. */
+  get isDetachedForHandover(): boolean {
+    return this.detachedForHandover;
+  }
+
+  /** PID of a shared server (such as OpenCode) this host joined, when Paseo owns it. */
+  get sharedServer(): number | null {
+    return this.sharedServerPid;
+  }
+
+  /** Whether this host owns an unsettled process or shared server that can survive handover. */
+  isHandoverEligible(): boolean {
+    if (this.detachedForHandover || !this.current || !this.current.isHandoverEligible()) {
+      return false;
+    }
+    if (this.sharedServerPid !== null) return true;
+    return (
+      this.surviving !== null &&
+      !this.surviving.killed &&
+      this.surviving.exitCode === null &&
+      this.surviving.signalCode === null
+    );
+  }
+
+  /** Flushes and freezes process files, then silently detaches daemon-side handles for handover. */
+  async detachForHandover(): Promise<void> {
+    if (this.detachedForHandover) return;
+    this.detachedForHandover = true;
+    if (this.current) {
+      await this.current.freezeForHandover();
+    }
+    this.surviving?.detach();
+    for (const command of this.commands) {
+      command.detach();
+    }
+    this.commands.clear();
   }
 
   /** Set until a prepared process takes it over. */
@@ -128,6 +171,7 @@ export class AgentProcessHost {
   async join(server: ProcessIdentity | null, notes: ProcessNotes): Promise<void> {
     const interrupted = this.interruptedProcess;
     this.interruptedProcess = null;
+    this.sharedServerPid = server?.pid ?? null;
     if (interrupted) {
       this.current = interrupted.files;
       this.note(notes);
@@ -148,9 +192,12 @@ export class AgentProcessHost {
 
   /** The agent no longer works in the server it joined. */
   async leave(): Promise<void> {
+    if (this.detachedForHandover) return;
     const files = this.current;
     this.current = null;
+    this.sharedServerPid = null;
     await files?.remove();
+    this.options.onDisposed?.(this);
   }
 
   /** Ends the interrupted process unless it was taken over. */
@@ -168,13 +215,26 @@ export class AgentProcessHost {
 
   /** Runs a command the agent asked for. Null when the agent's process does not survive either. */
   async runCommand(input: RunCommandInput): Promise<SurvivingCommand | null> {
-    return this.current ? runSurvivingCommand(this.current.commandsPath, input) : null;
+    if (!this.current || this.detachedForHandover) return null;
+    const command = await runSurvivingCommand(this.current.commandsPath, input);
+    this.trackCommand(command);
+    return command;
   }
 
   /** The commands an earlier daemon ran for the interrupted process and never released. */
   async interruptedCommands(): Promise<SurvivingCommand[]> {
     const files = this.interruptedProcess?.files;
-    return files ? resumeSurvivingCommands(files.commandsPath) : [];
+    if (!files) return [];
+    const commands = await resumeSurvivingCommands(files.commandsPath);
+    for (const command of commands) this.trackCommand(command);
+    return commands;
+  }
+
+  private trackCommand(command: SurvivingCommand): void {
+    this.commands.add(command);
+    void command.exited.finally(() => {
+      this.commands.delete(command);
+    });
   }
 
   /** Resolves once everything passed to this host so far is on disk. */
@@ -373,11 +433,15 @@ export class AgentProcessHost {
       }),
       onKill: () => files.retire(),
       onClosed: () => {
+        if (this.detachedForHandover) return;
         void files.remove();
         if (this.current === files) this.current = null;
+        if (this.surviving === surviving) this.surviving = null;
+        this.options.onDisposed?.(this);
       },
     });
     this.current = files;
+    this.surviving = surviving;
     this.handledTo = files.state.position;
     return surviving;
   }
