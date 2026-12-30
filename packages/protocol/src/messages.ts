@@ -4020,6 +4020,18 @@ export const FileUploadRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const MAX_CLIPBOARD_SYNC_BYTES = 1024 * 1024;
+
+export const ClipboardSyncPublishMessageSchema = z.object({
+  type: z.literal("clipboard.sync.publish"),
+  originId: z.string().min(1).max(128),
+  originLabel: z.string().max(128).optional(),
+  contentHash: z.string().min(1).max(128),
+  text: z.string().max(MAX_CLIPBOARD_SYNC_BYTES),
+  byteLength: z.number().int().nonnegative().max(MAX_CLIPBOARD_SYNC_BYTES),
+  sentAtMs: z.number().int().nonnegative(),
+});
+
 export const ClearAgentAttentionMessageSchema = z.object({
   type: z.literal("clear_agent_attention"),
   agentId: z.union([z.string(), z.array(z.string())]),
@@ -4378,6 +4390,8 @@ export const SessionEventSubscriptionSchema = z.enum([
   "activity_log",
   "hub.execution.agent.update",
   "hub.execution.agent.stream",
+  // COMPAT(clipboardSync): subscribe only when server_info.features.clipboardSync and user opted in.
+  "clipboard.sync.update",
 ]);
 export type SessionEventSubscription = z.infer<typeof SessionEventSubscriptionSchema>;
 export const SessionEventsSetSubscriptionRequestSchema = z.object({
@@ -4756,6 +4770,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ProjectIconGetRequestSchema,
   FileDownloadTokenRequestSchema,
   FileUploadRequestSchema,
+  ClipboardSyncPublishMessageSchema,
   ClearAgentAttentionMessageSchema,
   ClientHeartbeatMessageSchema,
   PingMessageSchema,
@@ -5353,6 +5368,7 @@ export const ServerInfoStatusPayloadSchema = z
         // Older hosts strip `role: "image"` from `uploaded_file` attachments and render them
         // as plain file-path text instead of vision blocks.
         uploadedImageAttachments: z.boolean().optional(),
+        clipboardSync: z.boolean().optional(),
         daemonAccounts: z.boolean().optional(),
         // COMPAT(independentHostPassword): added in v0.23.0, remove gate after 2027-06-25.
         // The host keeps its password and access control apart, so an owner can turn access
@@ -8464,6 +8480,19 @@ export const FileUploadResponseSchema = z.object({
   }),
 });
 
+export const ClipboardSyncUpdateMessageSchema = z.object({
+  type: z.literal("clipboard.sync.update"),
+  payload: z.object({
+    subscriptionId: z.string().optional(),
+    originId: z.string().min(1),
+    originLabel: z.string().optional(),
+    contentHash: z.string().min(1),
+    text: z.string(),
+    byteLength: z.number().int().nonnegative(),
+    sentAtMs: z.number().int().nonnegative(),
+  }),
+});
+
 export const ListProviderModelsResponseMessageSchema = z.object({
   type: z.literal("list_provider_models_response"),
   payload: z.object({
@@ -9816,6 +9845,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   LoopStopResponseSchema,
   DaemonUpdateProgressMessageSchema,
   DaemonUpdateResponseSchema,
+  ClipboardSyncUpdateMessageSchema,
 ]);
 
 export type SessionOutboundMessage = z.infer<typeof SessionOutboundMessageSchema>;
@@ -9866,6 +9896,8 @@ export type FetchWorkspaceResponseMessage = z.infer<typeof FetchWorkspaceRespons
 export type ProjectAddResponse = z.infer<typeof ProjectAddResponseSchema>;
 export type ProjectCreateDirectoryResponse = z.infer<typeof ProjectCreateDirectoryResponseSchema>;
 export type ScriptStatusUpdateMessage = z.infer<typeof ScriptStatusUpdateMessageSchema>;
+export type ClipboardSyncPublishMessage = z.infer<typeof ClipboardSyncPublishMessageSchema>;
+export type ClipboardSyncUpdateMessage = z.infer<typeof ClipboardSyncUpdateMessageSchema>;
 export type OpenProjectResponseMessage = z.infer<typeof OpenProjectResponseMessageSchema>;
 export type WorkspaceGithubSearchRepositoriesResponse = z.infer<
   typeof WorkspaceGithubSearchRepositoriesResponseSchema
