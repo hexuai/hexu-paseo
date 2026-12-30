@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
+import { createConnection, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import pino from "pino";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -620,5 +620,84 @@ describe("TunnelSession binary TCP multiplexer", () => {
     expect(stream2.pendingOutboundHead).toBe(0);
     expect(stream2.pendingOutboundBytes).toBe(0);
     expect(session.activeStreamCount).toBe(0);
+  });
+
+  it("supports reverse port forwarding (listen, accept, bidirectional data, unlisten, teardown)", async () => {
+    const ws = new InMemoryTunnelSocket();
+    const session = new TunnelSession({ ws, principalId: "p-rev", logger });
+    sessions.push(session);
+
+    // Request an ephemeral reverse loopback listener.
+    ws.receiveFrame({ type: "reverse_listen", remotePort: 0 });
+    const listening = await ws.waitForFrame((frame) => frame.type === "reverse_listening");
+    expect(listening.type).toBe("reverse_listening");
+    if (listening.type !== "reverse_listening") throw new Error("unreachable");
+    expect(listening.requestedPort).toBe(0);
+    expect(listening.boundPort).toBeGreaterThan(0);
+    expect(session.activeReverseListenerCount).toBe(1);
+
+    // A remote process connects to 127.0.0.1:<boundPort>.
+    const remoteClient = createConnection({ host: "127.0.0.1", port: listening.boundPort });
+    await new Promise<void>((resolve, reject) => {
+      remoteClient.once("connect", () => resolve());
+      remoteClient.once("error", reject);
+    });
+
+    const openFrame = await ws.waitForFrame(
+      (frame) => frame.type === "open" && frame.port === listening.boundPort,
+    );
+    expect(openFrame.type).toBe("open");
+    if (openFrame.type !== "open") throw new Error("unreachable");
+    expect(openFrame.host).toBe("127.0.0.1");
+    expect(openFrame.streamId).toBeGreaterThanOrEqual(0x8000_0001);
+
+    // Client acknowledges with Opened and pipes data back and forth.
+    ws.receiveFrame({
+      type: "opened",
+      streamId: openFrame.streamId,
+      initialWindowBytes: 64 * 1024,
+    });
+
+    const receivedByRemote = new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      remoteClient.on("data", (c) => chunks.push(Buffer.from(c)));
+      remoteClient.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      remoteClient.on("error", reject);
+    });
+
+    remoteClient.end("ping-from-remote");
+    const inboundData = await ws.waitForFrame(
+      (frame) => frame.type === "data" && frame.streamId === openFrame.streamId,
+    );
+    expect(inboundData.type === "data" && Buffer.from(inboundData.data).toString("utf8")).toBe(
+      "ping-from-remote",
+    );
+
+    ws.receiveFrame({
+      type: "data",
+      streamId: openFrame.streamId,
+      data: new TextEncoder().encode("pong-from-local"),
+    });
+    ws.receiveFrame({ type: "half_close", streamId: openFrame.streamId });
+    expect(await receivedByRemote).toBe("pong-from-local");
+
+    // Unlisten closes the remote listener cleanly.
+    ws.receiveFrame({ type: "reverse_unlisten", boundPort: listening.boundPort });
+    expect(session.activeReverseListenerCount).toBe(0);
+  });
+
+  it("reports ReverseListenError when requested port is already in use", async () => {
+    const occupied = await startTcpServer((socket) => socket.end());
+    const ws = new InMemoryTunnelSocket();
+    const session = new TunnelSession({ ws, principalId: "p-rev-busy", logger });
+    sessions.push(session);
+
+    ws.receiveFrame({ type: "reverse_listen", remotePort: occupied.port });
+    const errFrame = await ws.waitForFrame((frame) => frame.type === "reverse_listen_error");
+    expect(errFrame.type).toBe("reverse_listen_error");
+    if (errFrame.type !== "reverse_listen_error") throw new Error("unreachable");
+    expect(errFrame.requestedPort).toBe(occupied.port);
+    expect(errFrame.reason).toBe(NetworkTunnelCloseReason.ConnectRefused);
+    expect(session.activeReverseListenerCount).toBe(0);
   });
 });
