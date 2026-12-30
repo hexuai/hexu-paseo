@@ -3873,7 +3873,15 @@ class ClaudeAgentSession implements AgentSession {
     return Array.from(commandMap.values()).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  async revertConversation(input: { messageId: string }): Promise<ConversationRewindCut> {
+  revertConversation(input: { messageId: string }): Promise<ConversationRewindCut> {
+    return this.rewindConversation(input);
+  }
+
+  /** `beforeSwitch` runs once nothing but the switch is left. If it fails, nothing is rewound. */
+  private async rewindConversation(
+    input: { messageId: string },
+    beforeSwitch: () => Promise<void> = async () => {},
+  ): Promise<ConversationRewindCut> {
     let target: ClaudeConversationRewindTarget;
     try {
       await this.ensureHistoryReady();
@@ -3882,6 +3890,11 @@ class ClaudeAgentSession implements AgentSession {
       throw RewindNotAppliedError.from(error);
     }
     if (target.kind === "fresh-session") {
+      try {
+        await beforeSwitch();
+      } catch (error) {
+        throw RewindNotAppliedError.from(error);
+      }
       this.startFreshConversationSession();
       return { kind: "after", retainedMessageId: null };
     }
@@ -3896,7 +3909,10 @@ class ClaudeAgentSession implements AgentSession {
         transcriptPath: currentSessionId ? await this.resolveHistoryPath(currentSessionId) : null,
         messageId: target.messageId,
         resolveMessageId: (messageId) => this.resolveClaudeMessageId(messageId),
-        setSessionId: (sessionId) => this.rebindConversationSession(sessionId),
+        setSessionId: async (sessionId) => {
+          await beforeSwitch();
+          await this.rebindConversationSession(sessionId);
+        },
       });
     } catch (error) {
       failure = error;
@@ -3921,13 +3937,9 @@ class ClaudeAgentSession implements AgentSession {
     });
   }
 
-  async revertBoth(input: { messageId: string }): Promise<ConversationRewindCut> {
-    try {
-      await this.revertFiles(input);
-    } catch (error) {
-      throw RewindNotAppliedError.from(error);
-    }
-    return this.revertConversation(input);
+  /** The fork can fail and changes nothing yet, so the files are rewound only once it exists. */
+  revertBoth(input: { messageId: string }): Promise<ConversationRewindCut> {
+    return this.rewindConversation(input, () => this.revertFiles(input));
   }
 
   private resolveSlashCommandInvocation(prompt: AgentPromptInput): SlashCommandInvocation | null {

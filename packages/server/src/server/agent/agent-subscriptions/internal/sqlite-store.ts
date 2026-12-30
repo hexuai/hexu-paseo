@@ -82,6 +82,10 @@ export function createSqliteAgentSubscriptionStore(
   database: DaemonDatabase,
 ): AgentSubscriptionStore {
   return {
+    async flush(): Promise<void> {
+      database.flush();
+    },
+
     async list(): Promise<AgentSubscription[]> {
       return database.read((sql) =>
         sql
@@ -363,11 +367,12 @@ export async function migrateLegacyFinishSubscriptions(input: {
   }
 
   try {
+    await input.store.flush();
     await rename(legacyPath, `${legacyPath}.migrated`);
   } catch (error) {
     input.logger.warn(
       { err: error, path: legacyPath },
-      "Migrated legacy finish-subscriptions.json but could not rename it",
+      "Migrated legacy finish-subscriptions.json but could not retire it",
     );
   }
   return migrated;

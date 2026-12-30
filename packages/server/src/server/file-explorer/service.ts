@@ -12,6 +12,7 @@ import type {
   FileExplorerPageCursor,
   FileExplorerSort,
 } from "@getpaseo/protocol/messages";
+import { renameToFreeName } from "../atomic-file.js";
 import { DirectoryPage } from "./directory-page.js";
 
 export type ExplorerEntryKind = "file" | "directory";
@@ -1166,13 +1167,20 @@ export async function duplicateExplorerEntry({
       }
     }
 
-    await fs.cp(source.requestedPath, targetPath, {
-      recursive: stats.isDirectory(),
-      errorOnExist: true,
-      force: false,
-      preserveTimestamps: true,
-      verbatimSymlinks: true,
-    });
+    // Named as a copy only once complete, so an interrupted one cannot be taken for the whole.
+    const staged = path.join(path.dirname(targetPath), `.paseo-${randomUUID()}.tmp`);
+    try {
+      await fs.cp(source.requestedPath, staged, {
+        recursive: stats.isDirectory(),
+        errorOnExist: true,
+        force: false,
+        preserveTimestamps: true,
+        verbatimSymlinks: true,
+      });
+      await renameToFreeName(staged, targetPath);
+    } finally {
+      await fs.rm(staged, { recursive: true, force: true });
+    }
     return { status: "ok", path: normalizeRelativePath({ root, targetPath }) };
   } catch (error) {
     if (isMissingEntryError(error)) {
@@ -1235,8 +1243,11 @@ export async function renameExplorerEntry({
         : null;
     if (tracked?.stdout) {
       await runGitCommand(["mv", "--", sourcePath, renamedPath], { cwd: realRoot });
-    } else {
+    } else if (targetStats) {
+      // Only the case changes.
       await fs.rename(source.requestedPath, targetPath);
+    } else {
+      await renameToFreeName(source.requestedPath, targetPath);
     }
     return { status: "ok", path: renamedPath };
   } catch (error) {

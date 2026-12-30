@@ -1,9 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { z, type ZodType } from "zod";
 import { defineSettings, settingsRpc, type SettingsDefinition } from "@getpaseo/plugin";
 import type { PluginSettings, PluginSettingsState } from "@getpaseo/plugin/server";
+import { writePrivateFileAtomic } from "../../private-files.js";
 
 const envelopeSchema = z.object({ version: z.number().int().positive(), values: z.json() });
 function message(error: unknown): string {
@@ -171,16 +172,8 @@ export class PluginSettingsStore {
     values: z.output<Schema>,
   ) {
     const jsonValues = z.json().parse(values);
-    await mkdir(this.directory, { recursive: true });
-    const target = path.join(this.directory, `${definition.id}.json`);
-    const temporary = `${target}.${randomUUID()}.tmp`;
     const raw = JSON.stringify({ version: definition.version, values: jsonValues });
-    try {
-      await writeFile(temporary, raw, { mode: 0o600 });
-      await rename(temporary, target);
-    } finally {
-      await rm(temporary, { force: true });
-    }
+    await writePrivateFileAtomic(path.join(this.directory, `${definition.id}.json`), raw);
     return revisionOf(raw);
   }
 }

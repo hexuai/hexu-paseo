@@ -22,6 +22,8 @@ export function createMemoryAgentSubscriptionStore(): AgentSubscriptionStore {
   }
 
   return {
+    async flush() {},
+
     async list() {
       return [...byId.values()].map(clone);
     },

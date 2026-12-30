@@ -5,6 +5,7 @@ import pLimit from "p-limit";
 import { dirname, join, resolve } from "path";
 import { z } from "zod";
 import { resolveGitDirsFromWorktreeRoot } from "../git-metadata/index.js";
+import { flushFile } from "../server/atomic-file.js";
 import { areEquivalentPaths } from "./path.js";
 
 const MAX_WORKTREE_METADATA_BYTES = 64 * 1024;
@@ -519,6 +520,7 @@ async function writePaseoWorktreeMetadataFile(
   }
   const tempPath = `${metadataPath}.${randomUUID()}.tmp`;
   await writeFile(tempPath, contents, "utf8");
+  await flushFile(tempPath);
   await rename(tempPath, metadataPath);
 }
 
