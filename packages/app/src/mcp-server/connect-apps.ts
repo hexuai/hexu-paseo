@@ -223,7 +223,7 @@ export type ConnectGuide =
  */
 export function connectGuide(
   status: McpServerStatus,
-  app: ConnectApp,
+  app: Pick<ConnectApp, "reach">,
   signInSupported: boolean,
 ): ConnectGuide {
   if (status.mcpUrls.length === 0) return { kind: "no-url" };

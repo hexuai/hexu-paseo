@@ -21,6 +21,7 @@ export function runLocalPaseo(
     cwd,
     env: {
       ...envWithoutPaseo(),
+      PASEO_LAN_DISCOVERY: "0",
       ...env,
       HOME: cliHome,
       USERPROFILE: cliHome,

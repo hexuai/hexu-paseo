@@ -1,17 +1,19 @@
 import type { PluginLifecycle } from "../server/plugins/lifecycle/index.js";
+import type { WorkspaceSandboxManager } from "../server/workspace-sandbox/index.js";
 import { applyLaunchWrap } from "../utils/launch-wrap.js";
 import { resolveDefaultTerminalShell } from "./default-terminal-shell.js";
 import type { DaemonTerminalManager } from "./worker-terminal-manager.js";
 
 /**
- * Runs plugins' `terminal.create.before` hooks for every terminal the daemon creates, before the
- * worker starts it. A selected wrap becomes the terminal's program here, so the worker protocol
- * does not change. Terminals adopted after a daemon restart aren't created again, so the hook
- * doesn't run for them.
+ * Runs plugins' `terminal.create.before` hooks and applies per-workspace containment for every
+ * terminal the daemon creates, before the worker starts it. A selected wrap becomes the
+ * terminal's program here, so the worker protocol does not change. Terminals adopted after a
+ * daemon restart aren't created again, so the hook doesn't run for them.
  */
 export function withTerminalCreateHook(
   manager: DaemonTerminalManager,
   lifecycle: Pick<PluginLifecycle, "before">,
+  workspaceSandbox?: Pick<WorkspaceSandboxManager, "prepareLaunch">,
 ): DaemonTerminalManager {
   return {
     ...manager,
@@ -31,10 +33,16 @@ export function withTerminalCreateHook(
         },
         origin?.caller,
       );
-      if (!request.wrap) return manager.createTerminal({ ...options, env: request.env });
+      const contained = workspaceSandbox
+        ? await workspaceSandbox.prepareLaunch(options.workspaceId, {
+            wrap: request.wrap,
+            env: request.env,
+          })
+        : { wrap: request.wrap, env: request.env };
+      if (!contained.wrap) return manager.createTerminal({ ...options, env: contained.env });
       const command = options.command ?? resolveDefaultTerminalShell({ env: options.baseEnv });
-      const launch = applyLaunchWrap({ command, args }, request.wrap);
-      return manager.createTerminal({ ...options, env: request.env, ...launch });
+      const launch = applyLaunchWrap({ command, args }, contained.wrap);
+      return manager.createTerminal({ ...options, env: contained.env, ...launch });
     },
   };
 }

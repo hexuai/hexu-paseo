@@ -574,7 +574,9 @@ export class DaemonSession {
     msg: Extract<SessionInboundMessage, { type: "resources.snapshot.request" }>,
   ): Promise<void> {
     try {
-      const snapshot = await collectHostResourcesSnapshot(msg.includeFs ?? true);
+      const snapshot = await collectHostResourcesSnapshot(msg.includeFs ?? true, {
+        paseoHome: this.paseoHome,
+      });
       this.host.emit({
         type: "resources.snapshot.response",
         payload: {

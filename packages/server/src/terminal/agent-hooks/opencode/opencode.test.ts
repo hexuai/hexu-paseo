@@ -63,6 +63,13 @@ describe("OpenCode terminal agent hooks", () => {
     },
   );
 
+  it("runs the CLI selected by the terminal even when its path contains spaces", async () => {
+    const cli = "/native cli/paseo-tp";
+    const { plugin, commands } = loadInstalledPlugin("terminal-1", Promise.resolve(0), cli);
+    await plugin.server().event({ event: { type: "permission.asked" } });
+    expect(commands).toEqual([[cli, "hooks", "opencode", "permission.asked"]]);
+  });
+
   it("reports OpenCode 1 status and permission events through server()", async () => {
     const { plugin, commands } = loadInstalledPlugin();
     const hooks = plugin.server();
@@ -244,7 +251,7 @@ interface InstalledPlugin {
   }): () => void;
 }
 
-function loadInstalledPlugin(terminalId = "terminal-1", exited = Promise.resolve(0)) {
+function loadInstalledPlugin(terminalId = "terminal-1", exited = Promise.resolve(0), cli?: string) {
   const configDir = createTempDir("paseo-opencode-runtime-");
   const { configPath } = installAgentHooks(opencodeAgentHookProvider, { configDir });
   const source = readFileSync(configPath, "utf8");
@@ -254,7 +261,7 @@ function loadInstalledPlugin(terminalId = "terminal-1", exited = Promise.resolve
     source.replace("export default", "globalThis.plugin ="),
     {
       AbortController,
-      process: { env: { PASEO_TERMINAL_ID: terminalId } },
+      process: { env: { PASEO_TERMINAL_ID: terminalId, PASEO_HOOK_CLI: cli } },
       Bun: {
         spawn(command: string[]) {
           commands.push(command);

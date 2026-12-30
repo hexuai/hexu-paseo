@@ -371,6 +371,19 @@ export function createWorkspaceArchive(
           directoryLeftBehind = removal.directoryLeftBehind;
         }
 
+        if (dependencies.workspaceSandbox) {
+          for (const archivedWorkspaceId of archivedWorkspaceIds) {
+            try {
+              await dependencies.workspaceSandbox.teardownWorkspace(archivedWorkspaceId);
+            } catch (error) {
+              dependencies.sessionLogger?.warn(
+                { err: error, workspaceId: archivedWorkspaceId },
+                "Post-teardown workspace sandbox cleanup failed; continuing",
+              );
+            }
+          }
+        }
+
         return {
           status: "archived",
           archivedAt,

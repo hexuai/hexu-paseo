@@ -4075,6 +4075,15 @@ export const ar: TranslationResources = {
           hint: "تحرير الذاكرة بعد ساعة من الخمول.",
           info: "يوقف عملية الوكيل مع الاحتفاظ بمحادثته. أرسل رسالة لاستئنافها.\n\nيمنع العمل النشط والإشعارات المعلّقة وفحوصات أمان المزوّد عملية التنظيف.",
         },
+        shell: {
+          title: "صدفة الوكلاء",
+          hint: "الصدفة المستخدمة عند بدء تشغيل الوكلاء. تحتفظ الطرفيات بصدفتك الافتراضية.",
+          hintExplicit: "يبدأ الوكلاء باستخدام {{shell}}. تحتفظ الطرفيات بصدفتك الافتراضية.",
+          systemDefault: "الافتراضي",
+          systemDefaultWithPath: "الافتراضي ({{shell}})",
+          searchPlaceholder: "ابحث عن صدفة أو أدخل مسارًا...",
+          customPrefix: "استخدام المسار",
+        },
       },
       workspaces: {
         archiveAfterMerge: en.settings.host.workspaces.archiveAfterMerge,

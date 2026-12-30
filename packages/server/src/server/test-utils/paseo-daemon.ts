@@ -34,6 +34,8 @@ interface TestPaseoDaemonOptions {
   mcpEnabled?: boolean;
   mcpDebug?: boolean;
   isDev?: boolean;
+  /** Off unless a test asks: it opens real ports and multicasts. */
+  lanPairingEnabled?: boolean;
   relayEnabled?: boolean;
   relayEndpoint?: string;
   relayUseTls?: boolean;
@@ -260,6 +262,7 @@ async function prepareTestDaemonConfig(
     providerOverrides: options.providerOverrides,
     providerCatalogRefreshTimeoutMs: options.providerCatalogRefreshTimeoutMs,
     agentStoragePath: path.join(paseoHome, "agents"),
+    lanPairingEnabled: options.lanPairingEnabled === true,
     relayEnabled: options.relayEnabled ?? false,
     relayEndpoint: options.relayEndpoint ?? "relay.paseo.sh:443",
     relayUseTls: options.relayUseTls,

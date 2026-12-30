@@ -7,6 +7,7 @@ import type { AgentManager } from "./agent/agent-manager.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent/agent-storage.js";
 import type { ProjectConfigStore } from "../utils/paseo-config-file.js";
 import type { PluginLifecycle } from "./plugins/lifecycle/index.js";
+import type { WorkspaceSandboxManager } from "./workspace-sandbox/index.js";
 import type { DaemonCaller } from "./authorization/index.js";
 import type { PluginWorktreeManagerRuntime } from "./plugins/runtime.js";
 import type { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
@@ -70,6 +71,11 @@ export interface ArchiveDependencies {
   sessionLogger?: Logger;
   /** Plugins' lifecycle, for `command.run.before` on teardown commands. */
   lifecycle: Pick<PluginLifecycle, "before"> | null;
+  /** Per-workspace process containment for teardown commands and orphan cleanup. */
+  workspaceSandbox?: Pick<
+    WorkspaceSandboxManager,
+    "enabled" | "prepareLaunch" | "teardownWorkspace"
+  > | null;
 }
 
 export interface KillTerminalsForWorkspaceDependencies {
@@ -145,7 +151,11 @@ export interface ArchiveActorOptions {
 
 export type ArchiveWorkspaceContentsDependencies = Pick<
   ArchiveDependencies,
-  "agentManager" | "agentStorage" | "killTerminalsForWorkspace" | "sessionLogger"
+  | "agentManager"
+  | "agentStorage"
+  | "killTerminalsForWorkspace"
+  | "sessionLogger"
+  | "workspaceSandbox"
 >;
 
 // Tears down everything OWNED by a single workspace record: its live agents,
@@ -213,6 +223,17 @@ export async function archiveWorkspaceContents(
       { err: terminalResult.reason, workspaceId },
       "Workspace archive teardown step failed; continuing",
     );
+  }
+
+  if (dependencies.workspaceSandbox) {
+    try {
+      await dependencies.workspaceSandbox.teardownWorkspace(workspaceId);
+    } catch (error) {
+      dependencies.sessionLogger?.warn(
+        { err: error, workspaceId },
+        "Workspace sandbox teardown failed during archive; continuing",
+      );
+    }
   }
 
   return archivedAgents;

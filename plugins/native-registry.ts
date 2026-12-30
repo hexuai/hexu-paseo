@@ -20,6 +20,7 @@ import plugin17 from "./openrouter-host-usage-source/index.server.js";
 import plugin18 from "./tailscale-funnel/index.server.js";
 import plugin19 from "./worktree-include/index.server.js";
 import plugin20 from "./zai-usage-source/index.server.js";
+import plugin21 from "./workspace-board/index.server.js";
 
 export const builtinPluginContributions: Readonly<Record<string, PluginServerContribution>> = {
   "antigravity-provider": plugin0,
@@ -41,6 +42,7 @@ export const builtinPluginContributions: Readonly<Record<string, PluginServerCon
   "opencode-go-usage-source": plugin16,
   "openrouter-host-usage-source": plugin17,
   "tailscale-funnel": plugin18,
+  "workspace-board": plugin21,
   "worktree-include": plugin19,
   "zai-usage-source": plugin20,
 };
