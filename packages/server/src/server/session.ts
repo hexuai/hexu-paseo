@@ -99,6 +99,9 @@ import {
   type QueuedProviderSwitch,
   type SessionInboundMessage,
   type SessionOutboundMessage,
+  MAX_CLIPBOARD_SYNC_BYTES,
+  type ClipboardSyncPublishMessage,
+  type ClipboardSyncUpdateMessage,
   type ScriptStatusUpdateMessage,
   type StartWorkspaceScriptRequest,
   type WorkspaceScriptListRequest,
@@ -782,6 +785,7 @@ export interface SessionOptions {
   publishWorkspaceArchiveUpdates?: (workspaceIds: Iterable<string>) => Promise<void>;
   onWorkspaceRecovered?: (workspace: PersistedWorkspaceRecord) => Promise<void>;
   publishScriptStatusUpdate?: (message: ScriptStatusUpdateMessage) => void;
+  publishClipboardSync?: (message: ClipboardSyncUpdateMessage, excludeSource?: object) => void;
   logger: pino.Logger;
   downloadTokenStore: DownloadTokenStore;
   createNetworkTunnelTicket?: (permissions: readonly DaemonPermission[]) => {
@@ -1273,6 +1277,10 @@ export class Session {
   private readonly isSourceOnRelay?: (source: object | undefined) => boolean;
   private readonly hubExecutionController: HubExecutionController | null;
   private readonly workspaceScripts: WorkspaceScriptsService;
+  private readonly publishClipboardSync?: (
+    message: ClipboardSyncUpdateMessage,
+    excludeSource?: object,
+  ) => void;
   private readonly messageReceipts: Pick<MessageReceipts, "send" | "accept">;
   private readonly agentMessages: AgentMessageDelivery;
   private readonly agentQueue: AgentQueueBackend;
@@ -1299,6 +1307,7 @@ export class Session {
       onLifecycleIntent,
       onWorkspaceRecovered,
       publishScriptStatusUpdate,
+      publishClipboardSync,
       logger,
       downloadTokenStore,
       createNetworkTunnelTicket,
@@ -1725,6 +1734,7 @@ export class Session {
       projectConfigStore: this.projectConfigStore,
       logger: this.sessionLogger,
     });
+    this.publishClipboardSync = publishClipboardSync;
     this.getSourceLocalEndpoint = options.getSourceLocalEndpoint;
     this.isSourceOnRelay = options.isSourceOnRelay;
     this.daemonSession = new DaemonSession({
@@ -3686,6 +3696,17 @@ export class Session {
     this.emit(message);
   }
 
+  public publishExcludingSource(
+    message: SessionOutboundMessage,
+    excludeSource?: object,
+  ): void {
+    if (!excludeSource) {
+      this.emit(message);
+      return;
+    }
+    this.emitSubscribedEvent(message, undefined, undefined, excludeSource);
+  }
+
   private async registerBrowserHost(
     request: Extract<SessionInboundMessage, { type: "browser.host.register.request" }>,
     respond = true,
@@ -4595,8 +4616,34 @@ export class Session {
         return this.daemonSession.handleResourcesSnapshotRequest(msg);
       case "daemon.update.request":
         return this.daemonSession.handleUpdateRequest(msg);
+      case "clipboard.sync.publish":
+        this.handleClipboardSyncPublish(msg, source);
+        return undefined;
       default:
         return undefined;
+    }
+  }
+
+  private handleClipboardSyncPublish(msg: ClipboardSyncPublishMessage, source?: object): void {
+    const actualBytes = Buffer.byteLength(msg.text, "utf8");
+    if (actualBytes === 0 || actualBytes > MAX_CLIPBOARD_SYNC_BYTES) {
+      return;
+    }
+    const update: ClipboardSyncUpdateMessage = {
+      type: "clipboard.sync.update",
+      payload: {
+        originId: msg.originId,
+        ...(msg.originLabel ? { originLabel: msg.originLabel } : {}),
+        contentHash: msg.contentHash,
+        text: msg.text,
+        byteLength: actualBytes,
+        sentAtMs: msg.sentAtMs,
+      },
+    };
+    if (this.publishClipboardSync) {
+      this.publishClipboardSync(update, source);
+    } else {
+      this.publishExcludingSource(update, source);
     }
   }
 
@@ -12440,6 +12487,7 @@ export class Session {
     message: SessionOutboundMessage,
     onlySource?: object,
     resolvedAgentProjectless?: boolean,
+    excludeSource?: object,
   ): boolean {
     const event = sessionEventCategory(message);
     if (!event) return false;
@@ -12473,6 +12521,7 @@ export class Session {
     if (!(bucket instanceof Set)) {
       if (
         (!onlySource || bucket.owner.source === onlySource) &&
+        (!excludeSource || bucket.owner.source !== excludeSource) &&
         this.shouldDeliverSubscribedEventToSource(event, bucket.owner.source, isProjectlessAgent)
       ) {
         this.emitEventToOwner(bucket, message, null);
@@ -12504,6 +12553,7 @@ export class Session {
     for (const subscription of bucket) {
       if (
         (onlySource && subscription.owner.source !== onlySource) ||
+        (excludeSource && subscription.owner.source === excludeSource) ||
         !this.shouldDeliverSubscribedEventToSource(
           event,
           subscription.owner.source,
@@ -12832,6 +12882,7 @@ function sessionEventCategory(message: SessionOutboundMessage): SessionEventSubs
     case "activity_log":
     case "hub.execution.agent.update":
     case "hub.execution.agent.stream":
+    case "clipboard.sync.update":
       return message.type;
     case "status":
       return statusEventCategory(message.payload.status);

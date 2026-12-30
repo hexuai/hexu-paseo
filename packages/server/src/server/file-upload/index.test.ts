@@ -69,6 +69,10 @@ describe("file uploads", () => {
       },
     });
     expect(readFileSync(path, "utf8")).toBe("hello world");
+    if (process.platform !== "win32") {
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
+    }
   });
 
   it("keeps the original file name for non-ASCII and punctuated names", async () => {
@@ -257,6 +261,10 @@ describe("file uploads", () => {
       },
     });
     expect(readFileSync(path, "utf8")).toBe("hello world");
+    if (process.platform !== "win32") {
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
+    }
   });
   it("rejects a repeated begin after data and removes the upload", async () => {
     const { paseoHome, uploads, receipts } = setupUpload("t1");
