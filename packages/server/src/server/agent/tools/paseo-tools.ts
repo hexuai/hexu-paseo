@@ -26,6 +26,15 @@ import { stat } from "node:fs/promises";
 import { z } from "zod";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { HostDirectorySchema } from "@getpaseo/protocol/hosts";
+import {
+  AGENT_PROGRESS_METADATA_KEY,
+  MAX_AGENT_PROGRESS_STATUS_LENGTH,
+  normalizeAgentProgressPercent,
+  normalizeAgentProgressStatus,
+  parseAgentProgress,
+  toAgentProgressMetadataValue,
+  type AgentProgress,
+} from "@getpaseo/protocol/agent-progress";
 import { resolveWorkspaceIsolation } from "@getpaseo/protocol/workspace-isolation";
 import { ensureValidJson } from "../../json-utils.js";
 import { CompactUsageReportSchema, projectCompactUsageReport } from "./usage-projection.js";
@@ -4224,6 +4233,104 @@ function createToolCatalog(
       return {
         content: [],
         structuredContent: ensureValidJson({ success: true, newMode: modeId }),
+      };
+    },
+  );
+
+  const setAgentProgressInputSchema = {
+    ...(scope === "agent"
+      ? {
+          agentId: AGENT_ID_INPUT_SCHEMA.optional().describe(
+            "Target agent UUID or unique ID prefix. Omit to update your own progress.",
+          ),
+        }
+      : { agentId: AGENT_ID_INPUT_SCHEMA }),
+    percent: z
+      .number()
+      .min(0)
+      .max(100)
+      .nullable()
+      .describe(
+        "Completion percentage from 0 to 100 for the current work, or null to clear the progress indicator.",
+      ),
+    status: z
+      .string()
+      .max(MAX_AGENT_PROGRESS_STATUS_LENGTH)
+      .nullable()
+      .optional()
+      .describe(
+        "Short label describing what you are currently working on. Omit to keep the current label; pass null to clear it.",
+      ),
+  };
+
+  registerTool(
+    "set_agent_progress",
+    {
+      title: "Set agent progress",
+      description:
+        scope === "agent"
+          ? "Update your current work progress percentage (0-100) and optional short status label shown in Paseo's Overview card and sidebar. Omit agentId to update your own progress. Call this as you make progress through multi-step work; pass percent: null to clear it."
+          : "Update an agent's current work progress percentage (0-100) and optional short status label shown in Paseo's Overview card and sidebar. Pass percent: null to clear it.",
+      inputSchema: setAgentProgressInputSchema,
+      outputSchema: {
+        success: z.boolean(),
+        agentId: z.string(),
+        progress: z
+          .object({
+            percent: z.number(),
+            status: z.string().optional(),
+            updatedAt: z.string(),
+          })
+          .nullable(),
+      },
+    },
+    async ({ agentId: requestedAgentId, percent, status }) => {
+      const targetId =
+        requestedAgentId !== undefined
+          ? await resolveToolAgentId(requestedAgentId)
+          : callerAgentId;
+      if (!targetId) {
+        throw new PaseoToolInputError("agentId is required");
+      }
+
+      if (percent === null) {
+        await agentManager.setMetadata(targetId, { [AGENT_PROGRESS_METADATA_KEY]: null });
+        return {
+          content: [],
+          structuredContent: ensureValidJson({
+            success: true,
+            agentId: targetId,
+            progress: null,
+          }),
+        };
+      }
+
+      let resolvedStatus: string | undefined;
+      if (status !== undefined) {
+        resolvedStatus = normalizeAgentProgressStatus(status);
+      } else {
+        const liveMetadata = agentManager.getAgent(targetId)?.metadata;
+        const existingMetadata =
+          liveMetadata ?? (await agentStorage.get(targetId))?.metadata ?? undefined;
+        resolvedStatus = parseAgentProgress(existingMetadata)?.status;
+      }
+
+      const nextProgress: AgentProgress = {
+        percent: normalizeAgentProgressPercent(percent),
+        ...(resolvedStatus ? { status: resolvedStatus } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      await agentManager.setMetadata(targetId, {
+        [AGENT_PROGRESS_METADATA_KEY]: toAgentProgressMetadataValue(nextProgress),
+      });
+
+      return {
+        content: [],
+        structuredContent: ensureValidJson({
+          success: true,
+          agentId: targetId,
+          progress: nextProgress,
+        }),
       };
     },
   );

@@ -1361,12 +1361,42 @@ function mapWebSearchItem(item: CodexWebSearchItem): CodexNormalizedToolCallEnve
   };
 }
 
+function collabAgentSubAgentType(tool: string | undefined): string {
+  switch (tool) {
+    case "wait":
+      return "Wait for sub-agent";
+    case "sendInput":
+      return "Message sub-agent";
+    case "closeAgent":
+      return "Close sub-agent";
+    case "resumeAgent":
+      return "Resume sub-agent";
+    default:
+      return "Sub-agent";
+  }
+}
+
 function mapCollabAgentToolCallItem(item: CodexCollabAgentToolCallItem): ToolCallTimelineItem {
   const status = resolveCollabAgentStatus(item);
+  const subAgentType = collabAgentSubAgentType(item.tool);
+  const isControl =
+    item.tool === "wait" ||
+    item.tool === "sendInput" ||
+    item.tool === "closeAgent" ||
+    item.tool === "resumeAgent";
+  const receiverIds = item.receiverThreadIds?.filter((id) => id.length > 0) ?? [];
+  const childCount = Math.max(
+    receiverIds.length,
+    item.agentsStates ? Object.keys(item.agentsStates).length : 0,
+  );
+  const description =
+    item.prompt || (isControl && childCount > 1 ? `${childCount} sub-agents` : undefined);
+  const childSessionId = isControl && receiverIds.length === 1 ? receiverIds[0] : undefined;
   const detail: ToolCallTimelineItem["detail"] = {
     type: "sub_agent",
-    subAgentType: "Sub-agent",
-    ...(item.prompt ? { description: item.prompt } : {}),
+    subAgentType,
+    ...(description ? { description } : {}),
+    ...(childSessionId ? { childSessionId } : {}),
     // COMPAT(subagent-log): remove after 2027-04-30.
     log: "",
     actions: [],
@@ -1376,7 +1406,7 @@ function mapCollabAgentToolCallItem(item: CodexCollabAgentToolCallItem): ToolCal
     return {
       type: "tool_call",
       callId: item.id,
-      name: "Sub-agent",
+      name: subAgentType,
       status,
       error: item.error ?? { message: "Sub-agent failed" },
       detail,
@@ -1386,7 +1416,7 @@ function mapCollabAgentToolCallItem(item: CodexCollabAgentToolCallItem): ToolCal
   return {
     type: "tool_call",
     callId: item.id,
-    name: "Sub-agent",
+    name: subAgentType,
     status,
     error: null,
     detail,

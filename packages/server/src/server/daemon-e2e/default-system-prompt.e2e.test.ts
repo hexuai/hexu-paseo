@@ -35,7 +35,7 @@ test("a host's default system prompt toggle applies to the next agent without re
   expect(loadPersistedConfig(daemon.paseoHome).daemon?.defaultSystemPrompt).toBe(true);
   const optedIn = await launch();
   expect(optedIn.prompt).toBe(
-    buildDefaultPaseoSystemPrompt({ orchestration: true, browser: false }),
+    buildDefaultPaseoSystemPrompt({ orchestration: true, progress: true, browser: false }),
   );
   expect(launched).toHaveLength(2);
 
@@ -44,7 +44,7 @@ test("a host's default system prompt toggle applies to the next agent without re
     appendSystemPrompt: "Host instructions.",
   });
   expect((await launch()).prompt).toBe(
-    `${buildDefaultPaseoSystemPrompt({ orchestration: true, browser: true })}\n\nHost instructions.`,
+    `${buildDefaultPaseoSystemPrompt({ orchestration: true, progress: true, browser: true })}\n\nHost instructions.`,
   );
 
   await client.patchDaemonConfig({ defaultSystemPrompt: false });

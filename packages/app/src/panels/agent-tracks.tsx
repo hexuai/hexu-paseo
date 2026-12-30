@@ -1,9 +1,11 @@
 import type { AgentAddress } from "@getpaseo/protocol/addresses";
+import { parseAgentProgress } from "@getpaseo/protocol/agent-progress";
 import { isAgentBusy, isAgentTurnRunning } from "@getpaseo/protocol/agent-state-bucket";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { View } from "react-native";
 import { BackgroundWorkTrack, createHostBackgroundWorkModel } from "@/background-work";
 import { WorkspaceDiffStatPill } from "@/composer/diff-stat-pill";
+import { AgentProgressPill } from "@/composer/progress-pill";
 import { AgentTaskList } from "@/composer/task-list";
 import { ComposerTrackBar } from "@/composer/tracks";
 import { useWorkspaceHasDiffStat } from "@/composer/workspace-diff-stat";
@@ -64,6 +66,7 @@ export const AgentTracks = memo(function AgentTracks({
     const session = state.sessions[serverId];
     if ((session?.agentTasks.get(agentId)?.length ?? 0) > 0) return true;
     const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+    if (parseAgentProgress(agent?.metadata) !== null) return true;
     return (agent?.backgroundWork?.count ?? 0) > 0;
   });
   const hasSubagents = useHasSubagentsForParent({ serverId, parentAgentId: agentId });
@@ -127,6 +130,12 @@ const AgentTracksContent = memo(function AgentTracksContent({
   const tasks = useSessionStore((state): TodoEntry[] | undefined =>
     state.sessions[serverId]?.agentTasks.get(agentId),
   );
+  const agentMetadata = useSessionStore((state) => {
+    const session = state.sessions[serverId];
+    const agent = session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
+    return agent?.metadata;
+  });
+  const progress = useMemo(() => parseAgentProgress(agentMetadata), [agentMetadata]);
   const archiveFinishedSubagents = useArchiveFinishedSubagents({
     serverId,
     parentAgentId: agentId,
@@ -222,6 +231,7 @@ const AgentTracksContent = memo(function AgentTracksContent({
       />
       <AgentHeartbeatsTrack serverId={serverId} agentId={agentId} />
       {parentAgentId ? <ParentAgentPill serverId={serverId} parentAgentId={parentAgentId} /> : null}
+      <AgentProgressPill targetKey={trackTargetKey} progress={progress} />
       <AgentTaskList targetKey={trackTargetKey} tasks={tasks} />
       <SubagentsTrack
         targetKey={trackTargetKey}
