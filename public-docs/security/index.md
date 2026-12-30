@@ -69,7 +69,7 @@ Paseo wraps local agent [providers](/docs/providers) such as Claude Code, Codex,
 
 ## Mobile push notifications
 
-Mobile push notifications go directly from your daemon to Expo (`exp.host`), which forwards them through Apple APNs or Google FCM. They do not travel over the end-to-end encrypted [relay](/docs/security/relay-encryption).
+Mobile push notifications go directly from your daemon to Expo (`exp.host`), which forwards them through Apple APNs or Google FCM. They do not travel over the end-to-end encrypted [relay](/docs/security/relay-encryption). The daemon pushes a permission request only if it is still unanswered after 5 seconds.
 
 By default, these push payloads include short previews such as permission tool details, terminal names and paths, plugin notification text, and, when enabled, assistant message snippets. Desktop and web notifications stay local over the end-to-end encrypted WebSocket, and F-Droid builds exclude push services.
 
