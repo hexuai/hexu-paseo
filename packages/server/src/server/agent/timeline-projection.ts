@@ -20,7 +20,12 @@ import {
   jsonStringContentBytes,
   limitAgentTimelineItemContent,
 } from "./agent-timeline-content.js";
-import { continuesAssistantMessage, lastAssistantMessageText } from "./assistant-message.js";
+import {
+  continuesAssistantMessage,
+  isAssistantStreamInterruption,
+  lastAssistantMessageText,
+} from "./assistant-message.js";
+export { isAssistantStreamInterruption };
 
 export type TimelineProjectionMode = "canonical" | "projected";
 
@@ -308,8 +313,9 @@ function mergeReasoningChunks(entries: readonly WorkingEntry[]): WorkingEntry[] 
 /**
  * The index of the row in `rows` that `entry` continues, or null when `entry` starts a new
  * row. A chunk continues the assistant message right before it. A chunk that carries a
- * provider message id also continues its message across notification/plugin rows that land
- * between chunks, but never crosses a user_message or tool_call boundary.
+ * provider message id also continues its message across out-of-band interruption rows
+ * (notices, plugin markers, and daemon-delivered agent/system message tool calls) that land
+ * between chunks, but never crosses a user_message or model tool_call boundary.
  */
 function assistantContinuationIndex(
   rows: readonly WorkingEntry[],
@@ -325,7 +331,7 @@ function assistantContinuationIndex(
   const previous = rows[index];
   if (!previous || !continuesAssistantMessage(previous, entry)) return null;
   const skipsRow = index < rows.length - 1;
-  // A notice can interrupt a stream, but only the same provider message can join across it.
+  // An out-of-band row can interrupt a stream, but only the same provider message can join across it.
   if (
     skipsRow &&
     (entry.item.messageId === undefined ||
@@ -335,10 +341,6 @@ function assistantContinuationIndex(
     return null;
   }
   return coveredThrough + 1 === entry.seqStart ? index : null;
-}
-
-export function isAssistantStreamInterruption(item: AgentTimelineItem): boolean {
-  return item.type === "notification" || item.type === "plugin";
 }
 
 export function mergeAssistantEntries(
