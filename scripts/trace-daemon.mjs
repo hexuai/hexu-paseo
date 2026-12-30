@@ -223,6 +223,8 @@ async function main() {
     // OpenCode loads these plugins from a content-addressed runtime copy, one
     // bundle per supported OpenCode version (opencode/ and opencode/v2/).
     "packages/server/dist/server/server/agent/providers/opencode/**/bridge-plugin.bundle.mjs",
+    // Copied beside the OpenCode v2 bundle, which imports it at runtime.
+    "packages/server/dist/server/server/agent/providers/opencode/v2/state.mjs",
     // Server runtime config files (read by path, not require)
     "packages/server/.env.example",
     ...ptyNativeFiles,
