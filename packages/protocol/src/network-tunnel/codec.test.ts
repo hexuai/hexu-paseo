@@ -112,6 +112,36 @@ describe("network-tunnel binary codec", () => {
       frame: { type: "pong", payload: new Uint8Array([8, 7, 6, 5, 4, 3, 2, 1]) },
       expectedType: NetworkTunnelFrameType.Pong,
     },
+    {
+      name: "ReverseListen with ephemeral port 0",
+      frame: { type: "reverse_listen", remotePort: 0 },
+      expectedType: NetworkTunnelFrameType.ReverseListen,
+    },
+    {
+      name: "ReverseListen with explicit port",
+      frame: { type: "reverse_listen", remotePort: 8080 },
+      expectedType: NetworkTunnelFrameType.ReverseListen,
+    },
+    {
+      name: "ReverseListening",
+      frame: { type: "reverse_listening", requestedPort: 0, boundPort: 45123 },
+      expectedType: NetworkTunnelFrameType.ReverseListening,
+    },
+    {
+      name: "ReverseUnlisten",
+      frame: { type: "reverse_unlisten", boundPort: 45123 },
+      expectedType: NetworkTunnelFrameType.ReverseUnlisten,
+    },
+    {
+      name: "ReverseListenError with UTF-8 message",
+      frame: {
+        type: "reverse_listen_error",
+        requestedPort: 8080,
+        reason: NetworkTunnelCloseReason.ConnectRefused,
+        message: "address already in use",
+      },
+      expectedType: NetworkTunnelFrameType.ReverseListenError,
+    },
   ])("round-trips $name with fixed 16-byte header", ({ frame, expectedType }) => {
     const encoded = encodeNetworkTunnelFrame(frame);
     expect(encoded.byteLength).toBeGreaterThanOrEqual(NETWORK_TUNNEL_HEADER_BYTES);

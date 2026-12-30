@@ -4,6 +4,7 @@ export const NETWORK_TUNNEL_MAX_DATA_PAYLOAD_BYTES = 64 * 1024;
 export const NETWORK_TUNNEL_DEFAULT_INITIAL_STREAM_WINDOW_BYTES = 512 * 1024;
 export const NETWORK_TUNNEL_DEFAULT_INITIAL_CONNECTION_WINDOW_BYTES = 4 * 1024 * 1024;
 export const NETWORK_TUNNEL_MAX_CONCURRENT_STREAMS = 256;
+export const NETWORK_TUNNEL_MAX_REVERSE_LISTENERS = 32;
 
 const MAX_HOST_BYTES = 1024;
 const MAX_CLOSE_MESSAGE_BYTES = 1024;
@@ -19,6 +20,10 @@ export enum NetworkTunnelFrameType {
   Close = 6,
   Ping = 7,
   Pong = 8,
+  ReverseListen = 9,
+  ReverseListening = 10,
+  ReverseUnlisten = 11,
+  ReverseListenError = 12,
 }
 
 export enum NetworkTunnelCloseReason {
@@ -105,6 +110,29 @@ export type NetworkTunnelFrame =
       type: "pong";
       payload?: Uint8Array;
       flags?: number;
+    }
+  | {
+      type: "reverse_listen";
+      remotePort: number;
+      flags?: number;
+    }
+  | {
+      type: "reverse_listening";
+      requestedPort: number;
+      boundPort: number;
+      flags?: number;
+    }
+  | {
+      type: "reverse_unlisten";
+      boundPort: number;
+      flags?: number;
+    }
+  | {
+      type: "reverse_listen_error";
+      requestedPort: number;
+      reason: NetworkTunnelCloseReason;
+      message?: string;
+      flags?: number;
     };
 
 export type DecodedNetworkTunnelFrame =
@@ -153,6 +181,29 @@ export type DecodedNetworkTunnelFrame =
   | {
       type: "pong";
       payload: Uint8Array;
+      flags: number;
+    }
+  | {
+      type: "reverse_listen";
+      remotePort: number;
+      flags: number;
+    }
+  | {
+      type: "reverse_listening";
+      requestedPort: number;
+      boundPort: number;
+      flags: number;
+    }
+  | {
+      type: "reverse_unlisten";
+      boundPort: number;
+      flags: number;
+    }
+  | {
+      type: "reverse_listen_error";
+      requestedPort: number;
+      reason: NetworkTunnelCloseReason;
+      message?: string;
       flags: number;
     };
 
@@ -326,6 +377,40 @@ function encodePingPongFrame(
   return out;
 }
 
+function encodeReverseListenErrorFrame(
+  frame: Extract<NetworkTunnelFrame, { type: "reverse_listen_error" }>,
+  flags: number,
+): Uint8Array {
+  if (!Number.isInteger(frame.requestedPort) || frame.requestedPort < 0 || frame.requestedPort > MAX_UINT16) {
+    throw new NetworkTunnelCodecError(
+      "invalid_payload",
+      `Invalid requestedPort: ${frame.requestedPort}`,
+    );
+  }
+  if (!isValidCloseReason(frame.reason)) {
+    throw new NetworkTunnelCodecError("invalid_payload", `Invalid close reason: ${frame.reason}`);
+  }
+  const messageBytes =
+    frame.message !== undefined && frame.message.length > 0
+      ? textEncoder.encode(frame.message)
+      : EMPTY_BYTES;
+  if (messageBytes.byteLength > MAX_CLOSE_MESSAGE_BYTES) {
+    throw new NetworkTunnelCodecError(
+      "payload_too_large",
+      `ReverseListenError message length ${messageBytes.byteLength} exceeds max ${MAX_CLOSE_MESSAGE_BYTES}`,
+    );
+  }
+  const payloadLength = 4 + messageBytes.byteLength;
+  const out = new Uint8Array(NETWORK_TUNNEL_HEADER_BYTES + payloadLength);
+  writeHeader(out, NetworkTunnelFrameType.ReverseListenError, flags, 0, payloadLength);
+  writeUint16BE(out, NETWORK_TUNNEL_HEADER_BYTES, frame.requestedPort);
+  writeUint16BE(out, NETWORK_TUNNEL_HEADER_BYTES + 2, frame.reason);
+  if (messageBytes.byteLength > 0) {
+    out.set(messageBytes, NETWORK_TUNNEL_HEADER_BYTES + 4);
+  }
+  return out;
+}
+
 export function encodeNetworkTunnelFrame(frame: NetworkTunnelFrame): Uint8Array {
   const flags = frame.flags ?? 0;
 
@@ -387,6 +472,50 @@ export function encodeNetworkTunnelFrame(frame: NetworkTunnelFrame): Uint8Array 
     case "ping":
     case "pong":
       return encodePingPongFrame(frame, flags);
+
+    case "reverse_listen": {
+      if (!Number.isInteger(frame.remotePort) || frame.remotePort < 0 || frame.remotePort > MAX_UINT16) {
+        throw new NetworkTunnelCodecError("invalid_payload", `Invalid remotePort: ${frame.remotePort}`);
+      }
+      const out = new Uint8Array(NETWORK_TUNNEL_HEADER_BYTES + 2);
+      writeHeader(out, NetworkTunnelFrameType.ReverseListen, flags, 0, 2);
+      writeUint16BE(out, NETWORK_TUNNEL_HEADER_BYTES, frame.remotePort);
+      return out;
+    }
+
+    case "reverse_listening": {
+      if (
+        !Number.isInteger(frame.requestedPort) ||
+        frame.requestedPort < 0 ||
+        frame.requestedPort > MAX_UINT16
+      ) {
+        throw new NetworkTunnelCodecError(
+          "invalid_payload",
+          `Invalid requestedPort: ${frame.requestedPort}`,
+        );
+      }
+      if (!Number.isInteger(frame.boundPort) || frame.boundPort < 1 || frame.boundPort > MAX_UINT16) {
+        throw new NetworkTunnelCodecError("invalid_payload", `Invalid boundPort: ${frame.boundPort}`);
+      }
+      const out = new Uint8Array(NETWORK_TUNNEL_HEADER_BYTES + 4);
+      writeHeader(out, NetworkTunnelFrameType.ReverseListening, flags, 0, 4);
+      writeUint16BE(out, NETWORK_TUNNEL_HEADER_BYTES, frame.requestedPort);
+      writeUint16BE(out, NETWORK_TUNNEL_HEADER_BYTES + 2, frame.boundPort);
+      return out;
+    }
+
+    case "reverse_unlisten": {
+      if (!Number.isInteger(frame.boundPort) || frame.boundPort < 1 || frame.boundPort > MAX_UINT16) {
+        throw new NetworkTunnelCodecError("invalid_payload", `Invalid boundPort: ${frame.boundPort}`);
+      }
+      const out = new Uint8Array(NETWORK_TUNNEL_HEADER_BYTES + 2);
+      writeHeader(out, NetworkTunnelFrameType.ReverseUnlisten, flags, 0, 2);
+      writeUint16BE(out, NETWORK_TUNNEL_HEADER_BYTES, frame.boundPort);
+      return out;
+    }
+
+    case "reverse_listen_error":
+      return encodeReverseListenErrorFrame(frame, flags);
   }
 }
 
@@ -557,6 +686,106 @@ function decodeHalfCloseFrame(
   return { type: "half_close", streamId, flags };
 }
 
+function decodeReverseListenFrame(
+  bytes: Uint8Array,
+  flags: number,
+  streamId: number,
+  payloadLength: number,
+): DecodedNetworkTunnelFrame {
+  if (streamId !== 0) {
+    throw new NetworkTunnelCodecError("invalid_stream_id", "ReverseListen requires streamId === 0");
+  }
+  if (payloadLength !== 2) {
+    throw new NetworkTunnelCodecError("invalid_payload", "ReverseListen payload must be 2 bytes");
+  }
+  const remotePort = readUint16BE(bytes, NETWORK_TUNNEL_HEADER_BYTES);
+  return { type: "reverse_listen", remotePort, flags };
+}
+
+function decodeReverseListeningFrame(
+  bytes: Uint8Array,
+  flags: number,
+  streamId: number,
+  payloadLength: number,
+): DecodedNetworkTunnelFrame {
+  if (streamId !== 0) {
+    throw new NetworkTunnelCodecError(
+      "invalid_stream_id",
+      "ReverseListening requires streamId === 0",
+    );
+  }
+  if (payloadLength !== 4) {
+    throw new NetworkTunnelCodecError(
+      "invalid_payload",
+      "ReverseListening payload must be 4 bytes",
+    );
+  }
+  const requestedPort = readUint16BE(bytes, NETWORK_TUNNEL_HEADER_BYTES);
+  const boundPort = readUint16BE(bytes, NETWORK_TUNNEL_HEADER_BYTES + 2);
+  if (boundPort < 1) {
+    throw new NetworkTunnelCodecError("invalid_payload", `Invalid boundPort: ${boundPort}`);
+  }
+  return { type: "reverse_listening", requestedPort, boundPort, flags };
+}
+
+function decodeReverseUnlistenFrame(
+  bytes: Uint8Array,
+  flags: number,
+  streamId: number,
+  payloadLength: number,
+): DecodedNetworkTunnelFrame {
+  if (streamId !== 0) {
+    throw new NetworkTunnelCodecError(
+      "invalid_stream_id",
+      "ReverseUnlisten requires streamId === 0",
+    );
+  }
+  if (payloadLength !== 2) {
+    throw new NetworkTunnelCodecError("invalid_payload", "ReverseUnlisten payload must be 2 bytes");
+  }
+  const boundPort = readUint16BE(bytes, NETWORK_TUNNEL_HEADER_BYTES);
+  if (boundPort < 1) {
+    throw new NetworkTunnelCodecError("invalid_payload", `Invalid boundPort: ${boundPort}`);
+  }
+  return { type: "reverse_unlisten", boundPort, flags };
+}
+
+function decodeReverseListenErrorFrame(
+  bytes: Uint8Array,
+  flags: number,
+  streamId: number,
+  payloadLength: number,
+): DecodedNetworkTunnelFrame {
+  if (streamId !== 0) {
+    throw new NetworkTunnelCodecError(
+      "invalid_stream_id",
+      "ReverseListenError requires streamId === 0",
+    );
+  }
+  if (payloadLength < 4) {
+    throw new NetworkTunnelCodecError("invalid_payload", "ReverseListenError payload too short");
+  }
+  if (payloadLength - 4 > MAX_CLOSE_MESSAGE_BYTES) {
+    throw new NetworkTunnelCodecError(
+      "payload_too_large",
+      `ReverseListenError message exceeds max ${MAX_CLOSE_MESSAGE_BYTES} bytes`,
+    );
+  }
+  const requestedPort = readUint16BE(bytes, NETWORK_TUNNEL_HEADER_BYTES);
+  const reason = readUint16BE(bytes, NETWORK_TUNNEL_HEADER_BYTES + 2);
+  if (!isValidCloseReason(reason)) {
+    throw new NetworkTunnelCodecError("invalid_payload", `Unknown close reason: ${reason}`);
+  }
+  if (payloadLength === 4) {
+    return { type: "reverse_listen_error", requestedPort, reason, flags };
+  }
+  const message = decodeUtf8Strict(
+    bytes.subarray(NETWORK_TUNNEL_HEADER_BYTES + 4),
+    "ReverseListenError message",
+  );
+  return { type: "reverse_listen_error", requestedPort, reason, message, flags };
+}
+
 export function decodeNetworkTunnelFrame(bytes: Uint8Array): DecodedNetworkTunnelFrame {
   if (bytes.byteLength < NETWORK_TUNNEL_HEADER_BYTES) {
     throw new NetworkTunnelCodecError(
@@ -607,6 +836,14 @@ export function decodeNetworkTunnelFrame(bytes: Uint8Array): DecodedNetworkTunne
       return decodePingPongFrame("ping", bytes, flags, streamId, payloadLength);
     case NetworkTunnelFrameType.Pong:
       return decodePingPongFrame("pong", bytes, flags, streamId, payloadLength);
+    case NetworkTunnelFrameType.ReverseListen:
+      return decodeReverseListenFrame(bytes, flags, streamId, payloadLength);
+    case NetworkTunnelFrameType.ReverseListening:
+      return decodeReverseListeningFrame(bytes, flags, streamId, payloadLength);
+    case NetworkTunnelFrameType.ReverseUnlisten:
+      return decodeReverseUnlistenFrame(bytes, flags, streamId, payloadLength);
+    case NetworkTunnelFrameType.ReverseListenError:
+      return decodeReverseListenErrorFrame(bytes, flags, streamId, payloadLength);
     default:
       throw new NetworkTunnelCodecError(
         "unknown_frame_type",
