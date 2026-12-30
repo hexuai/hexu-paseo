@@ -5335,6 +5335,9 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(routedNetworkTunnel): added in v0.18.3, remove gate after 2027-06-01.
         // Daemons without it reject `tunnel_hello` on routed host channels.
         routedNetworkTunnel: z.boolean().optional(),
+        // COMPAT(reverseNetworkTunnel): added in v0.23.0, remove gate after 2027-06-30.
+        // Daemons without it close the tunnel on `reverse_listen` frames.
+        reverseNetworkTunnel: z.boolean().optional(),
         // COMPAT(providerShownModels): added in v0.18.1, remove gate after 2027-05-28.
         providerShownModels: z.boolean().optional(),
         // COMPAT(uploadedImageAttachments): added in v0.18.2, remove gate after 2027-06-01.

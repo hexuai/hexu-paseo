@@ -1,4 +1,4 @@
-import { Socket } from "node:net";
+import { createServer, Socket, type AddressInfo, type Server } from "node:net";
 import type pino from "pino";
 import {
   decodeNetworkTunnelFrame,
@@ -7,6 +7,7 @@ import {
   NETWORK_TUNNEL_DEFAULT_INITIAL_STREAM_WINDOW_BYTES,
   NETWORK_TUNNEL_MAX_CONCURRENT_STREAMS,
   NETWORK_TUNNEL_MAX_DATA_PAYLOAD_BYTES,
+  NETWORK_TUNNEL_MAX_REVERSE_LISTENERS,
   NetworkTunnelCloseReason,
   NetworkTunnelCodecError,
   type DecodedNetworkTunnelFrame,
@@ -46,6 +47,7 @@ export interface TunnelSessionOptions {
   admission?: TunnelAdmission;
   logger: pino.Logger;
   maxConcurrentStreams?: number;
+  maxReverseListeners?: number;
   maxFramePayloadBytes?: number;
   initialStreamWindowBytes?: number;
   initialConnectionWindowBytes?: number;
@@ -58,8 +60,10 @@ export interface TunnelSessionOptions {
 
 interface TunnelStreamState {
   readonly streamId: number;
+  readonly origin: "client" | "server";
   state: "connecting" | "open" | "closed";
   socket: Socket | null;
+  connectTimer: ReturnType<typeof setTimeout> | null;
   sendWindowBytes: number;
   recvWindowBytes: number;
   uncreditedRecvBytes: number;
@@ -127,6 +131,10 @@ function mapErrnoToCloseReason(error: unknown): NetworkTunnelCloseReason {
     case "ECONNRESET":
     case "EPIPE":
       return NetworkTunnelCloseReason.Reset;
+    case "EACCES":
+      return NetworkTunnelCloseReason.PolicyDenied;
+    case "EADDRINUSE":
+      return NetworkTunnelCloseReason.ConnectRefused;
     case "ENOTFOUND":
     case "EAI_AGAIN":
       return NetworkTunnelCloseReason.DnsFailed;
@@ -142,6 +150,7 @@ export class TunnelSession {
   private readonly ws: TunnelSocketLike;
   private readonly logger: pino.Logger;
   private readonly maxConcurrentStreams: number;
+  private readonly maxReverseListeners: number;
   private readonly maxFramePayloadBytes: number;
   private readonly initialStreamWindowBytes: number;
   private readonly initialConnectionWindowBytes: number;
@@ -153,6 +162,9 @@ export class TunnelSession {
   private readonly onCloseCallback: (() => void) | undefined;
 
   private readonly streams = new Map<number, TunnelStreamState>();
+  private readonly reverseListeners = new Map<number, Server>();
+  private pendingReverseListens = 0;
+  private nextServerStreamId = 0x8000_0001;
   private connectionSendWindowBytes: number;
   private connectionRecvWindowBytes: number;
   private uncreditedConnectionRecvBytes = 0;
@@ -178,6 +190,8 @@ export class TunnelSession {
     this.logger = options.logger.child({ module: "network-tunnel-session" });
     this.maxConcurrentStreams =
       options.maxConcurrentStreams ?? NETWORK_TUNNEL_MAX_CONCURRENT_STREAMS;
+    this.maxReverseListeners =
+      options.maxReverseListeners ?? NETWORK_TUNNEL_MAX_REVERSE_LISTENERS;
     this.maxFramePayloadBytes =
       options.maxFramePayloadBytes ?? NETWORK_TUNNEL_MAX_DATA_PAYLOAD_BYTES;
     this.initialStreamWindowBytes =
@@ -221,6 +235,10 @@ export class TunnelSession {
 
   get activeStreamCount(): number {
     return this.streams.size;
+  }
+
+  get activeReverseListenerCount(): number {
+    return this.reverseListeners.size;
   }
 
   get isClosed(): boolean {
@@ -356,8 +374,20 @@ export class TunnelSession {
         return;
 
       case "opened":
-        // Client must never send Opened to daemon.
-        this.close(1002, "Unexpected Opened frame from client");
+        this.handleClientOpened(frame.streamId, frame.initialWindowBytes);
+        return;
+
+      case "reverse_listen":
+        this.handleReverseListen(frame.remotePort);
+        return;
+
+      case "reverse_unlisten":
+        this.handleReverseUnlisten(frame.boundPort);
+        return;
+
+      case "reverse_listening":
+      case "reverse_listen_error":
+        this.close(1002, `Unexpected ${frame.type} frame from client`);
         return;
     }
   }
@@ -388,8 +418,10 @@ export class TunnelSession {
     // Reserve stream slot before async DNS resolution so burst Opens cannot bypass the cap.
     const stream: TunnelStreamState = {
       streamId,
+      origin: "client",
       state: "connecting",
       socket: null,
+      connectTimer: null,
       sendWindowBytes: this.initialStreamWindowBytes,
       recvWindowBytes: this.initialStreamWindowBytes,
       uncreditedRecvBytes: 0,
@@ -456,6 +488,228 @@ export class TunnelSession {
         message,
       });
     }
+  }
+
+  private allocateServerStreamId(): number {
+    let candidate = this.nextServerStreamId;
+    for (let i = 0; i < 1024; i += 1) {
+      this.nextServerStreamId = candidate >= 0xffff_fffe ? 0x8000_0001 : candidate + 1;
+      if (!this.streams.has(candidate)) {
+        return candidate;
+      }
+      candidate = this.nextServerStreamId;
+    }
+    return candidate;
+  }
+
+  private handleReverseListen(remotePort: number): void {
+    if (this.closed) return;
+
+    if (remotePort > 0 && this.reverseListeners.has(remotePort)) {
+      this.sendFrame({
+        type: "reverse_listening",
+        requestedPort: remotePort,
+        boundPort: remotePort,
+      });
+      return;
+    }
+
+    if (this.reverseListeners.size + this.pendingReverseListens >= this.maxReverseListeners) {
+      this.sendFrame({
+        type: "reverse_listen_error",
+        requestedPort: remotePort,
+        reason: NetworkTunnelCloseReason.StreamLimitExceeded,
+        message: `Max reverse listeners (${this.maxReverseListeners}) exceeded`,
+      });
+      return;
+    }
+
+    const server = createServer({ allowHalfOpen: true });
+    this.pendingReverseListens += 1;
+    let bound = false;
+
+    const onInitialError = (err: Error) => {
+      if (bound) return;
+      bound = true;
+      this.pendingReverseListens = Math.max(0, this.pendingReverseListens - 1);
+      try {
+        server.close();
+      } catch {
+        // ignore
+      }
+      if (!this.closed) {
+        this.sendFrame({
+          type: "reverse_listen_error",
+          requestedPort: remotePort,
+          reason: mapErrnoToCloseReason(err),
+          message: err.message,
+        });
+      }
+    };
+
+    server.once("error", onInitialError);
+    server.once("listening", () => {
+      if (bound) return;
+      bound = true;
+      this.pendingReverseListens = Math.max(0, this.pendingReverseListens - 1);
+      server.removeListener("error", onInitialError);
+
+      if (this.closed) {
+        try {
+          server.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        try {
+          server.close();
+        } catch {
+          // ignore
+        }
+        this.sendFrame({
+          type: "reverse_listen_error",
+          requestedPort: remotePort,
+          reason: NetworkTunnelCloseReason.InternalError,
+          message: "Failed to resolve bound reverse listener port",
+        });
+        return;
+      }
+
+      const boundPort = (address as AddressInfo).port;
+      this.reverseListeners.set(boundPort, server);
+
+      server.on("connection", (socket: Socket) => {
+        this.handleReverseIncomingConnection(boundPort, socket);
+      });
+
+      server.on("error", (err: Error) => {
+        this.logger.warn({ err, boundPort }, "Reverse tunnel listener error");
+        if (this.reverseListeners.get(boundPort) === server) {
+          this.reverseListeners.delete(boundPort);
+        }
+        try {
+          server.close();
+        } catch {
+          // ignore
+        }
+      });
+
+      this.sendFrame({
+        type: "reverse_listening",
+        requestedPort: remotePort,
+        boundPort,
+      });
+    });
+
+    // Always bind exclusively to loopback on the remote daemon.
+    server.listen(remotePort, "127.0.0.1");
+  }
+
+  private handleReverseUnlisten(boundPort: number): void {
+    const server = this.reverseListeners.get(boundPort);
+    if (!server) return;
+    this.reverseListeners.delete(boundPort);
+    try {
+      server.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  private handleReverseIncomingConnection(boundPort: number, socket: Socket): void {
+    if (this.closed || this.streams.size >= this.maxConcurrentStreams) {
+      socket.destroy();
+      return;
+    }
+
+    socket.pause();
+    socket.setNoDelay(true);
+
+    const streamId = this.allocateServerStreamId();
+    const stream: TunnelStreamState = {
+      streamId,
+      origin: "server",
+      state: "connecting",
+      socket,
+      connectTimer: null,
+      sendWindowBytes: this.initialStreamWindowBytes,
+      recvWindowBytes: this.initialStreamWindowBytes,
+      uncreditedRecvBytes: 0,
+      pendingDrainBytes: 0,
+      pendingOutboundChunks: [],
+      pendingOutboundHead: 0,
+      pendingOutboundBytes: 0,
+      remoteEnded: false,
+      remoteHalfCloseSent: false,
+      clientHalfClosed: false,
+      tcpPaused: true,
+    };
+    this.streams.set(streamId, stream);
+
+    const onEarlyClose = () => {
+      if (stream.state !== "connecting") return;
+      this.cleanupStream(stream);
+      this.sendFrame({
+        type: "close",
+        streamId,
+        reason: NetworkTunnelCloseReason.RemoteClosed,
+      });
+    };
+    const onEarlyError = (err: Error) => {
+      if (stream.state !== "connecting") return;
+      const reason = mapErrnoToCloseReason(err);
+      this.cleanupStream(stream);
+      this.sendFrame({
+        type: "close",
+        streamId,
+        reason,
+        message: err.message,
+      });
+    };
+    socket.once("close", onEarlyClose);
+    socket.once("error", onEarlyError);
+
+    stream.connectTimer = setTimeout(() => {
+      if (stream.state !== "connecting") return;
+      this.cleanupStream(stream);
+      this.sendFrame({
+        type: "close",
+        streamId,
+        reason: NetworkTunnelCloseReason.Timeout,
+        message: `Reverse stream open timed out after ${this.connectTimeoutMs}ms`,
+      });
+    }, this.connectTimeoutMs);
+    stream.connectTimer.unref?.();
+
+    if (!this.sendFrame({ type: "open", streamId, host: "127.0.0.1", port: boundPort })) {
+      this.cleanupStream(stream);
+    }
+  }
+
+  private handleClientOpened(streamId: number, initialWindowBytes: number): void {
+    const stream = this.streams.get(streamId);
+    if (!stream || stream.origin !== "server" || stream.state !== "connecting" || !stream.socket) {
+      this.close(1002, "Unexpected Opened frame from client");
+      return;
+    }
+
+    if (stream.connectTimer) {
+      clearTimeout(stream.connectTimer);
+      stream.connectTimer = null;
+    }
+
+    const socket = stream.socket;
+    socket.removeAllListeners("close");
+    socket.removeAllListeners("error");
+
+    stream.state = "open";
+    stream.sendWindowBytes = Math.min(initialWindowBytes, MAX_WINDOW_BYTES);
+    this.attachTcpSocketHandlers(stream, socket);
+    this.resumeStreamSocketIfReady(stream);
   }
 
   private isStreamInactive(stream: TunnelStreamState): boolean {
@@ -824,6 +1078,10 @@ export class TunnelSession {
   private cleanupStream(stream: TunnelStreamState): void {
     if (stream.state === "closed") return;
     stream.state = "closed";
+    if (stream.connectTimer) {
+      clearTimeout(stream.connectTimer);
+      stream.connectTimer = null;
+    }
     this.streams.delete(stream.streamId);
     stream.pendingOutboundChunks.length = 0;
     stream.pendingOutboundHead = 0;
@@ -852,6 +1110,14 @@ export class TunnelSession {
       clearInterval(this.idleTimer);
       this.idleTimer = null;
     }
+    for (const server of this.reverseListeners.values()) {
+      try {
+        server.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.reverseListeners.clear();
     for (const stream of Array.from(this.streams.values())) {
       this.cleanupStream(stream);
     }
