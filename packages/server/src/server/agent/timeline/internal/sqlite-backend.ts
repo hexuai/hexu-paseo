@@ -722,6 +722,26 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     });
   }
 
+  markTurnPromptsRejected(scope: TimelineScope, turnId: string): number {
+    return this.database.write((sql) => {
+      const { id, active_segment_start_seq } = requireScope(sql, scope);
+      if (active_segment_start_seq <= 0) return 0;
+      const records = sql.all<RowRecord>(
+        "SELECT seq_start, item_type, row FROM timeline_rows WHERE scope_id = ? AND seq_start > ? AND item_type = 'user_message'",
+        id,
+        active_segment_start_seq,
+      );
+      let updated = 0;
+      for (const record of records) {
+        const row = parseRow(record);
+        if (row.turnId !== turnId || row.rejected || row.providerMessageId !== undefined) continue;
+        saveRow(sql, id, { ...row, rejected: true });
+        updated += 1;
+      }
+      return updated;
+    });
+  }
+
   stampTurnMetrics(
     scope: TimelineScope,
     metrics: AgentMetric[],

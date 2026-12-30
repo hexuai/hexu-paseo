@@ -1385,12 +1385,14 @@ describe("skills controller", () => {
         await chmod(geminiHome, 0o755);
       }
 
-      // With ~/.gemini unreadable (0000), uninstall still removes every skill from healthy targets.
+      // With ~/.gemini unreadable (0000), transactional uninstall fails closed and rolls back
+      // rather than leaving healthy targets half-uninstalled.
       await chmod(geminiHome, 0o000);
       try {
         await expect(harness.controller.uninstall()).rejects.toThrow();
-        expect(await installedSkills(harness.targets.agentsDir)).toEqual([]);
-        expect(await installedSkills(harness.targets.claudeDir)).toEqual([]);
+        expect(await installedSkills(harness.targets.agentsDir)).toEqual(BUNDLED_SKILLS);
+        expect(await installedSkills(harness.targets.claudeDir)).toEqual(BUNDLED_SKILLS);
+        expect(await backupArtifacts(harness.targets)).toEqual([[], [], [], []]);
       } finally {
         await chmod(geminiHome, 0o755);
       }
@@ -1498,5 +1500,105 @@ describe("skills controller", () => {
       "keep this",
       "keep this",
     ]);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "M4: rolls back uninstall on partial removal failure so restart does not reinstall from drift",
+    async () => {
+      await harness.controller.install();
+      await writeUserFile(harness.targets, "paseo", "notes/mine.md", "user-note");
+
+      // Block removal in claudeDir (second root) while agentsDir (first root) is writable.
+      await chmod(harness.targets.claudeDir, 0o555);
+      try {
+        await expect(harness.controller.uninstall()).rejects.toThrow();
+      } finally {
+        await chmod(harness.targets.claudeDir, 0o755);
+      }
+
+      // First root must be restored intact with user files, and no backup artifacts left behind.
+      expect(await installedSkills(harness.targets.agentsDir)).toEqual(BUNDLED_SKILLS);
+      expect(await installedSkills(harness.targets.claudeDir)).toEqual(BUNDLED_SKILLS);
+      expect(
+        await readFile(path.join(harness.targets.agentsDir, "paseo", "notes/mine.md"), "utf8"),
+      ).toBe("user-note");
+      expect(await backupArtifacts(harness.targets)).toEqual([[], [], [], []]);
+
+      // Simulated daemon restart autoUpdate sees up-to-date (no drift, no reinstall).
+      const restartStatus = await harness.controller.autoUpdate();
+      expect(restartStatus.state).toBe("up-to-date");
+      expect(restartStatus.ops).toEqual([]);
+    },
+  );
+
+  it("M4: recovers interrupted uninstall transactions by phase (converging restores, committing finishes discard)", async () => {
+    await harness.controller.install();
+    await writeUserFile(harness.targets, "paseo", "notes/keep.md", "kept");
+
+    // 1. Simulate a crash mid-uninstall (phase: converging, selection unchanged).
+    const convergingTx = await beginSkillsTransaction(
+      harness.targets,
+      { mode: "all" },
+      { mode: "all" },
+      BUNDLED_SKILLS.map((name) => ({ kind: "delete" as const, name })),
+      { operation: "uninstall" },
+    );
+    expect(
+      (await installedSkills(harness.targets.agentsDir)).filter((name) => !name.startsWith(".")),
+    ).toEqual([]);
+    expect(
+      (await installedSkills(harness.targets.claudeDir)).filter((name) => !name.startsWith(".")),
+    ).toEqual([]);
+    void convergingTx;
+
+    const afterConvergingCrash = await harness.controller.autoUpdate();
+    expect(afterConvergingCrash.state).toBe("up-to-date");
+    expect(await installedSkills(harness.targets.agentsDir)).toEqual(BUNDLED_SKILLS);
+    expect(
+      await readFile(path.join(harness.targets.agentsDir, "paseo", "notes/keep.md"), "utf8"),
+    ).toBe("kept");
+    expect(await backupArtifacts(harness.targets)).toEqual([[], [], [], []]);
+
+    // 2. Simulate a crash after uninstall committed (phase: committing) before staging cleanup.
+    const txDir = path.join(
+      path.dirname(harness.targets.agentsDir),
+      ".paseo-skills-transaction-committed-uninstall",
+    );
+    await mkdir(txDir, { recursive: true });
+    const stageDir = path.join(harness.targets.agentsDir, path.basename(txDir));
+    await mkdir(stageDir, { recursive: true });
+    for (const name of BUNDLED_SKILLS) {
+      await rm(path.join(harness.targets.claudeDir, name), { recursive: true, force: true });
+      await rm(path.join(harness.targets.antigravityDir, name), { recursive: true, force: true });
+      await rm(path.join(harness.targets.codexDir, name), { recursive: true, force: true });
+      await rm(path.join(harness.targets.agentsDir, name), { recursive: true, force: true });
+      await mkdir(path.join(stageDir, name), { recursive: true });
+      await writeFile(path.join(stageDir, name, "SKILL.md"), "staged");
+    }
+    await writeFile(
+      path.join(txDir, "transaction.json"),
+      `${JSON.stringify(
+        {
+          owner: "paseo-skills-transaction",
+          version: 1,
+          operation: "uninstall",
+          phase: "committing",
+          previousSelection: { mode: "all" },
+          nextSelection: { mode: "all" },
+          entries: BUNDLED_SKILLS.map((name) => ({
+            livePath: path.join(harness.targets.agentsDir, name),
+            kind: "delete",
+            backupPath: path.join(stageDir, name),
+          })),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+
+    const afterCommittingCrash = await harness.controller.autoUpdate();
+    expect(afterCommittingCrash.state).toBe("not-installed");
+    expect(await installedEverywhere(harness.targets)).toEqual([[], [], [], []]);
+    expect(await backupArtifacts(harness.targets)).toEqual([[], [], [], []]);
   });
 });

@@ -1165,14 +1165,13 @@ describe("archiveByScope", () => {
       return originalArchiveWorkspaceRecord(workspaceId);
     };
 
-    const result = await archiveByScope(deps, {
-      scope: { kind: "worktree", targetPath: worktree.worktreePath },
-      requestId: "req-partial-failure",
-    });
+    await expect(
+      archiveByScope(deps, {
+        scope: { kind: "worktree", targetPath: worktree.worktreePath },
+        requestId: "req-partial-failure",
+      }),
+    ).rejects.toThrow("intentional teardown failure");
 
-    expect(result.archivedWorkspaceIds).toEqual([workspaceB]);
-    expect(result.archivedWorkspaceIds).not.toContain(workspaceA);
-    expect(result.removedDirectory).toBe(false);
     expect(existsSync(worktree.worktreePath)).toBe(true);
   });
 
@@ -1898,4 +1897,78 @@ test("removes only the empty managed directory, never the enclosing Paseo worktr
     "enclosing-worktree",
   );
   expect(await listPaseoWorktrees({ cwd: repoDir, paseoHome: outerHome })).toHaveLength(1);
+});
+
+test("H13: refuses before record write and preserves directory when agent archive or terminal stop fails", async () => {
+  const { tempDir, repoDir } = createGitRepo();
+  const paseoHome = path.join(tempDir, ".paseo");
+  const worktree = await createPaseoOwnedWorktree(repoDir, paseoHome, "h13-agent-fail");
+  const workspaceId = "ws-h13-agent-fail";
+  const agentId = "agent-h13-live";
+
+  const deps = createArchiveDeps({
+    paseoHome,
+    activeWorkspaces: [{ workspaceId, cwd: worktree.worktreePath, kind: "worktree" }],
+  });
+  deps.agentManager = {
+    listAgents: vi.fn(() => [{ id: agentId, workspaceId } as never]),
+    getAgent: vi.fn((id: string) =>
+      id === agentId ? ({ id: agentId, workspaceId } as never) : null,
+    ),
+    archiveAgent: vi.fn(async () => {
+      throw new Error("agent close refused");
+    }),
+    archiveSnapshot: vi.fn(async () => ({}) as never),
+  };
+  const archiveRecordSpy = vi.fn(deps.archiveWorkspaceRecord);
+  deps.archiveWorkspaceRecord = archiveRecordSpy;
+
+  await expect(
+    archiveByScope(deps, {
+      scope: { kind: "workspace", workspaceId },
+      force: true,
+      requestId: "req-h13-agent-fail",
+    }),
+  ).rejects.toThrow("agent close refused");
+
+  expect(archiveRecordSpy).not.toHaveBeenCalled();
+  expect(existsSync(worktree.worktreePath)).toBe(true);
+
+  // Terminal kill failure must also refuse before record write and keep the directory.
+  deps.agentManager = {
+    listAgents: vi.fn(() => []),
+    getAgent: vi.fn(() => null),
+    archiveAgent: vi.fn(async () => ({ archivedAt: new Date().toISOString() })),
+    archiveSnapshot: vi.fn(async () => ({}) as never),
+  };
+  deps.killTerminalsForWorkspace = vi.fn(async () => {
+    throw new Error("terminal refused SIGKILL");
+  });
+
+  await expect(
+    archiveByScope(deps, {
+      scope: { kind: "workspace", workspaceId },
+      force: true,
+      requestId: "req-h13-term-fail",
+    }),
+  ).rejects.toThrow("terminal refused SIGKILL");
+
+  expect(archiveRecordSpy).not.toHaveBeenCalled();
+  expect(existsSync(worktree.worktreePath)).toBe(true);
+
+  // Record archive failure must reject and keep the directory.
+  deps.killTerminalsForWorkspace = vi.fn(async () => {});
+  deps.archiveWorkspaceRecord = vi.fn(async () => {
+    throw new Error("sqlite busy");
+  });
+
+  await expect(
+    archiveByScope(deps, {
+      scope: { kind: "workspace", workspaceId },
+      force: true,
+      requestId: "req-h13-record-fail",
+    }),
+  ).rejects.toThrow("sqlite busy");
+
+  expect(existsSync(worktree.worktreePath)).toBe(true);
 });

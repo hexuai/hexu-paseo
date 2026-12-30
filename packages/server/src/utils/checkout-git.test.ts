@@ -4558,6 +4558,150 @@ const x = 1;
     );
   });
 
+  it("H17: cleans up squash merge conflict and failing pre-commit hook in both single-checkout and worktree layouts", async () => {
+    const installFailingPreCommitHook = (gitCommonDir: string) => {
+      const hooksDir = join(gitCommonDir, "hooks");
+      mkdirSync(hooksDir, { recursive: true });
+      const hookPath = join(hooksDir, "pre-commit");
+      writeFileSync(hookPath, "#!/bin/sh\necho 'pre-commit rejected' >&2\nexit 1\n", {
+        mode: 0o755,
+      });
+      return hookPath;
+    };
+
+    // Layout 1: single checkout (conflict + failing pre-commit hook + pre-existing staged changes).
+    writeFileSync(join(repoDir, "shared.txt"), "base\n");
+    execFileSync("git", ["add", "shared.txt"], { cwd: repoDir });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "add shared"], {
+      cwd: repoDir,
+    });
+
+    checkoutNewBranch(repoDir, "feature-conflict");
+    writeFileSync(join(repoDir, "shared.txt"), "feature change\n");
+    execFileSync("git", ["add", "shared.txt"], { cwd: repoDir });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "feature edit"], {
+      cwd: repoDir,
+    });
+
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+    writeFileSync(join(repoDir, "shared.txt"), "main change\n");
+    execFileSync("git", ["add", "shared.txt"], { cwd: repoDir });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "main edit"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["checkout", "feature-conflict"], { cwd: repoDir });
+
+    await expect(mergeToBase(repoDir, { baseRef: "main", mode: "squash" })).rejects.toBeInstanceOf(
+      MergeConflictError,
+    );
+    expect(
+      execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      }).trim(),
+    ).toBe("feature-conflict");
+    expect(
+      execFileSync("git", ["status", "--porcelain"], { cwd: repoDir, encoding: "utf8" }).trim(),
+    ).toBe("");
+    expect(existsSync(join(repoDir, ".git", "SQUASH_MSG"))).toBe(false);
+
+    // Single checkout: failing pre-commit hook must unstage the squash and return to feature branch.
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+    checkoutNewBranch(repoDir, "feature-hook");
+    writeFileSync(join(repoDir, "hook-file.txt"), "from feature\n");
+    execFileSync("git", ["add", "hook-file.txt"], { cwd: repoDir });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "hook file"], {
+      cwd: repoDir,
+    });
+
+    const hookPath = installFailingPreCommitHook(join(repoDir, ".git"));
+    try {
+      await expect(mergeToBase(repoDir, { baseRef: "main", mode: "squash" })).rejects.toThrow(
+        /pre-commit rejected/i,
+      );
+      expect(
+        execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+          cwd: repoDir,
+          encoding: "utf8",
+        }).trim(),
+      ).toBe("feature-hook");
+      expect(
+        execFileSync("git", ["status", "--porcelain"], { cwd: repoDir, encoding: "utf8" }).trim(),
+      ).toBe("");
+      expect(existsSync(join(repoDir, ".git", "SQUASH_MSG"))).toBe(false);
+    } finally {
+      rmSync(hookPath, { force: true });
+    }
+
+    // Layout 2: separate base worktree (repoDir stays on main, feature lives in worktree).
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+    const conflictWt = await createLegacyWorktreeForTest({
+      branchName: "wt-conflict",
+      cwd: repoDir,
+      baseBranch: "main",
+      worktreeSlug: "wt-conflict",
+      paseoHome,
+    });
+    writeFileSync(join(conflictWt.worktreePath, "shared.txt"), "wt conflict\n");
+    execFileSync("git", ["add", "shared.txt"], { cwd: conflictWt.worktreePath });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "wt conflict"], {
+      cwd: conflictWt.worktreePath,
+    });
+    writeFileSync(join(repoDir, "shared.txt"), "main diverged\n");
+    execFileSync("git", ["add", "shared.txt"], { cwd: repoDir });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "main diverged"], {
+      cwd: repoDir,
+    });
+
+    await expect(
+      mergeToBase(conflictWt.worktreePath, { baseRef: "main", mode: "squash" }, { paseoHome }),
+    ).rejects.toBeInstanceOf(MergeConflictError);
+    expect(
+      execFileSync("git", ["status", "--porcelain"], { cwd: repoDir, encoding: "utf8" }).trim(),
+    ).toBe("");
+    expect(existsSync(join(repoDir, ".git", "SQUASH_MSG"))).toBe(false);
+
+    // Separate base worktree: failing pre-commit hook leaves base worktree clean.
+    const hookWt = await createLegacyWorktreeForTest({
+      branchName: "wt-hook",
+      cwd: repoDir,
+      baseBranch: "main",
+      worktreeSlug: "wt-hook",
+      paseoHome,
+    });
+    writeFileSync(join(hookWt.worktreePath, "wt-clean.txt"), "wt clean\n");
+    execFileSync("git", ["add", "wt-clean.txt"], { cwd: hookWt.worktreePath });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "wt clean"], {
+      cwd: hookWt.worktreePath,
+    });
+
+    const wtHookPath = installFailingPreCommitHook(join(repoDir, ".git"));
+    try {
+      await expect(
+        mergeToBase(hookWt.worktreePath, { baseRef: "main", mode: "squash" }, { paseoHome }),
+      ).rejects.toThrow(/pre-commit rejected/i);
+      expect(
+        execFileSync("git", ["status", "--porcelain"], { cwd: repoDir, encoding: "utf8" }).trim(),
+      ).toBe("");
+      expect(existsSync(join(repoDir, ".git", "SQUASH_MSG"))).toBe(false);
+    } finally {
+      rmSync(wtHookPath, { force: true });
+    }
+
+    // Pre-existing staged file in base worktree must be refused and preserved untouched.
+    writeFileSync(join(repoDir, "staged-unrelated.txt"), "keep staged\n");
+    execFileSync("git", ["add", "staged-unrelated.txt"], { cwd: repoDir });
+    await expect(
+      mergeToBase(hookWt.worktreePath, { baseRef: "main", mode: "squash" }, { paseoHome }),
+    ).rejects.toThrow(/staged changes/i);
+    expect(
+      execFileSync("git", ["diff", "--cached", "--name-only"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      }).trim(),
+    ).toBe("staged-unrelated.txt");
+  });
+
   it("uses stored baseRefName for Paseo worktrees (no heuristics)", async () => {
     // Create a non-default base branch with a unique commit.
     checkoutNewBranch(repoDir, "develop");

@@ -5182,12 +5182,26 @@ export class DaemonClientCore {
     return status.agent;
   }
 
-  async refreshAgent(agentId: string, requestId?: string): Promise<AgentRefreshedStatusPayload> {
-    const resolvedRequestId = this.createRequestId(requestId);
+  async refreshAgent(
+    agentId: string,
+    requestIdOrOptions?: string | { requestId?: string; onlyIfIdle?: boolean },
+  ): Promise<AgentRefreshedStatusPayload> {
+    const options =
+      typeof requestIdOrOptions === "string"
+        ? { requestId: requestIdOrOptions }
+        : (requestIdOrOptions ?? {});
+    if (options.onlyIfIdle === true && this.hostFeatures()?.reloadAgentOnlyIfIdle !== true) {
+      throw new HostFeatureUnsupportedError(
+        "reloadAgentOnlyIfIdle",
+        "Update the Paseo host to reload an agent only when idle.",
+      );
+    }
+    const resolvedRequestId = this.createRequestId(options.requestId);
     const message = this.codec.parseInbound({
       type: "refresh_agent_request",
       agentId,
       requestId: resolvedRequestId,
+      ...(options.onlyIfIdle !== undefined ? { onlyIfIdle: options.onlyIfIdle } : {}),
     });
     return this.sendRequest({
       requestId: resolvedRequestId,

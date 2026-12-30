@@ -37,8 +37,10 @@ export interface SkillsTransaction {
 interface TransactionManifest {
   owner: typeof MANIFEST_OWNER;
   version: 1;
-  /** `capturing` means convergence never started, so there is nothing to undo. */
-  phase: "capturing" | "converging";
+  /** `save` converges to `nextSelection`; `uninstall` removes all managed skills while keeping selection. */
+  operation?: "save" | "uninstall";
+  /** `capturing` means convergence never started; `committing` means live changes are final. */
+  phase: "capturing" | "converging" | "committing";
   previousSelection: SkillSelection;
   nextSelection: SkillSelection;
   entries: CapturedDirectory[];
@@ -88,7 +90,20 @@ async function readManifest(transactionDir: string): Promise<TransactionManifest
   if (typeof parsed !== "object" || parsed === null) return null;
   const manifest = parsed as Partial<TransactionManifest>;
   if (manifest.owner !== MANIFEST_OWNER || manifest.version !== 1) return null;
-  if (manifest.phase !== "capturing" && manifest.phase !== "converging") return null;
+  if (
+    manifest.operation !== undefined &&
+    manifest.operation !== "save" &&
+    manifest.operation !== "uninstall"
+  ) {
+    return null;
+  }
+  if (
+    manifest.phase !== "capturing" &&
+    manifest.phase !== "converging" &&
+    manifest.phase !== "committing"
+  ) {
+    return null;
+  }
   if (!isSkillSelection(manifest.previousSelection) || !isSkillSelection(manifest.nextSelection)) {
     return null;
   }
@@ -104,6 +119,7 @@ async function readManifest(transactionDir: string): Promise<TransactionManifest
   return {
     owner: MANIFEST_OWNER,
     version: 1,
+    ...(manifest.operation ? { operation: manifest.operation } : {}),
     phase: manifest.phase,
     previousSelection: manifest.previousSelection,
     nextSelection: manifest.nextSelection,
@@ -481,6 +497,15 @@ export async function recoverInterruptedSkillTransactions(
       const manifest = await readManifest(transactionDir);
       if (!manifest) continue;
       if (!(await validateEntries(targets, transactionDir, manifest.entries))) continue;
+      if (manifest.phase === "committing") {
+        await discardTransaction(transactionDir, manifest.entries);
+        continue;
+      }
+      if (manifest.operation === "uninstall") {
+        await restore(targets, transactionDir, manifest);
+        await discardTransaction(transactionDir, manifest.entries);
+        continue;
+      }
       if (selectionsEqual(committedSelection, manifest.nextSelection)) {
         await discardTransaction(transactionDir, manifest.entries);
         continue;
@@ -506,7 +531,9 @@ export async function beginSkillsTransaction(
   previousSelection: SkillSelection,
   nextSelection: SkillSelection,
   ops: readonly SkillOp[],
+  options?: { operation?: "save" | "uninstall" },
 ): Promise<SkillsTransaction> {
+  const operation = options?.operation;
   const roots = skillRoots(targets);
   const seenRoots = new Set<string>();
   const uniqueRoots: Array<{ root: string; rootIndex: number }> = [];
@@ -521,26 +548,36 @@ export async function beginSkillsTransaction(
   const transactionDir = path.join(path.dirname(roots[0]!), `${TRANSACTION_PREFIX}${randomUUID()}`);
   const entries: CapturedDirectory[] = [];
 
+  const buildManifest = (
+    phase: TransactionManifest["phase"],
+    captured: CapturedDirectory[],
+  ): TransactionManifest => ({
+    owner: MANIFEST_OWNER,
+    version: 1,
+    ...(operation ? { operation } : {}),
+    phase,
+    previousSelection,
+    nextSelection,
+    entries: captured,
+  });
+
   async function discard(): Promise<void> {
     await discardTransaction(transactionDir, entries);
   }
 
   await mkdir(transactionDir, { recursive: true });
-  await writeManifest(transactionDir, {
-    owner: MANIFEST_OWNER,
-    version: 1,
-    phase: "capturing",
-    previousSelection,
-    nextSelection,
-    entries: [],
-  });
+  await writeManifest(transactionDir, buildManifest("capturing", []));
 
   try {
     for (const { root, rootIndex } of uniqueRoots) {
       for (const op of ops) {
         const name = op.name;
         const livePath = path.join(root, name);
-        const liveInfo = await lstat(livePath).catch(() => null);
+        const liveInfo = await lstat(livePath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+          if (operation === "uninstall") throw error;
+          return null;
+        });
         if (liveInfo === null) {
           entries.push({ livePath, kind: op.kind, backupPath: null });
           continue;
@@ -563,14 +600,7 @@ export async function beginSkillsTransaction(
         entries.push({ livePath, kind: op.kind, backupPath });
       }
     }
-    await writeManifest(transactionDir, {
-      owner: MANIFEST_OWNER,
-      version: 1,
-      phase: "converging",
-      previousSelection,
-      nextSelection,
-      entries,
-    });
+    await writeManifest(transactionDir, buildManifest("converging", entries));
   } catch (error) {
     // Nothing has been converged yet, so failing to stage means failing the save
     // before it touches anything.
@@ -592,29 +622,28 @@ export async function beginSkillsTransaction(
       await rename(entry.livePath, backup);
     }
   } catch (error) {
-    await restore(targets, transactionDir, {
-      owner: MANIFEST_OWNER,
-      version: 1,
-      phase: "converging",
-      previousSelection,
-      nextSelection,
-      entries,
-    });
+    await restore(targets, transactionDir, buildManifest("converging", entries));
     await discard();
     throw error;
   }
 
   return {
-    commit: discard,
+    async commit(): Promise<void> {
+      if (operation === "uninstall") {
+        // Persist commit intent before dropping staged copies so a crash during cleanup
+        // finishes discarding instead of rolling back a completed uninstall.
+        await writeManifest(transactionDir, buildManifest("committing", entries));
+        try {
+          await discard();
+        } catch {
+          // Staged backup cleanup is deferred to recovery on the next serialized operation.
+        }
+        return;
+      }
+      await discard();
+    },
     async rollback(): Promise<void> {
-      await restore(targets, transactionDir, {
-        owner: MANIFEST_OWNER,
-        version: 1,
-        phase: "converging",
-        previousSelection,
-        nextSelection,
-        entries,
-      });
+      await restore(targets, transactionDir, buildManifest("converging", entries));
       await discard();
     },
   };

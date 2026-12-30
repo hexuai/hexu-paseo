@@ -1277,15 +1277,26 @@ export class MergeConflictError extends CheckoutConflictError {
   readonly baseRef: string;
   readonly currentBranch: string;
   readonly conflictFiles: string[];
+  readonly cleanupError?: unknown;
 
-  constructor(options: MergeConflictErrorOptions) {
-    super(`Merge conflict while merging ${options.currentBranch} into ${options.baseRef}`, {
-      cause: options.cause,
-    });
+  constructor(options: MergeConflictErrorOptions & { cleanupError?: unknown }) {
+    const cleanupDetail =
+      options.cleanupError !== undefined
+        ? `; failed to clean up checkout: ${options.cleanupError instanceof Error ? options.cleanupError.message : String(options.cleanupError)}`
+        : "";
+    super(
+      `Merge conflict while merging ${options.currentBranch} into ${options.baseRef}${cleanupDetail}`,
+      {
+        cause: options.cause,
+      },
+    );
     this.name = "MergeConflictError";
     this.baseRef = options.baseRef;
     this.currentBranch = options.currentBranch;
     this.conflictFiles = options.conflictFiles;
+    if (options.cleanupError !== undefined) {
+      this.cleanupError = options.cleanupError;
+    }
   }
 }
 
@@ -5762,17 +5773,10 @@ async function discardChangesUnqueued(
   }
 }
 
-interface DetectMergeToBaseConflictInput {
-  operationCwd: string;
-  error: unknown;
-  baseRef: string;
-  currentBranch: string;
-}
-
-async function detectAndThrowMergeToBaseConflict(
-  input: DetectMergeToBaseConflictInput,
-): Promise<void> {
-  const { operationCwd, error, baseRef, currentBranch } = input;
+async function detectMergeToBaseConflictInfo(
+  operationCwd: string,
+  error: unknown,
+): Promise<{ conflictDetected: boolean; conflicts: string[] }> {
   const errorDetails =
     error instanceof Error
       ? `${error.message}\n${getErrorStderr(error)}\n${getErrorStdout(error)}`
@@ -5790,37 +5794,133 @@ async function detectAndThrowMergeToBaseConflict(
       .filter((line) => /^(UU|AA|DD|AU|UA|UD|DU)\s/.test(line))
       .map((line) => line.slice(3).trim());
     const conflicts = [
-      ...unmergedOutput.stdout
-        .split("\n")
-        .map((line) => line.trim())
-        .filter(Boolean),
-      ...lsFilesOutput.stdout
-        .split("\n")
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => line.split("\t").at(-1) ?? ""),
-      ...statusConflicts,
-    ].filter(Boolean);
+      ...new Set(
+        [
+          ...unmergedOutput.stdout
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean),
+          ...lsFilesOutput.stdout
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .map((line) => line.split("\t").at(-1) ?? ""),
+          ...statusConflicts,
+        ].filter(Boolean),
+      ),
+    ];
     const conflictDetected =
       conflicts.length > 0 || /CONFLICT|Automatic merge failed/i.test(errorDetails);
+    return { conflictDetected, conflicts };
+  } catch {
+    return {
+      conflictDetected: /CONFLICT|Automatic merge failed/i.test(errorDetails),
+      conflicts: [],
+    };
+  }
+}
+
+async function cleanupFailedSquashMerge(operationCwd: string): Promise<void> {
+  await runGitCommand(["reset", "--merge"], { cwd: operationCwd, timeout: 120_000 });
+  try {
+    const squashMsg = await runGitCommand(["rev-parse", "--git-path", "SQUASH_MSG"], {
+      cwd: operationCwd,
+      timeout: 30_000,
+    });
+    const squashMsgPath = squashMsg.stdout.trim();
+    if (squashMsgPath) {
+      await rm(resolve(operationCwd, squashMsgPath), { force: true });
+    }
+  } catch {
+    // SQUASH_MSG removal is best-effort once `git reset --merge` restored the index and worktree.
+  }
+}
+
+async function assertCleanIndexForSquashMerge(
+  operationCwd: string,
+  deadline: UserOperationDeadline,
+): Promise<void> {
+  const staged = await runGitCommand(["diff", "--cached", "--name-only"], {
+    cwd: operationCwd,
+    ...deadline.nextCommand(),
+  });
+  const stagedFiles = staged.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (stagedFiles.length > 0) {
+    const preview = stagedFiles.slice(0, 3).join(", ");
+    const suffix = stagedFiles.length > 3 ? ", ..." : "";
+    throw new Error(
+      `Cannot squash merge while base checkout has staged changes (${preview}${suffix})`,
+    );
+  }
+}
+
+async function detectAndThrowMergeToBaseConflict(options: {
+  operationCwd: string;
+  error: unknown;
+  baseRef: string;
+  currentBranch: string;
+  mode: "merge" | "squash";
+  squashTouched: boolean;
+}): Promise<void> {
+  const { operationCwd, error, baseRef, currentBranch, mode, squashTouched } = options;
+  const { conflictDetected, conflicts } = await detectMergeToBaseConflictInfo(operationCwd, error);
+
+  if (mode === "squash") {
+    if (!squashTouched) {
+      return;
+    }
+    let cleanupError: unknown;
+    try {
+      await cleanupFailedSquashMerge(operationCwd);
+    } catch (resetError) {
+      cleanupError = resetError;
+    }
     if (conflictDetected) {
-      try {
-        await runGitCommand(["merge", "--abort"], { cwd: operationCwd, timeout: 120_000 });
-      } catch {
-        // ignore
-      }
       throw new MergeConflictError({
         baseRef,
         currentBranch,
-        conflictFiles: conflicts.length > 0 ? conflicts : [],
+        conflictFiles: conflicts,
         cause: error,
+        ...(cleanupError !== undefined ? { cleanupError } : {}),
       });
     }
-  } catch (innerError) {
-    if (innerError instanceof MergeConflictError) {
-      throw innerError;
+    if (cleanupError !== undefined) {
+      const primaryMessage = error instanceof Error ? error.message : String(error);
+      const cleanupMessage =
+        cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+      const wrapped = new Error(
+        `${primaryMessage}; failed to clean up checkout: ${cleanupMessage}`,
+        {
+          cause: error,
+        },
+      );
+      Object.assign(wrapped, { cleanupError });
+      throw wrapped;
     }
-    // ignore detection failures
+    return;
+  }
+
+  if (conflictDetected) {
+    let cleanupError: unknown;
+    try {
+      await runGitCommand(["merge", "--abort"], { cwd: operationCwd, timeout: 120_000 });
+    } catch (abortError) {
+      try {
+        await runGitCommand(["reset", "--merge"], { cwd: operationCwd, timeout: 120_000 });
+      } catch (resetError) {
+        cleanupError = resetError ?? abortError;
+      }
+    }
+    throw new MergeConflictError({
+      baseRef,
+      currentBranch,
+      conflictFiles: conflicts,
+      cause: error,
+      ...(cleanupError !== undefined ? { cleanupError } : {}),
+    });
   }
 }
 
@@ -5830,6 +5930,106 @@ export function mergeToBase(
   context?: CheckoutContext,
 ): Promise<string> {
   return runUserOperation(cwd, (deadline) => mergeToBaseUnqueued(cwd, options, deadline, context));
+}
+
+async function restoreOriginalBranchAfterMerge(options: {
+  operationCwd: string;
+  originalBranch: string;
+  operationError: unknown;
+}): Promise<unknown> {
+  const { operationCwd, originalBranch, operationError } = options;
+  try {
+    await runGitCommand(["checkout", originalBranch], {
+      cwd: operationCwd,
+      timeout: 120_000,
+    });
+    return operationError;
+  } catch (restoreError) {
+    if (operationError === undefined) {
+      return restoreError;
+    }
+    const primaryMessage =
+      operationError instanceof Error ? operationError.message : String(operationError);
+    if (primaryMessage.includes("failed to clean up checkout")) {
+      return operationError;
+    }
+    if (operationError instanceof MergeConflictError) {
+      return new MergeConflictError({
+        baseRef: operationError.baseRef,
+        currentBranch: operationError.currentBranch,
+        conflictFiles: operationError.conflictFiles,
+        cause: operationError.cause,
+        cleanupError: restoreError,
+      });
+    }
+    const restoreMessage =
+      restoreError instanceof Error ? restoreError.message : String(restoreError);
+    return new Error(`${primaryMessage}; failed to restore branch: ${restoreMessage}`, {
+      cause: operationError,
+    });
+  }
+}
+
+async function runMergeToBaseOperation(options: {
+  operationCwd: string;
+  normalizedBaseRef: string;
+  currentBranch: string;
+  sourceRef: string;
+  mode: "merge" | "squash";
+  commitMessage?: string;
+  deadline: UserOperationDeadline;
+}): Promise<{ checkedOutBase: boolean; operationError: unknown }> {
+  const {
+    operationCwd,
+    normalizedBaseRef,
+    currentBranch,
+    sourceRef,
+    mode,
+    commitMessage,
+    deadline,
+  } = options;
+  let checkedOutBase = false;
+  let squashTouched = false;
+  try {
+    if (mode === "squash") {
+      await assertCleanIndexForSquashMerge(operationCwd, deadline);
+    }
+    await runGitCommand(["checkout", normalizedBaseRef], {
+      cwd: operationCwd,
+      ...deadline.nextCommand(),
+    });
+    checkedOutBase = true;
+    if (mode === "squash") {
+      await assertCleanIndexForSquashMerge(operationCwd, deadline);
+      squashTouched = true;
+      await runGitCommand(["merge", "--squash", sourceRef], {
+        cwd: operationCwd,
+        ...deadline.nextCommand(),
+      });
+      const message = commitMessage ?? `Squash merge ${currentBranch} into ${normalizedBaseRef}`;
+      await runGitCommand(["commit", "-m", message], {
+        cwd: operationCwd,
+        ...deadline.nextCommand(),
+      });
+    } else {
+      await runGitCommand(["merge", sourceRef], { cwd: operationCwd, ...deadline.nextCommand() });
+    }
+    return { checkedOutBase, operationError: undefined };
+  } catch (error) {
+    try {
+      await detectAndThrowMergeToBaseConflict({
+        operationCwd,
+        error,
+        baseRef: normalizedBaseRef,
+        currentBranch,
+        mode,
+        squashTouched,
+      });
+      return { checkedOutBase, operationError: error };
+    } catch (translated) {
+      return { checkedOutBase, operationError: translated };
+    }
+  }
 }
 
 async function mergeToBaseUnqueued(
@@ -5862,46 +6062,26 @@ async function mergeToBaseUnqueued(
   const operationCwd = baseWorktree ?? currentWorktreeRoot;
   const isSameCheckout = resolve(operationCwd) === resolve(currentWorktreeRoot);
   const originalBranch = await getCurrentBranch(operationCwd);
-  const sourceRef = `refs/heads/${currentBranch}`;
-  const mode = options.mode ?? "merge";
-  try {
-    await runGitCommand(["checkout", normalizedBaseRef], {
-      cwd: operationCwd,
-      ...deadline.nextCommand(),
-    });
-    if (mode === "squash") {
-      await runGitCommand(["merge", "--squash", sourceRef], {
-        cwd: operationCwd,
-        ...deadline.nextCommand(),
-      });
-      const message =
-        options.commitMessage ?? `Squash merge ${currentBranch} into ${normalizedBaseRef}`;
-      await runGitCommand(["commit", "-m", message], {
-        cwd: operationCwd,
-        ...deadline.nextCommand(),
-      });
-    } else {
-      await runGitCommand(["merge", sourceRef], { cwd: operationCwd, ...deadline.nextCommand() });
-    }
-  } catch (error) {
-    await detectAndThrowMergeToBaseConflict({
+  const { checkedOutBase, operationError: initialError } = await runMergeToBaseOperation({
+    operationCwd,
+    normalizedBaseRef,
+    currentBranch,
+    sourceRef: `refs/heads/${currentBranch}`,
+    mode: options.mode ?? "merge",
+    commitMessage: options.commitMessage,
+    deadline,
+  });
+
+  let operationError = initialError;
+  if (checkedOutBase && isSameCheckout && originalBranch && originalBranch !== normalizedBaseRef) {
+    operationError = await restoreOriginalBranchAfterMerge({
       operationCwd,
-      error,
-      baseRef: normalizedBaseRef,
-      currentBranch,
+      originalBranch,
+      operationError,
     });
-    throw error;
-  } finally {
-    if (isSameCheckout && originalBranch && originalBranch !== normalizedBaseRef) {
-      try {
-        await runGitCommand(["checkout", originalBranch], {
-          cwd: operationCwd,
-          timeout: 120_000,
-        });
-      } catch {
-        // ignore
-      }
-    }
+  }
+  if (operationError !== undefined) {
+    throw operationError;
   }
   return operationCwd;
 }

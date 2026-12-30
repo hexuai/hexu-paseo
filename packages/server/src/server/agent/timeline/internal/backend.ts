@@ -269,6 +269,11 @@ export interface AgentTimelineBackend {
     providerMessageId: string,
     options?: { providerPromptText?: string },
   ): MaybePromise<AgentTimelineRow | null>;
+  /**
+   * Marks post-switch prompt rows for a turn that failed without establishing a provider session
+   * as rejected so a retry still carries the pre-switch handoff transcript.
+   */
+  markTurnPromptsRejected(scope: TimelineScope, turnId: string): MaybePromise<number>;
   /** Records a completed turn's metrics on its footer row. Null when the turn has none. */
   stampTurnMetrics(
     scope: TimelineScope,
