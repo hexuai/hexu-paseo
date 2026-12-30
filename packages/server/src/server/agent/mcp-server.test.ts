@@ -274,6 +274,7 @@ function buildAgentManagerSpies() {
     applyAgentConfig: vi.fn().mockResolvedValue(null),
     setLabels: vi.fn().mockResolvedValue(undefined),
     setTitle: vi.fn().mockResolvedValue(undefined),
+    setMetadata: vi.fn().mockResolvedValue({}),
     updateAgentMetadata: vi.fn().mockResolvedValue(undefined),
     archiveAgent: vi.fn().mockResolvedValue({ archivedAt: new Date().toISOString() }),
     notifyAgentState: vi.fn(),
@@ -10241,6 +10242,109 @@ describe("agent tool shortId prefix resolution (#8556)", () => {
       await expect(activityTool.handler({ agentId: "0000000" })).rejects.toThrow(
         PaseoToolInputError,
       );
+    } finally {
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+
+  it("sets, updates, preserves status, and clears agent progress via set_agent_progress", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-agent-progress-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const client = new HeldTurnAgentClient("codex", false);
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger,
+    });
+    const agentId = "aaaa1111-1111-4222-8333-444444444444";
+
+    try {
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, agentId, {
+        workspaceId: "wks_progress",
+      });
+
+      const server = await createAgentMcpServer({
+        agentManager: manager,
+        agentStorage: storage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        callerAgentId: agentId,
+        logger,
+      });
+
+      const progressTool = registeredTool(server, "set_agent_progress");
+
+      const first = await progressTool.handler({
+        percent: 34.6,
+        status: "  Indexing   workspace files ",
+      });
+      expect(first.structuredContent).toMatchObject({
+        success: true,
+        agentId,
+        progress: {
+          percent: 35,
+          status: "Indexing workspace files",
+        },
+      });
+      expect(manager.getAgent(agentId)?.metadata["paseo.progress"]).toMatchObject({
+        percent: 35,
+        status: "Indexing workspace files",
+      });
+
+      // Omitting status preserves the current label.
+      const second = await progressTool.handler({ percent: 80 });
+      expect(second.structuredContent).toMatchObject({
+        success: true,
+        agentId,
+        progress: {
+          percent: 80,
+          status: "Indexing workspace files",
+        },
+      });
+
+      // Passing status: null clears only the label while updating percent.
+      const third = await progressTool.handler({ percent: 100, status: null });
+      expect(third.structuredContent).toMatchObject({
+        success: true,
+        agentId,
+        progress: { percent: 100 },
+      });
+      expect(
+        (third.structuredContent as { progress: { status?: string } }).progress.status,
+      ).toBeUndefined();
+
+      // Passing percent: null clears the progress metadata key completely.
+      const cleared = await progressTool.handler({ percent: null });
+      expect(cleared.structuredContent).toEqual({
+        success: true,
+        agentId,
+        progress: null,
+      });
+      expect(manager.getAgent(agentId)?.metadata["paseo.progress"]).toBeUndefined();
+
+      // Completed 100% progress clears automatically when a new foreground turn starts,
+      // while in-progress (< 100%) progress carries across turns.
+      await progressTool.handler({ percent: 50, status: "Halfway done" });
+      const inProgressTurn = manager.streamAgent(agentId, "Keep going");
+      const firstTurnEvent = await inProgressTurn.next();
+      expect(firstTurnEvent.value?.type).toBe("turn_started");
+      expect(manager.getAgent(agentId)?.metadata["paseo.progress"]).toMatchObject({
+        percent: 50,
+        status: "Halfway done",
+      });
+      client.sessions[0]!.finishTurn("Still working");
+      for await (const _ of inProgressTurn) {
+        // drain
+      }
+
+      await progressTool.handler({ percent: 100, status: "Finished previous task" });
+      const nextTurn = manager.streamAgent(agentId, "Start something new");
+      const secondTurnEvent = await nextTurn.next();
+      expect(secondTurnEvent.value?.type).toBe("turn_started");
+      expect(manager.getAgent(agentId)?.metadata["paseo.progress"]).toBeUndefined();
+      client.sessions[0]!.finishTurn("Done");
+      for await (const _ of nextTurn) {
+        // drain
+      }
     } finally {
       await removeAgentStateDir(manager, storage, workdir);
     }

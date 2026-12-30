@@ -41,6 +41,10 @@ import {
   type AgentLifecycleStatus,
 } from "@getpaseo/protocol/agent-lifecycle";
 import {
+  AGENT_PROGRESS_METADATA_KEY,
+  parseAgentProgress,
+} from "@getpaseo/protocol/agent-progress";
+import {
   getParentAgentIdFromLabels,
   hasOpenAgentTab,
   isDelegatedAgent,
@@ -6463,6 +6467,12 @@ export class AgentManager {
       this.openActiveTurn(agent, turnId, turnStartedAt, options?.caller);
       agent.attention = { requiresAttention: false };
       agent.lifecycle = "running";
+      const completedProgress = parseAgentProgress(agent.metadata);
+      if (completedProgress && completedProgress.percent >= 100) {
+        agent.metadata = applyRecordPatch<JsonValue>(agent.metadata, {
+          [AGENT_PROGRESS_METADATA_KEY]: null,
+        });
+      }
       this.touchUpdatedAt(agent);
       const submittedPromptReady = this.publishAcceptedForegroundStart({
         agent,
@@ -10566,6 +10576,9 @@ export class AgentManager {
       delivery,
       promptTools: {
         orchestration: receivesCatalog && offersAnyAgentToolInGroup("orchestration", catalog),
+        progress:
+          receivesCatalog &&
+          offersBuiltinTool("set_agent_progress", { scope: "agent", ...catalog }),
         // The browser sentence promises a new tab, so it takes that tool in particular.
         browser:
           receivesCatalog && offersBuiltinTool("browser_new_tab", { scope: "agent", ...catalog }),
@@ -11259,7 +11272,7 @@ interface SessionToolSupport {
   voiceActive: boolean;
   delivery: PaseoToolsDelivery;
   /** Which tool sentences the default system prompt may include for this agent. */
-  promptTools: { orchestration: boolean; browser: boolean };
+  promptTools: { orchestration: boolean; progress: boolean; browser: boolean };
   capabilities: PluginSessionOpenCapabilities;
 }
 
