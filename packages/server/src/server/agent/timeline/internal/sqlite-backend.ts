@@ -122,7 +122,7 @@ CREATE TABLE timeline_text (
   seq INTEGER NOT NULL,
   text_json TEXT NOT NULL,
   PRIMARY KEY (scope_id, seq_start, seq)
-);
+) WITHOUT ROWID;
 
 CREATE TABLE timeline_source_ranges (
   scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) ON DELETE CASCADE,
@@ -130,7 +130,7 @@ CREATE TABLE timeline_source_ranges (
   end_seq INTEGER NOT NULL,
   row_seq_start INTEGER,
   PRIMARY KEY (scope_id, start_seq)
-);
+) WITHOUT ROWID;
 
 CREATE TABLE timeline_retirements (
   scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) ON DELETE CASCADE,
@@ -252,11 +252,13 @@ const SHAPE_COLUMNS = "seq_start, turn_id, turn_trigger, item_type";
 const ACTIVE = "scope_id = ? AND retired_by IS NULL";
 
 export const ROWS_BEFORE_UNBOUNDED_SQL =
-  `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
-  "ORDER BY seq_start DESC LIMIT ?";
+  "SELECT seq_start, item_type, row FROM timeline_rows WHERE rowid IN (" +
+  `SELECT rowid FROM timeline_rows WHERE ${ACTIVE} ORDER BY seq_start DESC LIMIT ?` +
+  ") ORDER BY rowid ASC";
 export const ROWS_BEFORE_SQL =
-  `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
-  "AND seq_start < ? ORDER BY seq_start DESC LIMIT ?";
+  "SELECT seq_start, item_type, row FROM timeline_rows WHERE rowid IN (" +
+  `SELECT rowid FROM timeline_rows WHERE ${ACTIVE} AND seq_start < ? ORDER BY seq_start DESC LIMIT ?` +
+  ") ORDER BY rowid ASC";
 export const ROWS_AFTER_UNBOUNDED_SQL =
   `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
   "ORDER BY seq_start ASC LIMIT ?";
@@ -903,6 +905,18 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
         options.beforeSeq === undefined
           ? sql.all<RowRecord>(ROWS_BEFORE_UNBOUNDED_SQL, id, limit)
           : sql.all<RowRecord>(ROWS_BEFORE_SQL, id, options.beforeSeq, limit);
+      let monotonic = true;
+      for (let i = 1; i < records.length; i += 1) {
+        if (records[i]!.seq_start < records[i - 1]!.seq_start) {
+          monotonic = false;
+          break;
+        }
+      }
+      if (monotonic) {
+        records.reverse();
+      } else {
+        records.sort((a, b) => b.seq_start - a.seq_start);
+      }
       return withTexts(sql, id, records.map(parseRow));
     });
   }
@@ -1802,15 +1816,24 @@ function readActiveRows(
     fromSeq,
     beforeSeq,
   );
+  let firstTextSeq: number | undefined;
+  let lastTextSeq: number | undefined;
+  for (const record of records) {
+    if (!isTextItemType(record.item_type)) continue;
+    if (firstTextSeq === undefined) firstTextSeq = record.seq_start;
+    lastTextSeq = record.seq_start;
+  }
+  if (firstTextSeq === undefined || lastTextSeq === undefined) {
+    return records.map(parseRow);
+  }
   return hydrateTextRows(records, () =>
     sql.iterate<TextChunk>(
-      "SELECT text.seq_start, text.text_json FROM timeline_text AS text " +
-        "JOIN timeline_rows AS rows ON rows.scope_id = text.scope_id AND rows.seq_start = text.seq_start " +
-        "WHERE text.scope_id = ? AND text.seq_start >= ? AND text.seq_start < ? " +
-        "AND rows.retired_by IS NULL ORDER BY text.seq_start, text.seq",
+      "SELECT seq_start, text_json FROM timeline_text " +
+        "WHERE scope_id = ? AND seq_start >= ? AND seq_start <= ? " +
+        "ORDER BY seq_start, seq",
       scopeId,
-      fromSeq,
-      beforeSeq,
+      firstTextSeq,
+      lastTextSeq,
     ),
   );
 }
@@ -1833,6 +1856,9 @@ function hydrateTextRows(
     return records.map((record) => {
       const row = parseRow(record);
       if (row.item.type !== "assistant_message" && row.item.type !== "reasoning") return row;
+      while (!chunk.done && chunk.value.seq_start < row.seqStart) {
+        chunk = chunks.next();
+      }
       if (chunk.done || chunk.value.seq_start !== row.seqStart) {
         row.item.text = "";
         return row;
