@@ -2512,6 +2512,7 @@ function agentCapabilities(capabilities: readonly string[]): AgentCapabilityFlag
     supportsMcpServers: true,
     supportsNativePaseoTools: false,
     supportsAppendSystemPrompt: true,
+    supportsImages: supports("prompt.image"),
     supportsReasoningStream: true,
     supportsToolInvocations: true,
     supportsRewindConversation: supports("session.revert.conversation"),

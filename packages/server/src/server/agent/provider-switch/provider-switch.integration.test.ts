@@ -43,7 +43,7 @@ const BASE_CAPABILITIES = {
 class FakeSession implements AgentSession {
   readonly id: string;
   readonly provider: AgentProvider;
-  readonly capabilities = BASE_CAPABILITIES;
+  readonly capabilities: typeof BASE_CAPABILITIES & { supportsImages?: boolean };
   readonly receivedPrompts: Array<{ prompt: AgentPromptInput; options?: AgentRunOptions }> = [];
   readonly fileRewindCalls: string[] = [];
   interruptCalls = 0;
@@ -66,6 +66,7 @@ class FakeSession implements AgentSession {
     id: string;
     provider: AgentProvider;
     initialPersistence: AgentPersistenceHandle | null;
+    capabilities?: typeof BASE_CAPABILITIES & { supportsImages?: boolean };
     persistAfterFirstTurn?: boolean;
     echoBeforeStartResolves?: boolean;
     onStartTurn?: (
@@ -79,6 +80,7 @@ class FakeSession implements AgentSession {
   }) {
     this.id = params.id;
     this.provider = params.provider;
+    this.capabilities = params.capabilities ?? BASE_CAPABILITIES;
     this.persistence = params.initialPersistence;
     this.persistAfterFirstTurn = params.persistAfterFirstTurn ?? false;
     this.echoBeforeStartResolves = params.echoBeforeStartResolves ?? false;
@@ -202,7 +204,7 @@ class FakeSession implements AgentSession {
 }
 
 class FakeClient implements AgentClient {
-  readonly capabilities = BASE_CAPABILITIES;
+  readonly capabilities: typeof BASE_CAPABILITIES & { supportsImages?: boolean };
   readonly createdSessions: FakeSession[] = [];
   resumeCalls = 0;
   available = true;
@@ -221,7 +223,12 @@ class FakeClient implements AgentClient {
   ) => Promise<void> | void;
   onClose?: () => Promise<void> | void;
 
-  constructor(readonly provider: AgentProvider) {}
+  constructor(
+    readonly provider: AgentProvider,
+    capabilities?: Partial<typeof BASE_CAPABILITIES & { supportsImages?: boolean }>,
+  ) {
+    this.capabilities = { ...BASE_CAPABILITIES, ...capabilities };
+  }
 
   async isAvailable(): Promise<boolean> {
     return this.available;
@@ -237,6 +244,7 @@ class FakeClient implements AgentClient {
     const session = new FakeSession({
       id,
       provider: this.provider,
+      capabilities: this.capabilities,
       initialPersistence: this.initialPersistenceNull
         ? null
         : { provider: this.provider, sessionId: id },
@@ -285,6 +293,8 @@ function createHarness() {
   const timeline = createStoredAgentTimeline(db);
   const storage = new AgentStorage(dir, logger);
   const claude = new FakeClient("claude");
+  const claudeCloud = new FakeClient("claude-cloud", { supportsImages: false });
+  const grokCloud = new FakeClient("grok-cloud", { supportsImages: true });
   const codex = new FakeClient("codex");
   const pi = new FakeClient("pi");
   const definitions = buildProviderRegistry(logger);
@@ -296,9 +306,11 @@ function createHarness() {
       logger,
       registry: storage,
       timeline,
-      clients: { claude, codex, pi },
+      clients: { claude, "claude-cloud": claudeCloud, "grok-cloud": grokCloud, codex, pi },
       providerDefinitions: {
         claude: definitions.claude,
+        "claude-cloud": { ...definitions.claude, id: "claude-cloud", label: "Claude Code Cloud" },
+        "grok-cloud": { ...definitions.claude, id: "grok-cloud", label: "Grok Build Cloud" },
         codex: definitions.codex,
         pi: definitions.pi,
       },
@@ -316,7 +328,20 @@ function createHarness() {
     await manager.flush().catch(() => undefined);
     await timeline.close().catch(() => undefined);
   });
-  return { cwd, logger, timeline, storage, claude, codex, pi, manager, openManager, hooks };
+  return {
+    cwd,
+    logger,
+    timeline,
+    storage,
+    claude,
+    claudeCloud,
+    grokCloud,
+    codex,
+    pi,
+    manager,
+    openManager,
+    hooks,
+  };
 }
 
 async function runAndWaitIdle(

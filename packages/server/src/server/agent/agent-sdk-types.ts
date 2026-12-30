@@ -137,6 +137,8 @@ export interface AgentCapabilityFlags extends ProtocolAgentCapabilityFlags {
   supportsNativePaseoTools?: boolean;
   /** When false, launch-only `pluginAppendSystemPrompt` instructions are ignored by this provider. */
   supportsAppendSystemPrompt?: boolean;
+  /** When false, image attachments are not supported by this provider. */
+  supportsImages?: boolean;
 }
 
 export interface AgentRunOptions extends ProtocolAgentRunOptions {
