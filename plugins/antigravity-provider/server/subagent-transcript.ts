@@ -1,4 +1,4 @@
-import { open, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,7 +21,10 @@ const CREATED_AT_HEADER_RE = /^Created At:\s*([^\r\n]+)/m;
 export const IDLE_NOTICE_RE = /^Subagent\s+([^\s]+)\s+has gone idle\.?$/;
 export const SWARM_BOARD_MESSAGE_RE = /^\[swarm\]\s+new board message\b/;
 export const SWARM_BOARD_WAKE_RE = /<SYSTEM_MESSAGE>\s*\[board\]\s+the latest message\b/;
-export const SWARM_MODEL_SWITCH_RE = /<SYSTEM_MESSAGE>\s*You switched to the model\b/;
+export const SWARM_MODEL_SWITCH_RE =
+  /<SYSTEM_MESSAGE>\s*(?:You switched|[^\r\n]+?\bswitched you) to the model\b/;
+export const SWARM_WORKER_MARKER_RE = /<swarm_worker\b/i;
+export const SWARM_WORKTREE_PATH_RE = /[\\/]\.gemini[\\/]antigravity-cli[\\/]worktrees[\\/][^\\/]+[\\/]swarm-/i;
 export const SENDER_RE = /\bsender=([^\s\]]+)/;
 const MESSAGE_TIMESTAMP_RE = /\btimestamp=([^\s\]]+)/;
 const SYSTEM_MESSAGE_CONTENT_RE =
@@ -43,13 +46,29 @@ const activeSubagentListSchema = z.array(
   }),
 );
 
-const swarmAddedSchema = z.object({
-  status: z.literal("added"),
+const swarmAddedMemberSchema = z.object({
   conversation_id: z.string().min(1),
   name: z.string().optional(),
   model: z.string().optional(),
   model_display_name: z.string().optional(),
   workspace: z.string().optional(),
+});
+
+const swarmAddedSingleSchema = swarmAddedMemberSchema.extend({
+  status: z.literal("added"),
+});
+
+const swarmAddedBatchSchema = z.object({
+  status: z.literal("added").optional(),
+  name: z.string().optional(),
+  model: z.string().optional(),
+  model_display_name: z.string().optional(),
+  workspace: z.string().optional(),
+  members: z.array(swarmAddedMemberSchema).optional(),
+  workers: z.array(swarmAddedMemberSchema).optional(),
+  added: z.array(swarmAddedMemberSchema).optional(),
+  names: z.array(z.string()).optional(),
+  conversation_ids: z.union([z.array(z.string()), z.record(z.string(), z.string())]).optional(),
 });
 
 export interface SwarmAddedRecord {
@@ -59,16 +78,55 @@ export interface SwarmAddedRecord {
   workspace?: string;
 }
 
-const swarmStatusSchema = z.object({
-  members: z.array(
-    z.object({
-      name: z.string().min(1),
-      role: z.string().optional(),
-      state: z.string().optional(),
-      killed: z.boolean().optional(),
-    }),
-  ),
+const swarmStatusMemberSchema = z.object({
+  name: z.string().min(1),
+  conversation_id: z.string().optional(),
+  role: z.string().optional(),
+  state: z.string().optional(),
+  killed: z.boolean().optional(),
+  model: z.string().optional(),
+  model_display_name: z.string().optional(),
+  workspace: z.string().optional(),
+  added_by: z.string().optional(),
 });
+
+const swarmStatusSchema = z.object({
+  title: z.string().optional(),
+  members: z.array(swarmStatusMemberSchema),
+});
+
+export type SwarmStatusMember = z.infer<typeof swarmStatusMemberSchema>;
+
+export interface SwarmStatusSnapshot {
+  title?: string;
+  members: SwarmStatusMember[];
+}
+
+export type SwarmLifecycleState = "working" | "waiting" | "stopped" | "killed";
+
+export interface SwarmMemberDiskRecord {
+  name: string;
+  conversationId: string;
+  role?: string;
+  model?: string;
+  workspace?: string;
+  phase?: string;
+  desiredState?: string;
+  wakeMode?: string;
+  killed: boolean;
+  addedBy?: string;
+}
+
+export interface SwarmMembersDiskSnapshot {
+  title?: string;
+  members: SwarmMemberDiskRecord[];
+}
+
+export interface SwarmPlanDiskSnapshot {
+  goalTitle?: string;
+  goalLine?: string;
+  tasks: Record<string, string>;
+}
 
 export interface RawTranscriptToolCall {
   name?: unknown;
@@ -177,7 +235,8 @@ export function resolveAntigravityAppDataDir(launch: ProviderLaunch): string | n
   if (hasRemoteAgentFlag(launch.args)) return null;
   const geminiDirFlag = readFlagValue(launch.args, ["--gemini-dir", "--gemini_dir"])?.trim();
   const appDataDirFlag = readFlagValue(launch.args, ["--app-data-dir", "--app_data_dir"])?.trim();
-  const home = launch.env.HOME || launch.env.USERPROFILE || homedir();
+  const home =
+    trimmedString(launch.env.HOME) ?? trimmedString(launch.env.USERPROFILE) ?? homedir();
 
   if (appDataDirFlag && path.isAbsolute(appDataDirFlag)) {
     return path.resolve(appDataDirFlag);
@@ -195,6 +254,10 @@ export function resolveAntigravityAppDataDir(launch: ProviderLaunch): string | n
 
 export function defaultTranscriptPath(appDataDir: string, sessionId: string): string {
   return path.join(appDataDir, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+}
+
+export function swarmDirPath(appDataDir: string, sessionId: string): string {
+  return path.join(appDataDir, "brain", sessionId, ".system_generated", "swarm");
 }
 
 export function fileUriToLocalPath(uri: string | undefined): string | null {
@@ -417,8 +480,13 @@ export function stripTimestampHeaders(content: string): string {
   return content.replace(TIMESTAMP_HEADER_RE, "");
 }
 
-function extractBraceJsonObject(text: string, fromIndex: number): string | null {
-  const start = text.indexOf("{", fromIndex);
+function extractDelimitedJson(
+  text: string,
+  fromIndex: number,
+  openChar: "{" | "[",
+  closeChar: "}" | "]",
+): string | null {
+  const start = text.indexOf(openChar, fromIndex);
   if (start < 0) return null;
   let depth = 0;
   let inString = false;
@@ -437,14 +505,27 @@ function extractBraceJsonObject(text: string, fromIndex: number): string | null 
     }
     if (ch === '"') {
       inString = true;
-    } else if (ch === "{") {
+    } else if (ch === openChar) {
       depth += 1;
-    } else if (ch === "}") {
+    } else if (ch === closeChar) {
       depth -= 1;
       if (depth === 0) return text.slice(start, index + 1);
     }
   }
   return null;
+}
+
+function extractBraceJsonObject(text: string, fromIndex: number): string | null {
+  return extractDelimitedJson(text, fromIndex, "{", "}");
+}
+
+function extractFirstJsonContainer(text: string): string | null {
+  const brace = text.indexOf("{");
+  const bracket = text.indexOf("[");
+  if (bracket >= 0 && (brace < 0 || bracket < brace)) {
+    return extractDelimitedJson(text, bracket, "[", "]");
+  }
+  return extractBraceJsonObject(text, 0);
 }
 
 export function parseCreatedSubagent(content: string): CreatedSubagentRecord | null {
@@ -478,36 +559,428 @@ export function parseManagedSubagentsList(
   }
 }
 
-export function parseSwarmAdded(content: string): SwarmAddedRecord | null {
+function toSwarmAddedRecord(
+  raw: z.infer<typeof swarmAddedMemberSchema>,
+  defaults?: { model?: string; workspace?: string },
+): SwarmAddedRecord | null {
+  if (!isSafeSessionId(raw.conversation_id)) return null;
+  const name = trimmedString(raw.name);
+  const model = trimmedString(raw.model_display_name ?? raw.model) ?? defaults?.model;
+  const workspace = trimmedString(raw.workspace) ?? defaults?.workspace;
+  return {
+    conversationId: raw.conversation_id,
+    ...(name ? { name } : {}),
+    ...(model ? { model } : {}),
+    ...(workspace ? { workspace } : {}),
+  };
+}
+
+export function parseSwarmAdded(content: string): SwarmAddedRecord[] {
+  const jsonText = extractFirstJsonContainer(content);
+  if (!jsonText) return [];
+  let raw: unknown;
+  try {
+    raw = JSON.parse(jsonText);
+  } catch {
+    return [];
+  }
+  const results: SwarmAddedRecord[] = [];
+  const seen = new Set<string>();
+  const push = (record: SwarmAddedRecord | null) => {
+    if (!record || seen.has(record.conversationId)) return;
+    seen.add(record.conversationId);
+    results.push(record);
+  };
+
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      const parsed = swarmAddedMemberSchema.safeParse(entry);
+      if (parsed.success) push(toSwarmAddedRecord(parsed.data));
+    }
+    return results;
+  }
+
+  const single = swarmAddedSingleSchema.safeParse(raw);
+  if (single.success) {
+    push(toSwarmAddedRecord(single.data));
+    return results;
+  }
+
+  const batch = swarmAddedBatchSchema.safeParse(raw);
+  if (!batch.success) return [];
+  const defaults = {
+    model: trimmedString(batch.data.model_display_name ?? batch.data.model),
+    workspace: trimmedString(batch.data.workspace),
+  };
+  const list = batch.data.members ?? batch.data.workers ?? batch.data.added;
+  if (list && list.length > 0) {
+    for (const entry of list) {
+      push(toSwarmAddedRecord(entry, defaults));
+    }
+    return results;
+  }
+  const convIds = batch.data.conversation_ids;
+  if (Array.isArray(convIds)) {
+    const baseName = trimmedString(batch.data.name);
+    for (let i = 0; i < convIds.length; i += 1) {
+      const id = convIds[i]!;
+      const name =
+        trimmedString(batch.data.names?.[i]) ?? (baseName ? `${baseName}-${i + 1}` : undefined);
+      push(
+        toSwarmAddedRecord(
+          { conversation_id: id, ...(name ? { name } : {}) },
+          defaults,
+        ),
+      );
+    }
+    return results;
+  }
+  if (convIds && typeof convIds === "object") {
+    for (const [name, id] of Object.entries(convIds)) {
+      push(toSwarmAddedRecord({ conversation_id: id, name }, defaults));
+    }
+  }
+  return results;
+}
+
+export function parseSwarmStatusSnapshot(content: string): SwarmStatusSnapshot | null {
   const jsonText = extractBraceJsonObject(content, 0);
   if (!jsonText) return null;
   try {
-    const parsed = swarmAddedSchema.safeParse(JSON.parse(jsonText));
-    if (!parsed.success || !isSafeSessionId(parsed.data.conversation_id)) return null;
+    const parsed = swarmStatusSchema.safeParse(JSON.parse(jsonText));
+    if (!parsed.success) return null;
+    const title = trimmedString(parsed.data.title);
     return {
-      conversationId: parsed.data.conversation_id,
-      ...(trimmedString(parsed.data.name) ? { name: parsed.data.name!.trim() } : {}),
-      ...(trimmedString(parsed.data.model_display_name ?? parsed.data.model)
-        ? { model: (parsed.data.model_display_name ?? parsed.data.model)!.trim() }
-        : {}),
-      ...(trimmedString(parsed.data.workspace) ? { workspace: parsed.data.workspace!.trim() } : {}),
+      ...(title ? { title } : {}),
+      members: parsed.data.members,
     };
   } catch {
     return null;
   }
 }
 
-export function parseSwarmStatus(
-  content: string,
-): z.infer<typeof swarmStatusSchema>["members"] | null {
+export function parseSwarmStatus(content: string): SwarmStatusMember[] | null {
+  return parseSwarmStatusSnapshot(content)?.members ?? null;
+}
+
+export function parseSwarmTitled(content: string): string | null {
   const jsonText = extractBraceJsonObject(content, 0);
   if (!jsonText) return null;
   try {
-    const parsed = swarmStatusSchema.safeParse(JSON.parse(jsonText));
-    return parsed.success ? parsed.data.members : null;
+    const raw = JSON.parse(jsonText) as Record<string, unknown>;
+    if (typeof raw !== "object" || raw === null) return null;
+    if (raw.status !== undefined && raw.status !== "titled") return null;
+    return trimmedString(raw.title) ?? null;
   } catch {
     return null;
   }
+}
+
+export interface SwarmSwitchedRecord {
+  names: string[];
+  model?: string;
+}
+
+export function parseSwarmSwitched(content: string): SwarmSwitchedRecord | null {
+  const jsonText = extractBraceJsonObject(content, 0);
+  if (!jsonText) return null;
+  try {
+    const raw = JSON.parse(jsonText) as Record<string, unknown>;
+    if (typeof raw !== "object" || raw === null || raw.status !== "switched") return null;
+    const model = trimmedString(raw.model_display_name ?? raw.model);
+    const names: string[] = [];
+    const singleName = trimmedString(raw.name);
+    if (singleName) names.push(singleName);
+    if (Array.isArray(raw.names)) {
+      for (const entry of raw.names) {
+        const name = trimmedString(entry);
+        if (name && !names.includes(name)) names.push(name);
+      }
+    }
+    if (Array.isArray(raw.members)) {
+      for (const entry of raw.members) {
+        if (typeof entry === "string") {
+          const name = trimmedString(entry);
+          if (name && !names.includes(name)) names.push(name);
+        } else if (typeof entry === "object" && entry !== null) {
+          const name = trimmedString((entry as Record<string, unknown>).name);
+          if (name && !names.includes(name)) names.push(name);
+        }
+      }
+    }
+    return { names, ...(model ? { model } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+export function parseSwarmKilled(content: string): string[] | null {
+  const jsonText = extractBraceJsonObject(content, 0);
+  if (!jsonText) return null;
+  try {
+    const raw = JSON.parse(jsonText) as Record<string, unknown>;
+    if (typeof raw !== "object" || raw === null || raw.status !== "killed") return null;
+    const names: string[] = [];
+    const singleName = trimmedString(raw.name);
+    if (singleName) names.push(singleName);
+    for (const key of ["names", "killed", "members"] as const) {
+      const list = raw[key];
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        const name =
+          typeof entry === "string"
+            ? trimmedString(entry)
+            : typeof entry === "object" && entry !== null
+              ? trimmedString((entry as Record<string, unknown>).name)
+              : undefined;
+        if (name && !names.includes(name)) names.push(name);
+      }
+    }
+    return names.length > 0 ? names : null;
+  } catch {
+    return null;
+  }
+}
+
+export function swarmDiskMemberState(member: SwarmMemberDiskRecord): SwarmLifecycleState {
+  if (member.killed || member.phase === "KILLED" || member.desiredState === "KILLED") {
+    return "killed";
+  }
+  if (member.phase === "STOPPED" || member.desiredState === "STOPPED") {
+    return "stopped";
+  }
+  if (member.wakeMode === "working") {
+    return "working";
+  }
+  return "waiting";
+}
+
+export function formatSwarmSubtitle(params: {
+  state: SwarmLifecycleState;
+  model?: string;
+  swarmTitle?: string;
+}): string {
+  const cleanTitle = trimmedString(params.swarmTitle);
+  const clippedTitle =
+    cleanTitle && cleanTitle.length > 48 ? `${cleanTitle.slice(0, 45).trimEnd()}...` : cleanTitle;
+  const prefix = clippedTitle ? `Swarm: ${clippedTitle}` : "Swarm";
+  const parts = [prefix, params.state, trimmedString(params.model)].filter(
+    (part): part is string => Boolean(part),
+  );
+  return parts.join(" · ");
+}
+
+function parseSwarmMembersFileJson(raw: unknown): SwarmMembersDiskSnapshot | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const membersObj = record.members;
+  if (typeof membersObj !== "object" || membersObj === null || Array.isArray(membersObj)) {
+    return null;
+  }
+  const members: SwarmMemberDiskRecord[] = [];
+  for (const [key, entry] of Object.entries(membersObj as Record<string, unknown>)) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    const conversationId = trimmedString(item.conversation_id);
+    if (!conversationId || !isSafeSessionId(conversationId)) continue;
+    const name = trimmedString(item.name) ?? trimmedString(key);
+    if (!name) continue;
+    const model = trimmedString(
+      item.model_display_name ?? item.applied_model ?? item.model ?? item.desired_model,
+    );
+    const workspace = trimmedString(item.workspace);
+    const role = trimmedString(item.role);
+    const phase = trimmedString(item.phase);
+    const desiredState = trimmedString(item.desired_state);
+    const wakeMode = trimmedString(item.wake_mode);
+    const addedBy = trimmedString(item.added_by);
+    const killed = item.killed === true || phase === "KILLED" || desiredState === "KILLED";
+    members.push({
+      name,
+      conversationId,
+      ...(role ? { role } : {}),
+      ...(model ? { model } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(phase ? { phase } : {}),
+      ...(desiredState ? { desiredState } : {}),
+      ...(wakeMode ? { wakeMode } : {}),
+      killed,
+      ...(addedBy ? { addedBy } : {}),
+    });
+  }
+  const title = trimmedString(record.title);
+  return { ...(title ? { title } : {}), members };
+}
+
+function parseSwarmPlanFileJson(raw: unknown): SwarmPlanDiskSnapshot | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const goal =
+    typeof record.goal === "object" && record.goal !== null && !Array.isArray(record.goal)
+      ? (record.goal as Record<string, unknown>)
+      : null;
+  const tasks: Record<string, string> = {};
+  if (typeof record.tasks === "object" && record.tasks !== null && !Array.isArray(record.tasks)) {
+    for (const [name, task] of Object.entries(record.tasks as Record<string, unknown>)) {
+      const cleanName = trimmedString(name);
+      const cleanTask = trimmedString(task);
+      if (cleanName && cleanTask) tasks[cleanName] = cleanTask;
+    }
+  }
+  const goalTitle = trimmedString(goal?.title);
+  const goalLine = trimmedString(goal?.line);
+  return {
+    ...(goalTitle ? { goalTitle } : {}),
+    ...(goalLine ? { goalLine } : {}),
+    tasks,
+  };
+}
+
+/**
+ * Caches read-only reads of `.system_generated/swarm/{members,plan}.json` by `(mtimeMs, size)`
+ * so steady-state polls do a single `stat` with zero JSON parsing when nothing changed.
+ */
+export class SwarmDiskStateReader {
+  private readonly membersPath: string;
+  private readonly planPath: string;
+  private membersStamp: string | null = null;
+  private planStamp: string | null = null;
+
+  constructor(appDataDir: string, sessionId: string) {
+    const dir = swarmDirPath(appDataDir, sessionId);
+    this.membersPath = path.join(dir, "members.json");
+    this.planPath = path.join(dir, "plan.json");
+  }
+
+  async readMembersIfChanged(): Promise<SwarmMembersDiskSnapshot | null> {
+    let info;
+    try {
+      info = await stat(this.membersPath);
+    } catch {
+      return null;
+    }
+    const stamp = `${info.mtimeMs}:${info.size}`;
+    if (stamp === this.membersStamp) return null;
+    try {
+      const text = await readFile(this.membersPath, "utf8");
+      const parsed = parseSwarmMembersFileJson(JSON.parse(text));
+      if (parsed) this.membersStamp = stamp;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async readPlanIfChanged(): Promise<SwarmPlanDiskSnapshot | null> {
+    let info;
+    try {
+      info = await stat(this.planPath);
+    } catch {
+      return null;
+    }
+    const stamp = `${info.mtimeMs}:${info.size}`;
+    if (stamp === this.planStamp) return null;
+    try {
+      const text = await readFile(this.planPath, "utf8");
+      const parsed = parseSwarmPlanFileJson(JSON.parse(text));
+      if (parsed) this.planStamp = stamp;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+}
+
+async function readTranscriptPrefix(filePath: string, maxBytes = 4096): Promise<string | null> {
+  let handle;
+  try {
+    handle = await open(filePath, "r");
+  } catch {
+    return null;
+  }
+  try {
+    const buffer = Buffer.allocUnsafe(maxBytes);
+    const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+    if (bytesRead <= 0) return null;
+    return buffer.subarray(0, bytesRead).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await handle.close();
+  }
+}
+
+function isInternalSubagentFirstLine(firstLine: string): boolean {
+  const step = parseRawStep(firstLine);
+  if (!step || step.type !== "SYSTEM_MESSAGE" || typeof step.content !== "string") return false;
+  if (SWARM_WORKER_MARKER_RE.test(step.content)) return true;
+  if (SWARM_BOARD_MESSAGE_RE.test(extractSystemMessageBody(step.content))) return true;
+  const sender = SENDER_RE.exec(step.content)?.[1];
+  return sender !== undefined && sender.length > 0;
+}
+
+/**
+ * Identifies Antigravity conversations that belong to internal subagents or swarm workers so
+ * session import listings do not surface them as unlinked top-level sessions.
+ */
+export async function findInternalAntigravitySessionIds(
+  appDataDir: string,
+  candidates: readonly { sessionId: string; cwd?: string }[],
+): Promise<Set<string>> {
+  const internal = new Set<string>();
+  if (candidates.length === 0) return internal;
+
+  const candidateIds = new Set<string>();
+  for (const candidate of candidates) {
+    if (!isSafeSessionId(candidate.sessionId)) continue;
+    if (candidate.cwd && SWARM_WORKTREE_PATH_RE.test(candidate.cwd)) {
+      internal.add(candidate.sessionId);
+      continue;
+    }
+    candidateIds.add(candidate.sessionId);
+  }
+  if (candidateIds.size === 0) return internal;
+
+  const brainDir = path.join(appDataDir, "brain");
+  try {
+    const entries = await readdir(brainDir, { withFileTypes: true });
+    const swarmDirs = entries.filter((entry) => entry.isDirectory() && isSafeSessionId(entry.name));
+    await Promise.all(
+      swarmDirs.map(async (entry) => {
+        const membersPath = path.join(brainDir, entry.name, ".system_generated", "swarm", "members.json");
+        try {
+          const text = await readFile(membersPath, "utf8");
+          const snapshot = parseSwarmMembersFileJson(JSON.parse(text));
+          if (!snapshot) return;
+          for (const member of snapshot.members) {
+            if (member.role === "coordinator") continue;
+            if (candidateIds.has(member.conversationId)) {
+              internal.add(member.conversationId);
+            }
+          }
+        } catch {
+          // Not a swarm coordinator directory.
+        }
+      }),
+    );
+  } catch {
+    // Missing brain directory is fine.
+  }
+
+  const remaining = [...candidateIds].filter((id) => !internal.has(id));
+  await Promise.all(
+    remaining.map(async (sessionId) => {
+      const prefix = await readTranscriptPrefix(defaultTranscriptPath(appDataDir, sessionId));
+      if (!prefix) return;
+      const newline = prefix.indexOf("\n");
+      const firstLine = (newline >= 0 ? prefix.slice(0, newline) : prefix).trim();
+      if (firstLine && isInternalSubagentFirstLine(firstLine)) {
+        internal.add(sessionId);
+      }
+    }),
+  );
+
+  return internal;
 }
 
 export function extractUserInputText(content: string): string {

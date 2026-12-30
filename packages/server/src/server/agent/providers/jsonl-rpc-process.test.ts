@@ -569,4 +569,17 @@ describe("JSONL stdout byte admission", () => {
     child.stdout.end();
     child.stderr.end();
   });
+
+  test("notifies exit subscribers on child spawn/process error so active turns cannot hang", async () => {
+    const child = createInMemoryChildProcess();
+    const process = startProcess({ child });
+    const exit = new Promise<JsonlRpcExit>((resolve) => process.onExit(resolve));
+    const spawnErr = new Error("spawn EIO");
+    child.emit("error", spawnErr);
+    const observed = await exit;
+    expect(observed.error).toBe(spawnErr);
+    await process.close();
+    child.stdout.end();
+    child.stderr.end();
+  });
 });

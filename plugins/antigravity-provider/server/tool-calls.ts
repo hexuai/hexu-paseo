@@ -173,6 +173,13 @@ export interface AntigravitySwarmInput {
   workspace?: string;
   title?: string;
   fork?: string;
+  n?: number;
+  tasks?: string[];
+  channels?: string[];
+  channel?: string;
+  op?: string;
+  topic?: string;
+  all?: boolean;
 }
 
 /** The ACP `rawOutput` as text for a plain-text detail, matching the unknown detail's output. */
@@ -251,8 +258,26 @@ function optionalString(record: Record<string, JsonValue>, key: string): string 
   return typeof value === "string" ? nonEmpty(value) : undefined;
 }
 
+function optionalStringArray(
+  record: Record<string, JsonValue>,
+  key: string,
+): string[] | undefined {
+  const value = record[key];
+  if (!Array.isArray(value)) return undefined;
+  const items: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const trimmed = nonEmpty(entry);
+    if (trimmed) items.push(trimmed);
+  }
+  return items.length > 0 ? items : undefined;
+}
+
 export function parseSwarmInput(input: JsonValue): AntigravitySwarmInput | undefined {
   if (!isPlainRecord(input)) return undefined;
+  const rawN = input.n;
+  const n = isPositiveInt(rawN) ? rawN : undefined;
+  const all = typeof input.all === "boolean" ? input.all : undefined;
   const result: AntigravitySwarmInput = {
     action: optionalString(input, "action"),
     name: optionalString(input, "name"),
@@ -261,6 +286,13 @@ export function parseSwarmInput(input: JsonValue): AntigravitySwarmInput | undef
     workspace: optionalString(input, "workspace"),
     title: optionalString(input, "title"),
     fork: optionalString(input, "fork"),
+    n,
+    tasks: optionalStringArray(input, "tasks"),
+    channels: optionalStringArray(input, "channels"),
+    channel: optionalString(input, "channel"),
+    op: optionalString(input, "op"),
+    topic: optionalString(input, "topic"),
+    all,
   };
   if (
     !result.action &&
@@ -269,7 +301,14 @@ export function parseSwarmInput(input: JsonValue): AntigravitySwarmInput | undef
     !result.model &&
     !result.workspace &&
     !result.title &&
-    !result.fork
+    !result.fork &&
+    result.n === undefined &&
+    !result.tasks &&
+    !result.channels &&
+    !result.channel &&
+    !result.op &&
+    !result.topic &&
+    result.all === undefined
   ) {
     return undefined;
   }
@@ -420,17 +459,35 @@ function swarmPlainTextDetail(
   const parsed = parseSwarmInput(input);
   const trimmedOutput = nonEmpty(outputText);
   if (!parsed && !trimmedOutput) return undefined;
-  const target = parsed?.name ?? parsed?.title;
-  const label = [parsed?.action, target].filter(Boolean).join(" ");
+  const batchCount = parsed?.tasks?.length ?? (parsed?.n && parsed.n > 1 ? parsed.n : undefined);
+  const target =
+    parsed?.action === "channel"
+      ? [parsed.op, parsed.channel ? `#${parsed.channel}` : undefined].filter(Boolean).join(" ")
+      : (parsed?.name ?? parsed?.title ?? (parsed?.channel ? `#${parsed.channel}` : undefined));
+  const batchSuffix =
+    parsed?.action === "add" && batchCount && batchCount > 1 ? ` (x${batchCount})` : "";
+  const label = [parsed?.action, target].filter(Boolean).join(" ") + batchSuffix;
   const headerLines = [
     parsed?.action ? `Action: ${parsed.action}` : null,
     parsed?.name ? `Name: ${parsed.name}` : null,
+    batchCount && batchCount > 1 ? `Count: ${batchCount}` : null,
     parsed?.title ? `Title: ${parsed.title}` : null,
     parsed?.model ? `Model: ${parsed.model}` : null,
     parsed?.workspace ? `Workspace: ${parsed.workspace}` : null,
     parsed?.fork ? `Fork: ${parsed.fork}` : null,
+    parsed?.channels ? `Channels: ${parsed.channels.map((ch) => `#${ch}`).join(", ")}` : null,
+    parsed?.op ? `Op: ${parsed.op}` : null,
+    parsed?.channel ? `Channel: #${parsed.channel}` : null,
+    parsed?.topic ? `Topic: ${parsed.topic}` : null,
+    parsed?.all === true ? "All: true" : null,
   ].filter(Boolean);
-  const sections = [headerLines.join("\n"), parsed?.brief, trimmedOutput].filter(Boolean);
+  const tasksSection =
+    parsed?.tasks && parsed.tasks.length > 0
+      ? `Tasks:\n${parsed.tasks.map((task, idx) => `${idx + 1}. ${task}`).join("\n")}`
+      : null;
+  const sections = [headerLines.join("\n"), parsed?.brief, tasksSection, trimmedOutput].filter(
+    Boolean,
+  );
   return {
     type: "plain_text",
     icon: "bot",
@@ -458,16 +515,19 @@ function readBoardPlainTextDetail(
 ): ProviderToolCallDetail | undefined {
   const record = isPlainRecord(input) ? input : undefined;
   const channel = record ? optionalString(record, "channel") : undefined;
+  const statusOnly = record?.status === true;
   const since =
     record && typeof record.since === "number" && Number.isFinite(record.since)
       ? record.since
       : undefined;
   const trimmedOutput = nonEmpty(outputText);
-  const parts = [
-    "Read board",
-    channel ? `#${channel}` : null,
-    since !== undefined ? `since #${since}` : null,
-  ].filter(Boolean);
+  const parts = statusOnly
+    ? ["Board status", channel ? `#${channel}` : null].filter(Boolean)
+    : [
+        "Read board",
+        channel ? `#${channel}` : null,
+        since !== undefined ? `since #${since}` : null,
+      ].filter(Boolean);
   return {
     type: "plain_text",
     icon: "bot",
@@ -480,12 +540,15 @@ function swarmWaitPlainTextDetail(
   input: JsonValue,
   outputText?: string,
 ): ProviderToolCallDetail | undefined {
+  const record = isPlainRecord(input) ? input : undefined;
   const since =
-    isPlainRecord(input) && typeof input.since === "number" && Number.isFinite(input.since)
-      ? input.since
+    record && typeof record.since === "number" && Number.isFinite(record.since)
+      ? record.since
       : undefined;
+  const mentionsOnly = record?.mentions_only;
   const trimmedOutput = nonEmpty(outputText);
-  const label = since !== undefined ? `Wait after #${since}` : "Wait for board";
+  const prefix = mentionsOnly === false ? "Wait for any board post" : "Wait for board";
+  const label = since !== undefined ? `${prefix} after #${since}` : prefix;
   return {
     type: "plain_text",
     icon: "bot",
@@ -526,11 +589,35 @@ type SubagentDetailMapper = (
   outputText?: string,
 ) => ProviderToolCallDetail | undefined;
 
+function runWorkflowPlainTextDetail(
+  input: JsonValue,
+  outputText?: string,
+): ProviderToolCallDetail | undefined {
+  const record = isPlainRecord(input) ? input : undefined;
+  const description = record ? optionalString(record, "Description") : undefined;
+  const scriptPath = record ? optionalString(record, "ScriptPath") : undefined;
+  const cwd = record ? optionalString(record, "Cwd") : undefined;
+  const trimmedOutput = nonEmpty(outputText);
+  if (!description && !scriptPath && !trimmedOutput) return undefined;
+  const headerLines = [
+    scriptPath ? `Script: ${scriptPath}` : null,
+    cwd ? `Cwd: ${cwd}` : null,
+  ].filter(Boolean);
+  const sections = [headerLines.join("\n"), description, trimmedOutput].filter(Boolean);
+  return {
+    type: "plain_text",
+    icon: "bot",
+    label: description ?? scriptPath ?? "Run workflow",
+    ...(sections.length > 0 ? { text: sections.join("\n\n") } : {}),
+  };
+}
+
 const subagentToolDetails: Record<string, SubagentDetailMapper> = {
   invoke_subagent: invokeSubagentPlainTextDetail,
   send_message: sendMessagePlainTextDetail,
   manage_subagents: manageSubagentsPlainTextDetail,
   define_subagent: defineSubagentPlainTextDetail,
+  run_workflow: runWorkflowPlainTextDetail,
   swarm: swarmPlainTextDetail,
   post_message: postMessagePlainTextDetail,
   read_board: readBoardPlainTextDetail,

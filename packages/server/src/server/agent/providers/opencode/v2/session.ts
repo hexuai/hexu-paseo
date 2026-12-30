@@ -522,7 +522,10 @@ export class OpenCodeV2Session implements AgentSession {
   }
   async setMode(modeId: string) {
     await this.reconnectIfExited();
-    await this.client.session.switchAgent({ sessionID: this.id, agent: modeId });
+    await this.client.session.switchAgent(
+      { sessionID: this.id, agent: modeId },
+      { signal: AbortSignal.timeout(30_000) },
+    );
     this.info.agent = modeId;
     this.publishMode(modeId);
   }
@@ -538,10 +541,13 @@ export class OpenCodeV2Session implements AgentSession {
   }
   async setModel(model: string | null) {
     await this.reconnectIfExited();
+    const request = { signal: AbortSignal.timeout(30_000) };
     const location = { directory: this.config.cwd };
-    const selected = model ? modelRef(model) : (await this.client.model.default({ location })).data;
+    const selected = model
+      ? modelRef(model)
+      : (await this.client.model.default({ location }, request)).data;
     if (!selected) throw new Error("OpenCode has no default model");
-    const catalog = await this.client.model.list({ location });
+    const catalog = await this.client.model.list({ location }, request);
     const target = catalog.data.find(
       (entry) =>
         entry.enabled && entry.providerID === selected.providerID && entry.id === selected.id,
@@ -558,7 +564,7 @@ export class OpenCodeV2Session implements AgentSession {
       providerID: selected.providerID,
       ...(variant ? { variant } : {}),
     };
-    await this.client.session.switchModel({ sessionID: this.id, model: nextModel });
+    await this.client.session.switchModel({ sessionID: this.id, model: nextModel }, request);
     this.info.model = nextModel;
     this.config.model = model ?? undefined;
     this.config.thinkingOptionId = variant;
@@ -586,7 +592,10 @@ export class OpenCodeV2Session implements AgentSession {
     const model = this.info.model;
     if (!model) throw new Error("Select an OpenCode model before changing its variant");
     const nextModel = modelRef(`${model.providerID}/${model.id}`, variant);
-    await this.client.session.switchModel({ sessionID: this.id, model: nextModel });
+    await this.client.session.switchModel(
+      { sessionID: this.id, model: nextModel },
+      { signal: AbortSignal.timeout(30_000) },
+    );
     this.config.thinkingOptionId = nextModel.variant;
     await this.refreshInfo();
     this.emit({
@@ -961,7 +970,11 @@ export class OpenCodeV2Session implements AgentSession {
       );
     this.unbind?.();
     try {
-      if (!this.persist) await this.client.session.remove({ sessionID: this.id });
+      if (!this.persist) {
+        await this.client.session
+          .remove({ sessionID: this.id }, { signal: AbortSignal.timeout(2_000) })
+          .catch(() => undefined);
+      }
     } finally {
       await this.mcp?.close();
       await this.processHost?.leave();

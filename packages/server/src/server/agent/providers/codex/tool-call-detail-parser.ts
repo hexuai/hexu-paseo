@@ -154,6 +154,110 @@ function deriveCodexSpeakDetail(input: unknown): ToolCallDetail | undefined {
   };
 }
 
+function nonEmptyCodexString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readFirstCodexString(
+  record: Record<string, unknown> | null,
+  keys: readonly string[],
+): string | undefined {
+  if (!record) return undefined;
+  for (const key of keys) {
+    const value = nonEmptyCodexString(record[key]);
+    if (value) return value;
+  }
+  return undefined;
+}
+
+function readSingleCodexThreadId(
+  record: Record<string, unknown> | null,
+  listKeys: readonly string[],
+): string | undefined {
+  if (!record) return undefined;
+  for (const key of listKeys) {
+    const value = record[key];
+    if (!Array.isArray(value)) continue;
+    const ids = value.map(nonEmptyCodexString).filter((id): id is string => id !== undefined);
+    if (ids.length === 1) return ids[0];
+  }
+  return undefined;
+}
+
+function deriveCodexCollabDetail(
+  name: string,
+  input: unknown,
+  output: unknown,
+): ToolCallDetail | undefined {
+  const inputRecord = isRecord(input) ? input : null;
+  const outputRecord = isRecord(output) ? output : null;
+  const subAgentType = (() => {
+    switch (name) {
+      case "send_input":
+      case "sendInput":
+        return "Message sub-agent";
+      case "wait_agent":
+      case "waitAgent":
+        return "Wait for sub-agent";
+      case "close_agent":
+      case "closeAgent":
+        return "Close sub-agent";
+      case "resume_agent":
+      case "resumeAgent":
+        return "Resume sub-agent";
+      default:
+        return (
+          readFirstCodexString(inputRecord, [
+            "nickname",
+            "agent_nickname",
+            "agentNickname",
+            "agent_role",
+            "agentRole",
+            "agent_type",
+            "agentType",
+          ]) ??
+          readFirstCodexString(outputRecord, [
+            "nickname",
+            "agent_nickname",
+            "agentNickname",
+            "agent_role",
+            "agentRole",
+            "agent_type",
+            "agentType",
+          ]) ??
+          "Sub-agent"
+        );
+    }
+  })();
+
+  const description = readFirstCodexString(inputRecord, ["message", "prompt", "description"]);
+  const childSessionId =
+    readFirstCodexString(outputRecord, [
+      "new_thread_id",
+      "newThreadId",
+      "agent_id",
+      "agentId",
+      "thread_id",
+      "threadId",
+      "id",
+    ]) ??
+    readFirstCodexString(inputRecord, ["id", "agent_id", "agentId", "thread_id", "threadId"]) ??
+    readSingleCodexThreadId(inputRecord, ["ids", "receiver_thread_ids", "receiverThreadIds"]) ??
+    readSingleCodexThreadId(outputRecord, ["receiver_thread_ids", "receiverThreadIds"]);
+
+  return {
+    type: "sub_agent",
+    subAgentType,
+    ...(description ? { description } : {}),
+    ...(childSessionId ? { childSessionId } : {}),
+    // COMPAT(subagent-log): remove after 2027-04-30.
+    log: "",
+    actions: [],
+  };
+}
+
 function deriveKnownCodexToolDetail(
   name: string,
   input: unknown,
@@ -185,6 +289,19 @@ function deriveKnownCodexToolDetail(
       return deriveCodexSearchDetail(input, output, "web_search");
     case "speak":
       return deriveCodexSpeakDetail(input);
+    case "spawn_agent":
+    case "spawnAgent":
+    case "send_input":
+    case "sendInput":
+    case "wait_agent":
+    case "waitAgent":
+    case "close_agent":
+    case "closeAgent":
+    case "resume_agent":
+    case "resumeAgent":
+    case "collab_agent_tool_call":
+    case "collabAgentToolCall":
+      return deriveCodexCollabDetail(name, input, output);
     default:
       return undefined;
   }
