@@ -21,6 +21,11 @@ export interface AgentToolDefinition {
   title?: string;
   description: string;
   input: z.ZodType;
+  /**
+   * Puts the tool in the prompt from the start, where the provider would otherwise have the model search for it
+   * first. Costs context in every request. Honored by the Claude provider.
+   */
+  alwaysLoad?: boolean;
   execute(input: unknown, context: AgentToolContext): AgentToolResult | Promise<AgentToolResult>;
 }
 
@@ -29,6 +34,7 @@ export function defineAgentTool<Input extends z.ZodType>(tool: {
   title?: string;
   description: string;
   input: Input;
+  alwaysLoad?: boolean;
   execute(
     input: z.output<Input>,
     context: AgentToolContext,
