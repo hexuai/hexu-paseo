@@ -1,3 +1,4 @@
+import { availableParallelism, loadavg } from "node:os";
 import { EventEmitter } from "node:events";
 import { access } from "node:fs/promises";
 import path from "node:path";
@@ -18,6 +19,7 @@ import {
   pcm16leToFloat32,
 } from "../../../audio.js";
 import { LOCAL_STT_AUTO_COMMIT_SECONDS } from "../config.js";
+import { InterimTranscriber } from "../interim-transcriber.js";
 
 export type LocalComputeDevice = "auto" | "gpu" | "cpu";
 
@@ -37,6 +39,17 @@ interface TranscribeCppLoadedModel {
 }
 
 const SAMPLE_RATE = 16000;
+
+const MAX_CPU_THREADS = 6;
+
+/**
+ * CPU threads for one phrase. They wait for each other in a loop, so a phrase takes many seconds
+ * when other programs hold one of their cores. More than six are no faster. Windows reports no load.
+ */
+export function transcribeCppThreads(cores = availableParallelism(), load = loadavg()[0]): number {
+  const most = Math.min(MAX_CPU_THREADS, Math.max(1, Math.floor(cores / 2)));
+  return Math.min(most, Math.max(2, Math.floor(cores - load)));
+}
 
 function normalizeLanguage(language: string | undefined): string | undefined {
   const trimmed = language?.trim();
@@ -82,7 +95,17 @@ async function loadTranscribeCppModel(
     },
     "transcribe.cpp model initialized",
   );
-  return model as unknown as TranscribeCppLoadedModel;
+  return {
+    async transcribe(pcm, options) {
+      const session = model.createSession({ nThreads: transcribeCppThreads() });
+      try {
+        return await session.run(pcm, options);
+      } finally {
+        session.dispose();
+      }
+    },
+    dispose: () => model.dispose(),
+  };
 }
 
 function joinChunks(chunks: Buffer[], length: number): Buffer {
@@ -131,6 +154,7 @@ export class TranscribeCppSTT implements SpeechToTextProvider {
     logger: pino.Logger;
     language?: string;
     prompt?: string;
+    interimResults?: boolean;
   }): StreamingTranscriptionSession {
     const emitter = new EventEmitter();
     const logger = params.logger.child({ provider: "local", component: "transcribe-cpp-session" });
@@ -142,6 +166,19 @@ export class TranscribeCppSTT implements SpeechToTextProvider {
     const sessionLanguage = params.language ?? this.defaultLanguage;
 
     const ensureModel = () => this.getModel();
+
+    const transcribe = (pcm16: Buffer) =>
+      this.transcribeAudio(pcm16, `audio/pcm;rate=${SAMPLE_RATE}`, sessionLanguage);
+    const interim = params.interimResults
+      ? new InterimTranscriber({
+          sampleRate: SAMPLE_RATE,
+          audio: () => Buffer.concat(pcmChunks, pcmByteLength),
+          transcribe,
+          onText: (transcript) =>
+            emitter.emit("transcript", { segmentId, transcript, isFinal: false }),
+          onError: (err) => logger.warn({ err }, "Live transcription stopped"),
+        })
+      : null;
 
     return {
       requiredSampleRate: SAMPLE_RATE,
@@ -158,6 +195,7 @@ export class TranscribeCppSTT implements SpeechToTextProvider {
         if (chunk.length > 0) {
           pcmChunks.push(chunk);
           pcmByteLength += chunk.length;
+          interim?.append(chunk);
         }
       },
       commit: () => {
@@ -176,11 +214,9 @@ export class TranscribeCppSTT implements SpeechToTextProvider {
 
         void (async () => {
           try {
-            const rt = await this.transcribeAudio(
-              committedPcm16,
-              `audio/pcm;rate=${SAMPLE_RATE}`,
-              sessionLanguage,
-            );
+            const rt = await (interim
+              ? interim.finish(committedPcm16)
+              : transcribe(committedPcm16));
             if (!connected) return;
             emitter.emit("transcript", {
               segmentId: committedId,
@@ -201,9 +237,11 @@ export class TranscribeCppSTT implements SpeechToTextProvider {
         pcmChunks.length = 0;
         pcmByteLength = 0;
         segmentId = uuidv4();
+        interim?.reset();
       },
       close() {
         connected = false;
+        interim?.close();
         pcmChunks.length = 0;
         pcmByteLength = 0;
       },

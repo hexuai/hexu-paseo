@@ -16,6 +16,7 @@ import {
   pcm16leToFloat32,
 } from "../../../audio.js";
 import { LOCAL_STT_AUTO_COMMIT_SECONDS } from "../config.js";
+import { InterimTranscriber } from "../interim-transcriber.js";
 import { SherpaOfflineRecognizerEngine } from "./sherpa-offline-recognizer.js";
 import { SherpaOnlineRecognizerEngine } from "./sherpa-online-recognizer.js";
 
@@ -50,6 +51,7 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
     logger: pino.Logger;
     language?: string;
     prompt?: string;
+    interimResults?: boolean;
   }): StreamingTranscriptionSession {
     const emitter = new EventEmitter();
     const logger = params.logger.child({ provider: "local", component: "parakeet-stt-session" });
@@ -59,6 +61,19 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
     let previousSegmentId: string | null = null;
     const pcmChunks: Buffer[] = [];
     let pcmByteLength = 0;
+
+    const transcribe = (pcm16: Buffer) =>
+      this.transcribeAudio(pcm16, `audio/pcm;rate=${requiredSampleRate}`, params.language);
+    const interim = params.interimResults
+      ? new InterimTranscriber({
+          sampleRate: requiredSampleRate,
+          audio: () => Buffer.concat(pcmChunks, pcmByteLength),
+          transcribe,
+          onText: (transcript) =>
+            emitter.emit("transcript", { segmentId, transcript, isFinal: false }),
+          onError: (err) => logger.warn({ err }, "Live transcription stopped"),
+        })
+      : null;
 
     return {
       requiredSampleRate,
@@ -74,6 +89,7 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
         if (chunk.length > 0) {
           pcmChunks.push(chunk);
           pcmByteLength += chunk.length;
+          interim?.append(chunk);
         }
       },
       commit: () => {
@@ -100,11 +116,9 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
 
         void (async () => {
           try {
-            const rt = await this.transcribeAudio(
-              committedPcm16,
-              `audio/pcm;rate=${requiredSampleRate}`,
-              params.language,
-            );
+            const rt = await (interim
+              ? interim.finish(committedPcm16)
+              : transcribe(committedPcm16));
             if (!connected) {
               return;
             }
@@ -131,9 +145,11 @@ export class SherpaOnnxParakeetSTT implements SpeechToTextProvider {
         pcmChunks.length = 0;
         pcmByteLength = 0;
         segmentId = uuidv4();
+        interim?.reset();
       },
       close() {
         connected = false;
+        interim?.close();
         pcmChunks.length = 0;
         pcmByteLength = 0;
       },
