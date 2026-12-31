@@ -61,6 +61,8 @@ export interface SpeechToTextProvider {
     logger: pino.Logger;
     language?: string;
     prompt?: string;
+    /** Also emit text that is not final while audio arrives, where the provider can. */
+    interimResults?: boolean;
   }): StreamingTranscriptionSession;
 }
 
