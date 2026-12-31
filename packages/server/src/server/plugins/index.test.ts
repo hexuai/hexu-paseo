@@ -727,6 +727,52 @@ export default function contribute(server) {
     await service.stopAllPlugins();
   });
 
+  it("keeps Antigravity launches out of the default home during a routing failure", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
+    roots.push(home);
+    const gated = createGatedRuntime();
+    const id = "paseo-subscriptions";
+    const service = createService(
+      home,
+      { [id]: { source: "directory", path: "/plugins/subscriptions" } },
+      { runtime: gated.runtime, startupGraceMs: 1 },
+    );
+    await service.start();
+    const request = {
+      agentId: "agent",
+      workspaceId: null,
+      provider: "antigravity",
+      cwd: home,
+      reason: "resume" as const,
+      purpose: "interactive" as const,
+      title: null,
+      background: false,
+      labels: {},
+      metadata: { "subscriptions.agent": "agent" },
+      capabilities: {
+        tools: false,
+        disabledTools: [],
+        appendSystemPrompt: false,
+        mcpServers: false,
+      },
+      env: {},
+      tools: [],
+      mcpServers: {},
+    };
+    const opening = service.openSession(request);
+    const creating = service.openSession({ ...request, reason: "create", metadata: {} });
+    await service.openSession({ ...request, provider: "other", metadata: {} });
+    gated.fail(id, new Error("compiler crashed"));
+    await expect(opening).rejects.toThrow("Paseo Subscriptions");
+    await expect(creating).rejects.toThrow("Paseo Subscriptions");
+    await service.pendingStarts;
+    await expect(service.openSession(request)).rejects.toThrow("Paseo Subscriptions");
+    gated.finish(id);
+    await service.reloadPlugin(id);
+    await expect(service.openSession(request)).resolves.toMatchObject({ agentId: "agent" });
+    await service.stopAllPlugins();
+  });
+
   it("returns after the grace period and publishes slow plugins when they start", async () => {
     const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
     roots.push(home);
