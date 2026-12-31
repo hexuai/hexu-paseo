@@ -2087,6 +2087,7 @@ declare function defineAgentTool<Input extends z.ZodType>(tool: {
   title?: string;
   description: string;
   input: Input;
+  alwaysLoad?: boolean;
   execute(
     input: z.output<Input>,
     context: AgentToolContext,
@@ -2106,6 +2107,10 @@ interface AgentToolResult {
 | `paseo`           | SDK connected to this daemon                                                                        |
 | `notifications`   | `PluginNotifications` handle (`notifications.send(...)`) for sending user notifications             |
 | `signal`          | Abort signal for this tool call; pass it to file operations or external requests                    |
+
+`alwaysLoad` puts the tool in the prompt from the start. Claude otherwise searches for it before the
+first call, which takes an extra model step. It costs context in every request, so set it only on
+tools where that delay matters.
 
 `execute` runs in the plugin process. Closures and the original Zod schema stay there; only tool
 metadata and call inputs/results cross the process boundary. Paseo validates input before calling

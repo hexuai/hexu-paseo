@@ -1690,6 +1690,7 @@ declare function defineAgentTool<Input extends z.ZodType>(tool: {
   title?: string;
   description: string;
   input: Input;
+  alwaysLoad?: boolean;
   execute(
     input: z.output<Input>,
     context: AgentToolContext,
@@ -1709,6 +1710,9 @@ interface AgentToolResult {
 | `paseo`         | 已连接到此 daemon 的 SDK                                                                            |
 | `notifications` | `PluginNotifications` 句柄（`notifications.send(...)`），用于向用户发送通知                         |
 | `signal`        | 此次工具调用的中止信号；请把它传给文件操作或外部请求                                                |
+
+`alwaysLoad` 从一开始就把工具放入提示词。否则 Claude 会在首次调用前先搜索该工具，多花一次模型
+步骤。它会占用每个请求的上下文，因此只应用于在意这一延迟的工具。
 
 `execute` 在插件进程中运行。闭包和原始 Zod schema 保留在该进程中；只有工具元数据和调用的
 输入、结果会跨进程传递。Paseo 在调用 `execute` 前验证输入。无效输入会将 schema 问题返回给
