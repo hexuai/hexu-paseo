@@ -448,6 +448,7 @@ describe("command center archived previews", () => {
         rankWorkspaces: createWorkspaceRanker(),
         visitOrder: [],
         workspaces,
+        managers: [],
         archived: [],
         archivedPreview: archivedHead(9),
         archivedAgentsExpanded: false,
