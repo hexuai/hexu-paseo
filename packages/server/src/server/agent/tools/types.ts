@@ -48,6 +48,8 @@ export interface PaseoToolConfig {
   inputSchema?: z.ZodRawShape | z.ZodType;
   outputSchema?: PaseoToolOutputSchema;
   inlineImageOutput?: PaseoToolInlineImageOutput;
+  /** The model gets the tool without searching for it. */
+  alwaysLoad?: boolean;
 }
 
 export interface PaseoToolDefinition extends PaseoToolConfig {
