@@ -1,3 +1,4 @@
+import { availableParallelism, loadavg } from "node:os";
 import { EventEmitter } from "node:events";
 import { access } from "node:fs/promises";
 import path from "node:path";
@@ -38,6 +39,17 @@ interface TranscribeCppLoadedModel {
 }
 
 const SAMPLE_RATE = 16000;
+
+const MAX_CPU_THREADS = 6;
+
+/**
+ * CPU threads for one phrase. They wait for each other in a loop, so a phrase takes many seconds
+ * when other programs hold one of their cores. More than six are no faster. Windows reports no load.
+ */
+export function transcribeCppThreads(cores = availableParallelism(), load = loadavg()[0]): number {
+  const most = Math.min(MAX_CPU_THREADS, Math.max(1, Math.floor(cores / 2)));
+  return Math.min(most, Math.max(2, Math.floor(cores - load)));
+}
 
 function normalizeLanguage(language: string | undefined): string | undefined {
   const trimmed = language?.trim();
@@ -83,7 +95,17 @@ async function loadTranscribeCppModel(
     },
     "transcribe.cpp model initialized",
   );
-  return model as unknown as TranscribeCppLoadedModel;
+  return {
+    async transcribe(pcm, options) {
+      const session = model.createSession({ nThreads: transcribeCppThreads() });
+      try {
+        return await session.run(pcm, options);
+      } finally {
+        session.dispose();
+      }
+    },
+    dispose: () => model.dispose(),
+  };
 }
 
 function joinChunks(chunks: Buffer[], length: number): Buffer {
