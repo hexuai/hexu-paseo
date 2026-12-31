@@ -384,6 +384,7 @@ export class LocalSpeechWorkerRuntime {
     const model = message.kind === "voiceStt" ? "voice" : "dictation";
     const session = this.getSttProvider(modelsDir, message.config, model).createSession({
       logger: this.logger,
+      interimResults: model === "dictation",
     });
     this.trackTranscriptionSession(message.sessionId, session);
     await session.connect();
