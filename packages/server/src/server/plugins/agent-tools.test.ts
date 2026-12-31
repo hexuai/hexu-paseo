@@ -23,9 +23,11 @@ test("agent tool schemas survive the process boundary and catalog round trip", (
     name: "create_issue",
     description: "Create",
     input,
+    alwaysLoad: true,
     execute: () => ({ text: "done" }),
   });
   const metadata = JSON.parse(JSON.stringify(serializeAgentTool(tool)));
+  expect(metadata.alwaysLoad).toBe(true);
   const restored = z.fromJSONSchema(metadata.inputSchema);
   expect(
     serializePaseoToolInputParameters({

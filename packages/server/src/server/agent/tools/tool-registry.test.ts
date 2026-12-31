@@ -1,3 +1,4 @@
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { DAEMON_PERMISSIONS } from "@getpaseo/protocol/messages";
 import pino from "pino";
 import { describe, expect, test } from "vitest";
@@ -26,6 +27,7 @@ function createMinimalDeps(
       title: "Demo plugin tool",
       description: "Contributed by plugin",
       inputSchema: { type: "object", properties: {} },
+      alwaysLoad: true,
     },
   ];
   const agentManager = {
@@ -219,6 +221,20 @@ describe("Paseo Tool Registry grouping, scope, and permission metadata", () => {
     expect(catalog.getTool("create_schedule")).toBeDefined();
     expect(catalog.getTool("create_heartbeat")).toBeDefined();
     expect(catalog.getTool("demo_plugin_tool")).toBeDefined();
+  });
+
+  test("the tool list marks only tools that skip the tool search", async () => {
+    const server = await createAgentMcpServer(createMinimalDeps({ callerAgentId: "agent-1" }));
+    const client = new Client({ name: "test", version: "1" });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    const { tools } = await client.listTools();
+    await client.close();
+
+    expect(tools.length).toBeGreaterThan(1);
+    expect(
+      tools.filter((tool) => tool._meta?.["anthropic/alwaysLoad"]).map((tool) => tool.name),
+    ).toEqual(["demo_plugin_tool"]);
   });
 
   test("keeps voice speak tool and plugin tools available when all built-in groups are disabled", () => {
