@@ -1,10 +1,31 @@
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
+import { resolveNativeHelper } from "../src/server/native-helper-path.js";
 
-/**
- * Resolves the native `paseo-worker` binary at spawn time so a worker hot-reload picks up a newly
- * activated release under `opt/hexu/current` instead of respawning the old release directory.
- */
+function resolveActiveReleaseDirectory(optDir: string): string | null {
+  if (path.basename(optDir) !== "hexu") return null;
+  const current = path.join(optDir, "current");
+  try {
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink() || stat.isDirectory()) return current;
+    if (!stat.isFile()) return null;
+    const release = readFileSync(current, "utf8").trim();
+    if (!release || release === "." || release === ".." || /[\\/]/.test(release)) return null;
+    return path.join(optDir, release);
+  } catch {
+    return null;
+  }
+}
+
+function realPathIfAvailable(file: string): string {
+  try {
+    return realpathSync(file);
+  } catch {
+    return file;
+  }
+}
+
+/** Resolve the worker again on every spawn so an activated release can take over. */
 export function resolveNativeWorkerBinary(
   options: {
     execPath?: string;
@@ -13,53 +34,15 @@ export function resolveNativeWorkerBinary(
   } = {},
 ): string {
   const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const workerName = platform === "win32" ? "paseo-worker.exe" : "paseo-worker";
-
-  const envWorker = env.PASEO_WORKER_BIN?.trim();
-  if (envWorker && existsSync(envWorker)) {
-    try {
-      return realpathSync(envWorker);
-    } catch {
-      return envWorker;
-    }
-  }
+  const explicitWorker = (options.env ?? process.env).PASEO_WORKER_BIN?.trim();
+  if (explicitWorker && existsSync(explicitWorker)) return realPathIfAvailable(explicitWorker);
 
   const execPath = (options.execPath ?? process.execPath).replace(/ \(deleted\)$/, "");
   const releaseDir = path.dirname(execPath);
-  const optDir = path.dirname(releaseDir);
-
-  if (path.basename(optDir) === "hexu") {
-    const current = path.join(optDir, "current");
-    if (existsSync(current)) {
-      let candidate: string | null = null;
-      try {
-        const stat = lstatSync(current);
-        if (stat.isSymbolicLink() || stat.isDirectory()) {
-          candidate = path.join(current, workerName);
-        } else if (stat.isFile()) {
-          const releaseName = readFileSync(current, "utf8").trim();
-          if (
-            releaseName.length > 0 &&
-            releaseName !== "." &&
-            releaseName !== ".." &&
-            !/[\\/]/.test(releaseName)
-          ) {
-            candidate = path.join(optDir, releaseName, workerName);
-          }
-        }
-      } catch {
-        candidate = null;
-      }
-      if (candidate && existsSync(candidate)) {
-        try {
-          return realpathSync(candidate);
-        } catch {
-          return candidate;
-        }
-      }
-    }
+  const active = resolveActiveReleaseDirectory(path.dirname(releaseDir));
+  if (active) {
+    const worker = resolveNativeHelper(active, "worker", platform);
+    if (existsSync(worker)) return realPathIfAvailable(worker);
   }
-
-  return path.join(releaseDir, workerName);
+  return resolveNativeHelper(releaseDir, "worker", platform);
 }

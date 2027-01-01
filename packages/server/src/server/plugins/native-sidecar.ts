@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn, type StdioOptions } from "node:child_process";
 import path from "node:path";
+import { resolveNativeHelper } from "../native-helper-path.js";
 import { resolvePaseoHome } from "../paseo-home.js";
 import { attachNativeSidecarCodec } from "./native-sidecar-codec.js";
 
@@ -15,7 +16,7 @@ export const NATIVE_PLUGIN_CACHE_ENV = "PASEO_NATIVE_PLUGIN_CACHE";
 export function spawnNativeCompiler(stdio: StdioOptions): ChildProcess {
   const root = path.join(path.dirname(process.execPath), "plugin-runtime");
   const exe = process.platform === "win32" ? ".exe" : "";
-  return spawnNativeSidecar(path.join(root, `paseo-plugin-compiler${exe}`), stdio, {
+  return spawnNativeSidecar(resolveNativeHelper(root, "plugin-compiler"), stdio, {
     ...process.env,
     ESBUILD_BINARY_PATH: path.join(root, `esbuild${exe}`),
     [NATIVE_PLUGIN_CACHE_ENV]: path.join(resolvePaseoHome(), "native-plugins"),

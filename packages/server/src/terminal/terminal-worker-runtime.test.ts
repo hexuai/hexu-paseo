@@ -74,6 +74,9 @@ function restoreWriteAccess(directory: string): void {
 // Inside the 3 s delete retry window, and well past one delete attempt on a small copy.
 const DELETABLE_AGAIN_AFTER_MS = 300;
 
+const extensions: Partial<Record<NodeJS.Platform, string>> = { darwin: "dylib", win32: "dll" };
+const ptyExtension = extensions[process.platform] ?? "so";
+
 describe("terminal worker runtime copy", () => {
   it("copies the bundle, its shell integration and this platform's node-pty into the home", () => {
     const home = makeDir("tw-runtime-home-");
@@ -108,12 +111,7 @@ describe("terminal worker runtime copy", () => {
     const { bundleDirectory } = makeSources();
     const bundleName =
       process.platform === "win32" ? "paseo-terminal-worker.exe" : "paseo-terminal-worker";
-    const library =
-      process.platform === "darwin"
-        ? "libpaseo-pty.dylib"
-        : process.platform === "win32"
-          ? "libpaseo-pty.dll"
-          : "libpaseo-pty.so";
+    const library = `libpaseo-pty.${ptyExtension}`;
     writeFileSync(path.join(bundleDirectory, bundleName), "native worker", {
       mode: 0o755,
     });
@@ -137,6 +135,26 @@ describe("terminal worker runtime copy", () => {
     expect(
       existsSync(path.join(path.dirname(second.scriptPath), "shell-integration", "zsh", ".zshenv")),
     ).toBe(true);
+  });
+
+  it("stages the worker and PTY library from a Hexu package", () => {
+    const paseoHome = makeDir("tw-hexu-home-");
+    const { bundleDirectory } = makeSources();
+    const worker =
+      process.platform === "win32"
+        ? "hexu-paseo-terminal-worker.exe"
+        : "hexu-paseo-terminal-worker";
+    const library = `libhexu-paseo-pty.${ptyExtension}`;
+    writeFileSync(path.join(bundleDirectory, worker), "hexu worker", { mode: 0o755 });
+    writeFileSync(path.join(bundleDirectory, library), "hexu pty");
+    const { scriptPath } = preparePorfforTerminalWorkerRuntime({
+      paseoHome,
+      paseoVersion: "1.0.0",
+      bundleDirectory,
+    });
+    expect(path.basename(scriptPath)).toBe(worker);
+    expect(readFileSync(scriptPath, "utf8")).toBe("hexu worker");
+    expect(readFileSync(path.join(path.dirname(scriptPath), library), "utf8")).toBe("hexu pty");
   });
 
   it("reuses a finished copy of the same content and makes a new one for a different build", () => {

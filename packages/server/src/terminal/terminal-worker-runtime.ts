@@ -1,3 +1,4 @@
+import { resolveNativeHelper } from "../server/native-helper-path.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -223,16 +224,13 @@ export function preparePorfforTerminalWorkerRuntime(input: {
   paseoVersion: string;
   bundleDirectory: string;
 }): TerminalWorkerEntry {
-  const bundleName =
-    process.platform === "win32" ? "paseo-terminal-worker.exe" : "paseo-terminal-worker";
-  const library =
-    process.platform === "darwin"
-      ? "libpaseo-pty.dylib"
-      : process.platform === "win32"
-        ? "libpaseo-pty.dll"
-        : "libpaseo-pty.so";
+  const bundleName = path.basename(resolveNativeHelper(input.bundleDirectory, "terminal-worker"));
+  const extensions: Partial<Record<NodeJS.Platform, string>> = { darwin: "dylib", win32: "dll" };
+  const extension = extensions[process.platform] ?? "so";
   // A static worker contains the library.
-  const libraries = existsSync(path.join(input.bundleDirectory, library)) ? [library] : [];
+  const libraries = [`libhexu-paseo-pty.${extension}`, `libpaseo-pty.${extension}`].filter((name) =>
+    existsSync(path.join(input.bundleDirectory, name)),
+  );
   const entries = [bundleName, ...libraries, "shell-integration"];
   const hash = createHash("sha256");
   const stagedFiles: StagedFile[] = [];

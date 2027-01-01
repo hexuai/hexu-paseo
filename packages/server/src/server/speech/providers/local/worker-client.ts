@@ -1,3 +1,4 @@
+import { resolveNativeHelper } from "../../../native-helper-path.js";
 import { fork, spawn } from "node:child_process";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -138,9 +139,8 @@ function resolveWorkerExecArgv(): string[] {
 export function forkLocalSpeechWorker(forkChild: typeof fork = fork): LocalSpeechWorkerProcess {
   const env = { ...process.env };
   if (process.versions.v8 === "0.0.0") {
-    const workerExe =
-      process.platform === "win32" ? "paseo-speech-worker.exe" : "paseo-speech-worker";
-    return spawn(path.join(path.dirname(process.execPath), workerExe), [], {
+    const worker = resolveNativeHelper(path.dirname(process.execPath), "speech-worker");
+    return spawn(worker, [], {
       env,
       serialization: "advanced",
       stdio: ["ignore", "ignore", "pipe", "ipc"],

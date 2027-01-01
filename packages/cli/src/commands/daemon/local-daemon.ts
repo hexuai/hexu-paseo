@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { startDaemonInstance, resolvePaseoHome } from "@getpaseo/server/daemon-control";
+import { resolveNativeHelper } from "@getpaseo/server/native-helper-path";
 import { sourceLoaderExecArgv } from "@getpaseo/server/source-loader";
 const require = createRequire(import.meta.url);
 function resolveServerRunnerFromDir(currentDir: string): string | null {
@@ -64,10 +65,7 @@ export async function launchLocalDaemon(options: {
     return await startDaemonInstance({
       home: resolvePaseoHome({ PASEO_HOME: options.home }),
       command: native
-        ? path.join(
-            path.dirname(process.execPath),
-            process.platform === "win32" ? "paseo-daemon.exe" : "paseo-daemon",
-          )
+        ? resolveNativeHelper(path.dirname(process.execPath), "daemon")
         : process.execPath,
       args: native ? [] : [...sourceLoaderExecArgv(entry), entry],
       env: process.env,
