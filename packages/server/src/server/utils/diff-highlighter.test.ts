@@ -1259,6 +1259,9 @@ describe("diff-highlighter budget and reconstruction helpers", () => {
     expect(hasOversizedLine(`${"a".repeat(10_000)}\n${"b".repeat(10_000)}\n`)).toBe(false);
     expect(hasOversizedLine(`${"a".repeat(10_000)}\n${"b".repeat(10_001)}`)).toBe(true);
     expect(hasOversizedLine(`short\n${"x".repeat(10_001)}\nshort`)).toBe(true);
+    const prefix = "short\n".repeat(4_000);
+    expect(hasOversizedLine(prefix + "x".repeat(10_000))).toBe(false);
+    expect(hasOversizedLine(prefix + "x".repeat(10_001))).toBe(true);
   });
 
   it("buildFileContent reconstructs unsorted and sparse line maps with blank gap lines", () => {

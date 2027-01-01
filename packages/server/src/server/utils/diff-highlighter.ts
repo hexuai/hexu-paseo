@@ -555,15 +555,17 @@ export function buildFileContent(lineMap: Map<number, string>): string {
 }
 
 export function hasOversizedLine(content: string): boolean {
-  const len = content.length;
-  if (len <= MAX_DIFF_HIGHLIGHT_LINE_CHARS) return false;
   let lineStart = 0;
-  while (lineStart <= len) {
-    const newlineIndex = content.indexOf("\n", lineStart);
-    const lineEnd = newlineIndex === -1 ? len : newlineIndex;
-    if (lineEnd - lineStart > MAX_DIFF_HIGHLIGHT_LINE_CHARS) return true;
-    if (newlineIndex === -1) return false;
-    lineStart = newlineIndex + 1;
+  while (content.length - lineStart > MAX_DIFF_HIGHLIGHT_LINE_CHARS) {
+    const first = content.indexOf("\n", lineStart);
+    if (first < 0 || first - lineStart > MAX_DIFF_HIGHLIGHT_LINE_CHARS) return true;
+    if (first - lineStart > MAX_DIFF_HIGHLIGHT_LINE_CHARS / 2) {
+      lineStart = first + 1;
+      continue;
+    }
+    // Every complete line up to the last newline in this window fits the limit.
+    const newline = content.lastIndexOf("\n", lineStart + MAX_DIFF_HIGHLIGHT_LINE_CHARS);
+    lineStart = newline + 1;
   }
   return false;
 }
