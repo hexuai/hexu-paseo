@@ -60,6 +60,7 @@ interface ScheduleRetryTimerOptions {
 }
 
 interface ReconcileCandidate extends ActiveWorkspaceCandidate {
+  resolvedCwd: string;
   hasSubscriptionDescriptor: boolean;
   descriptorMissingGitRuntime: boolean;
   descriptorMissingGithubRuntime: boolean;
@@ -394,7 +395,7 @@ export function createWorkspaceObservationCoordinator(
   }
 
   function applyRuntimeStateToCandidate(candidate: ReconcileCandidate, nowMs: number): void {
-    const resolvedCwd = resolve(candidate.workspaceDirectory);
+    const resolvedCwd = candidate.resolvedCwd;
     const runtimeSnapshot = deps.getRuntimeSnapshot(resolvedCwd);
     const cwdState = cwdStateByCwd.get(resolvedCwd);
     const isStale = deps.isRuntimeSnapshotStale(resolvedCwd);
@@ -466,11 +467,10 @@ export function createWorkspaceObservationCoordinator(
   }
 
   function pruneInactiveCwdTracking(candidates: readonly ReconcileCandidate[]): void {
+    if (cwdStateByCwd.size === 0) return;
     // Prune per-cwd hydration tracking when no active workspace still points at a directory,
     // so a newly created workspace reusing a removed workspace's path hydrates cleanly.
-    const activeCwds = new Set(
-      candidates.map((candidate) => resolve(candidate.workspaceDirectory)),
-    );
+    const activeCwds = new Set(candidates.map((candidate) => candidate.resolvedCwd));
     let prunedRetry = false;
     for (const [cwd, state] of Array.from(cwdStateByCwd.entries())) {
       if (!activeCwds.has(cwd)) {
@@ -509,7 +509,7 @@ export function createWorkspaceObservationCoordinator(
       if (isBackground || isDirectoryOnly || missingSubscriptionDescriptor) {
         continue;
       }
-      const resolvedCwd = resolve(candidate.workspaceDirectory);
+      const resolvedCwd = candidate.resolvedCwd;
       const isExcluded = excludedCwds.has(resolvedCwd);
       const alreadyHandled = emittedThisPass.has(resolvedCwd);
       const isStale = deps.isRuntimeSnapshotStale(resolvedCwd);
@@ -544,17 +544,26 @@ export function createWorkspaceObservationCoordinator(
     if (!deps.hasWorkspaceSubscriptions()) {
       return false;
     }
-    const activeForegroundGitCwds = new Set<string>();
-    for (const candidate of candidates) {
-      if (!candidate.background && candidate.workspaceKind !== "directory") {
-        activeForegroundGitCwds.add(resolve(candidate.workspaceDirectory));
-      }
-    }
+    let activeForegroundGitCwds: Set<string> | undefined;
     const newlyExitedCwds = new Set<string>();
     for (const [previousCwd, state] of cwdStateByCwd.entries()) {
-      const leftLiveWatch = state.inPreviousLiveWatch && !nextLiveGitCwds.has(previousCwd);
-      const isForegroundGit = activeForegroundGitCwds.has(previousCwd);
-      if (leftLiveWatch && isForegroundGit && !state.needsForcedRefresh) {
+      if (
+        !state.inPreviousLiveWatch ||
+        nextLiveGitCwds.has(previousCwd) ||
+        state.needsForcedRefresh
+      ) {
+        continue;
+      }
+      // Most passes have no exits. Index foreground directories only on the first exit.
+      if (!activeForegroundGitCwds) {
+        activeForegroundGitCwds = new Set();
+        for (const candidate of candidates) {
+          if (!candidate.background && candidate.workspaceKind !== "directory") {
+            activeForegroundGitCwds.add(candidate.resolvedCwd);
+          }
+        }
+      }
+      if (activeForegroundGitCwds.has(previousCwd)) {
         state.needsForcedRefresh = true;
         clearCwdRetryTracking(previousCwd);
         newlyExitedCwds.add(previousCwd);
@@ -562,7 +571,7 @@ export function createWorkspaceObservationCoordinator(
     }
     if (newlyExitedCwds.size > 0) {
       for (const candidate of candidates) {
-        if (newlyExitedCwds.has(resolve(candidate.workspaceDirectory))) {
+        if (newlyExitedCwds.has(candidate.resolvedCwd)) {
           candidate.needsForcedRefresh = true;
         }
       }
@@ -919,6 +928,7 @@ function mergeSubscriptionDescriptor(
     candidatesById.set(workspace.id, {
       id: workspace.id,
       workspaceDirectory: workspace.workspaceDirectory ?? "",
+      resolvedCwd: resolve(workspace.workspaceDirectory ?? ""),
       workspaceKind: workspace.workspaceKind,
       background: workspace.background ?? false,
       pinnedAt: workspace.pinnedAt ?? null,
@@ -964,6 +974,7 @@ function mergePersistedTarget(
   if (!existing) {
     candidatesById.set(target.id, {
       ...target,
+      resolvedCwd: resolve(target.workspaceDirectory),
       hasSubscriptionDescriptor: false,
       descriptorMissingGitRuntime: false,
       descriptorMissingGithubRuntime: false,
