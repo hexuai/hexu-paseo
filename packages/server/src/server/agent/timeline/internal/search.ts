@@ -52,7 +52,8 @@ export async function* readSearchBatches(
   }
 }
 
-const NON_PLAIN_TEXT_RE = /[^a-zA-Z0-9 ]/;
+const NON_PLAIN_TEXT_RE = /[^a-zA-Z0-9 ,.!?:;'"]/;
+const ORDERED_LIST_RE = /^ {0,3}[0-9]{1,9}\.(?: |$)/;
 const NON_ASCII_RE = /[\u0080-\uffff]/;
 const REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
 const WHITESPACE_RE = /\s+/;
@@ -191,9 +192,10 @@ function resolveMessageMarkdown(
   raw: string,
   type: string,
 ): MarkdownIt | Promise<MarkdownIt> | undefined {
-  // Single-line letters, digits, and spaces cannot introduce markup, and
-  // stripping an indented code block's leading spaces cannot change a trimmed query.
-  if (type !== "assistant_message" || !NON_PLAIN_TEXT_RE.test(raw)) return undefined;
+  // In this single-line alphabet only a numbered list can hide non-space characters.
+  // Indented code strips leading spaces, which cannot affect a trimmed query.
+  if (type !== "assistant_message") return undefined;
+  if (!NON_PLAIN_TEXT_RE.test(raw) && !ORDERED_LIST_RE.test(raw)) return undefined;
   return loadedMarkdown ?? loadMarkdown();
 }
 
@@ -222,8 +224,7 @@ export async function matchTimelineSearchRow(
   const raw = stripSearchCarriageReturns(item.text);
   if (!mayContainQuery(raw, compiled.terms)) return null;
   const resolvedMarkdown = resolveMessageMarkdown(raw, item.type);
-  const markdown =
-    resolvedMarkdown instanceof Promise ? await resolvedMarkdown : resolvedMarkdown;
+  const markdown = resolvedMarkdown instanceof Promise ? await resolvedMarkdown : resolvedMarkdown;
   const count = countMessageMatches(raw, compiled, markdown);
   if (!count) return null;
   return {

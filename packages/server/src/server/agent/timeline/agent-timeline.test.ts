@@ -2592,6 +2592,20 @@ describe.each(
     expect(searchRes.locations).toEqual([]);
   });
 
+  it("searches sentence punctuation but skips ordered list markers", async () => {
+    const timeline = createTimeline();
+    const scope = root("search-punctuation");
+    await timeline.create(scope, { epoch: "e-punctuation" });
+    await timeline.append(scope, [
+      { item: { type: "assistant_message", text: "   1. Run the tests.", messageId: "list" } },
+      { item: { type: "assistant_message", text: "Version 1.2 passed!", messageId: "prose" } },
+    ]);
+
+    expect((await timeline.search(scope, { query: "1." })).locations).toEqual([
+      { seq: 2, role: "assistant", count: 1 },
+    ]);
+  });
+
   it("searches formatted assistant text, literal user text, code, and block boundaries", async () => {
     const timeline = createTimeline();
     const scope = root("search-basic");
