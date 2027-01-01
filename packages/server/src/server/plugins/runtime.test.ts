@@ -1235,8 +1235,8 @@ export default function contribute(server: any) { server.registerProvider(provid
     ).toEqual([
       { stream: "stdout", message: "[hexu] Loading plugin" },
       { stream: "stdout", message: "[hexu] Plugin ready" },
-      { stream: "stdout", message: "[paseo] Stopping plugin" },
-      { stream: "stdout", message: "[paseo] Plugin stopped" },
+      { stream: "stdout", message: "[hexu] Stopping plugin" },
+      { stream: "stdout", message: "[hexu] Plugin stopped" },
     ]);
   });
 
@@ -1258,7 +1258,7 @@ export default function contribute(server: any) { server.registerProvider(provid
     const logs = runtime.getLogs("output");
     expect(
       logs
-        .filter((entry) => !entry.message.startsWith("[paseo]"))
+        .filter((entry) => !entry.message.startsWith("[hexu]"))
         .map(({ stream, message }) => ({ stream, message })),
     ).toEqual([
       { stream: "stdout", message: "first" },
@@ -1375,7 +1375,7 @@ export default function contribute(server: any) { server.registerProvider(provid
 
     const captured = runtime
       .getLogs("framing-edge-cases")
-      .filter((entry) => !entry.message.startsWith("[paseo]"))
+      .filter((entry) => !entry.message.startsWith("[hexu]"))
       .map(({ stream, message }) => ({ stream, message }));
 
     expect(captured).toEqual([
@@ -2559,7 +2559,7 @@ export default function contribute(plugin: any) {
     await runtime.stopPluginById("stopping");
 
     expect(runtime.getLogs("stopping").map((entry) => entry.message)).not.toContain(
-      "[paseo] Re-attached plugin session",
+      "[hexu] Re-attached plugin session",
     );
     expect(sessions.active.size).toBe(0);
   });
