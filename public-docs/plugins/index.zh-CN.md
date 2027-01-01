@@ -244,7 +244,7 @@ paseo plugin logs workspace-plugin
 paseo plugin logs workspace-plugin --json
 ```
 
-日志尾部包含 `[paseo]` 的加载、就绪、停止中和已停止条目，以及编译和加载失败信息，并且在重新加载和崩溃后依然保留。客户端的输出留在应用中。保留策略以及哪些内容不应记录，见[调试后端输出](/docs/reference/plugins#debug-backend-output)。
+日志尾部包含 `[hexu]` 的加载、就绪、停止中和已停止条目，以及编译和加载失败信息，并且在重新加载和崩溃后依然保留。客户端的输出留在应用中。保留策略以及哪些内容不应记录，见[调试后端输出](/docs/reference/plugins#debug-backend-output)。
 
 ## 下一步 {#next}
 
