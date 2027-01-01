@@ -75,6 +75,7 @@ async function createWorkingRecipient(options: { olderClient?: boolean } = {}) {
     const sender = await client.createAgent({ provider: "claude", cwd: root });
     await client.sendMessage(recipient.id, "Long work");
     await client.waitForAgentUpsert(recipient.id, (agent) => agent.status === "running");
+    await expect.poll(() => runtime.active, { timeout: 5_000 }).toBe(true);
     return { client, runtime, recipient, sender, close };
   } catch (error) {
     await close();

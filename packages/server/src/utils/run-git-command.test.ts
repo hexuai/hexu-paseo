@@ -290,7 +290,7 @@ describe("runGitCommand", () => {
         cwd: process.cwd(),
         timeout: 100,
       }),
-    ).rejects.toThrow("Git command timed out after 100ms: ugit status");
+    ).rejects.toThrow("Git command timed out after 100ms: git status");
 
     expect(fakeSpawnController.processes[0]?.killed).toBe(true);
     expect(fakeSpawnController.processes[0]?.killSignals).toEqual(["SIGKILL"]);
@@ -332,7 +332,7 @@ describe("runGitCommand", () => {
 
     await expect(timedOut).resolves.toEqual(
       expect.objectContaining({
-        message: "Git command timed out after 20ms: ugit status",
+        message: "Git command timed out after 20ms: git status",
       }),
     );
     await vi.waitFor(() => {
@@ -577,7 +577,7 @@ describe("runGitCommand", () => {
 
     expect(trace).toHaveBeenCalledWith(
       expect.objectContaining({
-        command: "ugit",
+        command: "git",
         args: ["status", "--short"],
         cwd: process.cwd(),
         timeout: 30_000,
@@ -589,7 +589,7 @@ describe("runGitCommand", () => {
     );
     expect(trace).toHaveBeenCalledWith(
       expect.objectContaining({
-        command: "ugit",
+        command: "git",
         args: ["status", "--short"],
         cwd: process.cwd(),
         durationMs: expect.any(Number),
@@ -622,7 +622,7 @@ describe("runGitCommand", () => {
       runGitCommand(["status"], {
         cwd: process.cwd(),
       }),
-    ).rejects.toThrow(/Git command failed: ugit status \(exit code: 1, signal: none\)/);
+    ).rejects.toThrow(/Git command failed: git status \(exit code: 1, signal: none\)/);
 
     await expect(
       runGitCommand(["status"], {

@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { runGitCommand } from "./run-git-command.js";
 import { describe, it, expect, beforeEach, afterEach, afterAll } from "vitest";
 import { execFileSync, execSync, spawnSync } from "child_process";

@@ -574,7 +574,7 @@ describe("ClaudeAgentSession sub-agent sidechain updates", () => {
           : [],
       )
       .map((item) => JSON.stringify(item));
-    expect(runningCards).toHaveLength(1);
+    expect(runningCards, runningCards.join("\n")).toHaveLength(1);
 
     const childToolCalls = events.filter(
       (event) =>

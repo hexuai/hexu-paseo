@@ -9,7 +9,7 @@ import {
 function expectMessageParity(payload: unknown): void {
   const fast = parsePluginProcessMessage(payload);
   const zod = PluginProcessMessageSchema.safeParse(payload);
-  expect(fast.success).toBe(zod.success);
+  expect(fast.success, JSON.stringify(payload)).toBe(zod.success);
   if (fast.success && zod.success) {
     expect(fast.data).toStrictEqual(zod.data);
   } else if (!fast.success && !zod.success) {
@@ -21,7 +21,7 @@ function expectMessageParity(payload: unknown): void {
 function expectRequestParity(payload: unknown): void {
   const fast = parsePluginProcessRequest(payload);
   const zod = PluginProcessRequestSchema.safeParse(payload);
-  expect(fast.success).toBe(zod.success);
+  expect(fast.success, JSON.stringify(payload)).toBe(zod.success);
   if (fast.success && zod.success) {
     expect(fast.data).toStrictEqual(zod.data);
   } else if (!fast.success && !zod.success) {
@@ -266,6 +266,8 @@ const VALID_REQUESTS: unknown[] = [
     bundle: "module.exports = {}",
     appVersion: "1.0.0",
     pluginDirectory: "/plugins/my-plugin",
+    dataDir: "/data/my-plugin",
+    host: { id: "host-1", label: "Local" },
   },
   {
     type: "initialize",
@@ -273,6 +275,8 @@ const VALID_REQUESTS: unknown[] = [
     bundle: "module.exports = {}",
     appVersion: "1.0.0",
     pluginDirectory: "/plugins/my-plugin",
+    dataDir: "/data/my-plugin",
+    host: { id: "host-1", label: "Local" },
     settingsDirectory: "/settings/my-plugin",
   },
   {

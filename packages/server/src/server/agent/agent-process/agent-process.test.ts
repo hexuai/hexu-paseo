@@ -136,6 +136,7 @@ describe
       const left = await lab.runDaemonUntilDeath(`
       agent.host.beginTurn("turn");
       await agent.send({ type: "say", text: "working" });
+      await agent.host.saved();
       process.on("exit", () => agent.child.kill("SIGTERM"));
       process.exit(1);
     `);
@@ -215,6 +216,7 @@ describe
       const left = await lab.runDaemonUntilDeath(`
       agent.host.beginTurn("turn");
       await agent.send({ type: "say", text: "working" });
+      await agent.host.saved();
       await crash();
     `);
       expect(await terminateAgentProcesses(lab.home)).toBe(1);
