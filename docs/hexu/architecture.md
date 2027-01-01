@@ -1,21 +1,25 @@
 # hexu-paseo architecture
 
-`hexu-paseo` is hexu's maintained fork of upstream [Paseo](https://github.com/getpaseo/paseo) on branch `0.23.2-tp`. It serves as one backend for [hexu](https://github.com/maci0/hexu), supplying the daemon runtime, protocol schemas, provider adapters, MCP server, terminal workers, and relay client that `hexu-server` compiles and packages for `hexu-ui` and the `hexu` CLI.
+`hexu-paseo` is the first backend for [hexu](https://github.com/maci0/hexu). It follows upstream [Paseo](https://github.com/getpaseo/paseo) `v0.23.2` on branch `0.23.2-tp` and owns the daemon runtime, protocol schemas, provider adapters, MCP server, terminal workers, and relay client.
 
 Back to [docs/hexu/README.md](README.md).
 
-## Position in the hexu platform
+## Gateway connection
 
-hexu separates user-facing tools from individual backends so additional backends can run behind the same CLI and desktop app:
+The Hexu 1.0 self-extracting launcher unpacks the Tokio gateway, the `hexu-paseo` CLI and its helpers, and bundled plugins. Non-daemon subcommands pass through to the sibling CLI.
 
-| Component | Role |
-| --- | --- |
-| `hexu` | Unified user-facing CLI across every backend (`hexu start`, `hexu status`, `hexu doctor`, `hexu service`) |
-| `hexu-ui` | Native Rust desktop app for Linux, macOS, and Windows |
-| `hexu-server` | Optional background service packaging a compiled backend without Node.js (runs `hexu-paseo` today) |
-| `hexu-paseo` | This repository: Paseo-compatible backend implementation on `0.23.2-tp` |
-| `hexu-installer` | Standalone desktop onboarding installer (such as `hexu-installer.exe` on Windows) |
-| `hexu-cloud` | Planned hosted service for accounts, billing, and provisioning, running `hexu-server` per machine |
+In daemon mode (`hexu-server daemon run`), the gateway uses `PaseoBackend`, an implementation of its `Backend` trait, to start the sibling `hexu-paseo-daemon` supervisor. For a loopback TCP listener (default `127.0.0.1:6767`), the gateway accepts client connections and forwards bytes in both directions to the backend worker on a private loopback port. The backend serves external, Unix socket, named pipe, and additional listeners directly.
+
+```mermaid
+flowchart LR
+    cli["hexu CLI"] <-->|Loopback TCP| gateway["hexu-server (Tokio gateway)"]
+    ui["hexu-ui"] <--> gateway
+    gateway -->|Supervises| daemon["hexu-paseo-daemon"]
+    daemon -->|Runs| worker["hexu-paseo-worker"]
+    gateway <-->|Private loopback TCP| worker
+```
+
+The `hexu-server-v1.0.0` release tag versions the gateway bundle independently of the `hexu-paseo-v*` backend releases. See the [server architecture](https://github.com/maci0/hexu-server/blob/main/docs/architecture.md) for gateway transports, process supervision, and the backend interface used to add future backends. See the [platform architecture](https://github.com/maci0/hexu/blob/main/docs/architecture.md) for repository and release ownership.
 
 ## Naming and interop boundaries
 
@@ -23,8 +27,10 @@ hexu uses hexu names for hexu-owned executables and paths, while keeping upstrea
 
 | Boundary | hexu-owned naming | Preserved Paseo interop |
 | --- | --- | --- |
-| Backend and service | `hexu-paseo`, `hexu-server` (release 1 distributed `hexud-<os>-<arch>`) | `@getpaseo/*` npm workspace package names |
-| Native helper binaries | `hexu-paseo-daemon`, `hexu-paseo-worker`, `hexu-paseo-terminal-worker`, `hexu-paseo-speech-worker`, `libhexu-paseo-pty` | Fallback resolution for `paseo-*` and `libpaseo-pty` |
+| Backend and gateway | `hexu-paseo` and `hexu-server` executables, with `hexu-server-<os>-<arch>` download names | `@getpaseo/*` npm workspace package names |
+| Daemon and worker helpers | `hexu-paseo-daemon`, `hexu-paseo-worker`, `hexu-paseo-terminal-worker` | Fallback resolution for upstream helper names |
+| Speech and plugin helpers | `hexu-paseo-speech-worker`, `hexu-paseo-transcribe`, `hexu-paseo-plugin-compiler` | Legacy name fallback for the speech worker and plugin compiler |
+| Native libraries | `libhexu-paseo-pty`, `libhexu-paseo-sherpa` | Legacy name fallback for the PTY library |
 | Worker flags and markers | Release directory layout under `opt/hexu/current` | `--paseo-terminal-worker`, `paseo-terminal-worker-runtime.json`, `PASEO_WORKER_BIN` |
 | Data directory | `~/.hexu/paseo` (links to upstream home) | `~/.paseo`, `PASEO_HOME`, `PASEO_LISTEN` |
 | Wire protocol | Feature-gated extensions and TP3 binary transport | Upstream JSON WebSocket protocol, `server_info.features.*`, `COMPAT(name)` shims |
@@ -48,6 +54,8 @@ Fork additions stay localized to server, protocol, plugin, and skill seams so up
 - **Atomicity and Git defaults:** hardens daemon, workspace, Git, schedule, and skill state transitions; defaults daemon Git commands to regular `git`; aligns storage tests with bounded agent storage.
 
 ## Protocol compatibility contract
+
+In Hexu 1.0, `hexu-paseo` continues to own the Paseo service identity, device pairing and admission, and end-to-end encrypted relay transport. The backend handles the wire protocol and application requests. See the [platform roadmap](https://github.com/maci0/hexu/blob/main/docs/roadmap.md) for planned host services and backend evolution in 1.1 and later.
 
 Every protocol change in [packages/protocol/](../../packages/protocol/) must follow [../protocol-compatibility.md](../protocol-compatibility.md):
 
