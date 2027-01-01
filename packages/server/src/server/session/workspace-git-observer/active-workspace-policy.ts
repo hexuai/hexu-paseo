@@ -234,11 +234,10 @@ export function planWorkspaceObservation(
     }
     seenIds.add(candidate.id);
 
-    const resolvedCwd = resolve(candidate.workspaceDirectory);
     if (isCandidateDemanded(candidate, demandedWorkspaceIds, demandedCwds)) {
       demanded.push(candidate);
       if (candidate.workspaceKind !== "directory") {
-        liveGitCwds.add(resolvedCwd);
+        liveGitCwds.add(resolve(candidate.workspaceDirectory));
       }
       continue;
     }
@@ -250,7 +249,7 @@ export function planWorkspaceObservation(
     if (isCandidateActivelyRunning(candidate)) {
       running.push(candidate);
       if (candidate.workspaceKind !== "directory") {
-        liveGitCwds.add(resolvedCwd);
+        liveGitCwds.add(resolve(candidate.workspaceDirectory));
       }
       continue;
     }
