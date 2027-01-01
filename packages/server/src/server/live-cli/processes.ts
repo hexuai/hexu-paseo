@@ -260,7 +260,7 @@ export async function gracefulExit(row: ProcessRow, file: string, modified: bigi
   const id = String(row.pid);
   try {
     if (process.platform === "win32") {
-      await closeWindow(row, file, modified);
+      if (await closeWindow(row, file, modified)) return;
     } else if (process.platform === "linux") {
       await new Promise<void>((resolve, reject) => {
         const child = execFile(
@@ -290,7 +290,8 @@ export async function gracefulExit(row: ProcessRow, file: string, modified: bigi
         ". Check its identity and activity, then close it manually and retry import.",
     );
   }
-  const until = Date.now() + 5000;
+  // Windows already waited on the verified process handle.
+  const until = Date.now() + (process.platform === "win32" ? 0 : 5000);
   while (Date.now() < until) {
     try {
       process.kill(row.pid, 0);

@@ -48,7 +48,12 @@ def close(*unused):
     message('user','last prompt')
     message('assistant','flushed reply')
     log.close()
-    sys.exit(0)
+    # Tk catches SystemExit inside a window callback. Leave the event loop normally.
+    if os.name=='nt':
+        Path('done').touch()
+        root.destroy()
+    else:
+        sys.exit(0)
 if os.name=='nt':
     import tkinter
     root=tkinter.Tk()
@@ -270,7 +275,11 @@ it("hands real terminal processes to the daemon without losing the last turn", a
       const ticket = await token(f);
       writeFileSync(path.join(f.cwd, "begin"), "");
       await vi.waitFor(() => expect(readFileSync(f.file, "utf8")).toContain("in flight"));
-      const result = await client.handoffLiveCliSession(ticket);
+      const result = await client.handoffLiveCliSession(ticket).catch((error) => {
+        console.error("Close event delivered", existsSync(path.join(f.cwd, "signal")));
+        console.error("Terminal stderr", readFileSync(path.join(f.cwd, "err"), "utf8"));
+        throw error;
+      });
       expect(result.externalClosed).toBe(true);
       expect(readFileSync(path.join(f.cwd, "imported"), "utf8")).toBe("6");
       expect(readFileSync(path.join(f.cwd, "signal"), "utf8")).toBe("after import");

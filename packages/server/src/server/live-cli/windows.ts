@@ -88,7 +88,7 @@ export async function closeWindow(row: ProcessRow, file: string, modified: bigin
       args: row.argv.slice(1),
     }),
   ).toString("base64");
-  await powershell(String.raw`
+  const result = await powershell(String.raw`
     $r=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${data}')) | ConvertFrom-Json
     $p=Get-Process -Id $r.pid
     $null=$p.Handle
@@ -101,6 +101,8 @@ export async function closeWindow(row: ProcessRow, file: string, modified: bigin
     if(!$p.CloseMainWindow() -and !$p.HasExited) {
       & "$env:SystemRoot\System32\taskkill.exe" /PID $r.pid | Out-Null
     }
+    $p.WaitForExit(5000)
     $p.Dispose()
   `);
+  return result.trim() === "True";
 }
