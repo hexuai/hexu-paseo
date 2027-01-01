@@ -124,11 +124,9 @@ test("an ignore update drains classifications queued below the new excluded root
 
 test("scan yields to the event loop and aborts mid-directory when the observation closes", async () => {
   const root = await mkdtemp(join(tmpdir(), "linux-scan-yield-"));
-  const totalFiles = 700;
+  const totalDirectories = 700;
   await Promise.all(
-    Array.from({ length: totalFiles }, (_, index) =>
-      writeFile(join(root, `file-${index}.txt`), "x"),
-    ),
+    Array.from({ length: totalDirectories }, (_, index) => mkdir(join(root, `dir-${index}`))),
   );
   const paths = createObserverPaths(process.platform);
   const observer = createFileObserver();
@@ -152,7 +150,7 @@ test("scan yields to the event loop and aborts mid-directory when the observatio
           // busy wait
         }
         setImmediate(() => {
-          if (inspected < totalFiles) {
+          if (inspected < totalDirectories) {
             yieldedBeforeFinish = true;
           }
           active = false;
@@ -169,7 +167,7 @@ test("scan yields to the event loop and aborts mid-directory when the observatio
   try {
     await backend.start();
     expect(yieldedBeforeFinish).toBe(true);
-    expect(inspected).toBeLessThan(totalFiles);
+    expect(inspected).toBeLessThan(totalDirectories);
   } finally {
     active = false;
     await backend.close();

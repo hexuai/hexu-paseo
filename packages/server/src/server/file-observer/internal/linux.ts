@@ -556,10 +556,14 @@ class LinuxBackend implements ObservationBackend {
         }
       }
       if (!canContinue()) return "aborted";
+      // Covered directories report file changes through inotify. These scans
+      // only need paths for subdirectories and files found before coverage.
+      const isDirectory = entry.isDirectory();
+      if (!isDirectory && !collectDiscoveredFiles) continue;
       const child = resolve(directory, entry.name);
       if (this.host.isIgnoredRoot(child)) continue;
-      if (!entry.isDirectory()) {
-        if (collectDiscoveredFiles) childFiles.push(child);
+      if (!isDirectory) {
+        childFiles.push(child);
         continue;
       }
       if (directories.size + childDirectories.length + 1 > this.maxWatchedDirectories) {
