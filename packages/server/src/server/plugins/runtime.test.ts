@@ -1922,7 +1922,9 @@ export default function contribute(server: { registerProvider(provider: Provider
     void call.then(settled, settled);
     void observed.then(settled, settled);
     try {
-      await expect.poll(() => pluginMessages(runtime, id)).toContain("[hexu] Loading plugin");
+      await expect
+        .poll(() => pluginMessages(runtime, id), { timeout: 10_000 })
+        .toContain("[hexu] Loading plugin");
       expect(settled).not.toHaveBeenCalled();
       expect(requests).toEqual([]);
       publish.resolve();

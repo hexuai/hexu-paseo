@@ -807,7 +807,9 @@ export class PluginRuntime {
       await raceAbort(waitSignal, startup.completion);
     } catch (error) {
       signal?.throwIfAborted();
-      if (timeout.aborted) throw new Error(`Timed out waiting for plugin to start: ${pluginId}`);
+      if (timeout.aborted) {
+        throw new Error(`Timed out waiting for plugin to start: ${pluginId}`, { cause: error });
+      }
       throw new Error(`Plugin failed to start: ${pluginId}: ${describeError(error)}`, {
         cause: error,
       });
@@ -1265,6 +1267,16 @@ export class PluginRuntime {
     await this.waitForStartup(pluginId, signal);
     signal?.throwIfAborted();
     const caller = typeof callerSource === "function" ? callerSource() : callerSource;
+    return this.invokeReadyPlugin(pluginId, method, input, caller, signal);
+  }
+
+  private async invokeReadyPlugin(
+    pluginId: string,
+    method: string,
+    input: unknown,
+    caller: PluginRpcCaller | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<{ output: unknown; requiredPermissions: readonly DaemonPermission[] }> {
     if (method === "hexu.actions.describe" || method === "hexu.actions.tool") {
       const requiredPermissions = DEFAULT_PLUGIN_RPC_PERMISSIONS;
       if (!caller?.account.permissions.includes("daemon.manage"))
