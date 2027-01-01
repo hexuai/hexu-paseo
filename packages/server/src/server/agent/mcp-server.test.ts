@@ -10462,7 +10462,7 @@ describe("detach_agent MCP tool", () => {
         previousParentAgentId: parentId,
         workspaceId: "wks_child",
         guidance: expect.stringContaining(
-          "Parent link, archive cascade, and parent-bound subscriptions were removed",
+          "Parent link, archive cascade, and parent-bound subscriptions removed; explicit subscriptions kept",
         ),
       });
 

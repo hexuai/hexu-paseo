@@ -299,7 +299,7 @@ Soft-deletes an agent, interrupting an active run if needed, and removes it from
 :::entry[`detach_agent` - Detach a subagent into a top-level tab {#detach_agent}]
 **Scope**: `both` · **Group**: `orchestration` · **Permission**: `workspace.write`
 
-Detaches a subagent into its own top-level workspace tab without stopping it. Removes parent linkage, archive cascade, and parent-bound subscriptions while preserving explicit subscriptions. Idempotent when already detached.
+Detaches a subagent into its own top-level workspace tab without stopping it. Removes parent link, archive cascade, and parent-bound subscriptions; keeps explicit subscriptions. Idempotent.
 
 | Parameter  | Type     | Required | Description                                                |
 | ---------- | -------- | -------- | ---------------------------------------------------------- |
