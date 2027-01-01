@@ -658,6 +658,7 @@ export const INBOUND_SCOPE_CHECKERS: {
   "plugin.disable.request": "unrestricted",
   "plugin.enable.request": "unrestricted",
   "plugin.list.request": "unrestricted",
+  "plugin.storage.manage.request": "unrestricted",
   "plugin.logs.get.request": "unrestricted",
   "plugin.reload.request": "unrestricted",
   "plugin.remove.request": "unrestricted",
@@ -1179,6 +1180,7 @@ const OUTBOUND_FILTERS: {
   "plugin.disable.response": "unrestricted",
   "plugin.enable.response": "unrestricted",
   "plugin.list.response": "unrestricted",
+  "plugin.storage.manage.response": "unrestricted",
   "plugin.logs.get.response": "unrestricted",
   "plugin.notification": (msg, ctx) =>
     allowsNotificationTarget(msg.payload.open, ctx) ? msg : null,

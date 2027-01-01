@@ -207,6 +207,8 @@ import type {
   WorkspaceRecoveryState,
   ArchivedWorkspacePayload,
   PluginListItem,
+  PluginStorageOperation,
+  PluginStorageResult,
   PluginLogEntry,
   PluginSourceStatusItem,
   PluginSourceUpdateItem,
@@ -8960,6 +8962,26 @@ export class DaemonClientCore {
       responseType: "plugin.list.response",
     });
     return payload.plugins;
+  }
+
+  async managePluginStorage(
+    pluginId: string,
+    operation: PluginStorageOperation,
+  ): Promise<PluginStorageResult> {
+    if (this.hostFeatures()?.pluginStorage !== true) {
+      throw new HostFeatureUnsupportedError(
+        "pluginStorage",
+        "Plugin storage is unavailable on this host",
+      );
+    }
+    const requestId = this.createRequestId();
+    const payload = await this.sendCorrelatedSessionRequest({
+      requestId,
+      message: { type: "plugin.storage.manage.request", requestId, pluginId, operation },
+      responseType: "plugin.storage.manage.response",
+    });
+    if (!payload.result) throw new Error(payload.error ?? "Plugin storage returned no result");
+    return payload.result;
   }
 
   async getPluginLogs(pluginId: string): Promise<PluginLogEntry[]> {

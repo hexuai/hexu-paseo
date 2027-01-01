@@ -1,4 +1,5 @@
 // New session subsystems live under `session/<domain>/`, not in this file.
+import { managePluginStorage } from "./plugins/storage.js";
 import {
   findCheckoutWorkspace,
   listCheckoutCandidates,
@@ -3670,10 +3671,7 @@ export class Session {
     this.emit(message);
   }
 
-  public publishExcludingSource(
-    message: SessionOutboundMessage,
-    excludeSource?: object,
-  ): void {
+  public publishExcludingSource(message: SessionOutboundMessage, excludeSource?: object): void {
     if (!excludeSource) {
       this.emit(message);
       return;
@@ -3967,6 +3965,26 @@ export class Session {
   }
 
   private dispatchPluginMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    if (msg.type === "plugin.storage.manage.request") {
+      const { requestId, pluginId, operation } = msg;
+      return managePluginStorage(this.paseoHome, pluginId, operation).then(
+        (result) =>
+          this.emit({
+            type: "plugin.storage.manage.response",
+            payload: { requestId, pluginId, result },
+          }),
+        (error: unknown) =>
+          this.emit({
+            type: "plugin.storage.manage.response",
+            payload: {
+              requestId,
+              pluginId,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          }),
+      );
+    }
+
     if (msg.type === "plugin.list.request") {
       return (this.pluginRuntime?.listPlugins() ?? Promise.resolve([])).then((plugins) => {
         this.emit({
