@@ -2075,6 +2075,18 @@ export const DiagnosticsRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const DiscoverLiveCliRequestSchema = z.object({
+  type: z.literal("sessions.live.discover.request"),
+  requestId: z.string(),
+});
+
+export const HandoffLiveCliRequestSchema = z.object({
+  type: z.literal("sessions.live.handoff.request"),
+  requestId: z.string(),
+  token: z.string().uuid(),
+  stopExternal: z.boolean().optional(),
+});
+
 export const ResourcesSnapshotRequestSchema = z.object({
   type: z.literal("resources.snapshot.request"),
   requestId: z.string(),
@@ -4687,6 +4699,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   HubManagementDaemonDisconnectRequestSchema,
   HubManagementDaemonPermissionsUpdateRequestSchema,
   DiagnosticsRequestSchema,
+  DiscoverLiveCliRequestSchema,
+  HandoffLiveCliRequestSchema,
   ResourcesSnapshotRequestSchema,
   PluginCatalogGetRequestSchema,
   PluginListRequestSchema,
@@ -5342,6 +5356,7 @@ export const ServerInfoStatusPayloadSchema = z
         importSessionWorkspaceTarget: z.boolean().optional(),
         // COMPAT(importSessionSearch): added in v0.8.0, remove gate after 2027-03-02.
         importSessionSearch: z.boolean().optional(),
+        liveCliSessions: z.boolean().optional(),
         // COMPAT(forgeProviders): added in v0.2.0-beta.1. Drop the gate after
         // 2027-01-17 once the supported daemon floor is >= v0.2.0.
         // Daemon advertises pluggable non-GitHub forge support (the forge registry);
@@ -7318,6 +7333,40 @@ export const ResourceWorkspaceCgroupSchema = z.object({
   pidsMax: z.number().int().nullable(),
   cpuUsageUsec: z.number(),
   oomKills: z.number().int(),
+});
+
+const LiveCliSessionSchema = z.object({
+  token: z.string(),
+  pid: z.number().int().positive(),
+  provider: z.string(),
+  cwd: z.string(),
+  sessionId: z.string().optional(),
+  title: z.string().optional(),
+  lastActivityAt: z.string().optional(),
+  messageCount: z.number().int().optional(),
+  importable: z.boolean(),
+  reason: z.string().optional(),
+  canClose: z.boolean(),
+});
+export type LiveCliSession = z.infer<typeof LiveCliSessionSchema>;
+
+export const DiscoverLiveCliResponseSchema = z.object({
+  type: z.literal("sessions.live.discover.response"),
+  payload: z.object({
+    requestId: z.string(),
+    sessions: z.array(LiveCliSessionSchema),
+    warnings: z.array(z.string()).optional(),
+  }),
+});
+
+export const HandoffLiveCliResponseSchema = z.object({
+  type: z.literal("sessions.live.handoff.response"),
+  payload: z.object({
+    requestId: z.string(),
+    agent: AgentSnapshotPayloadSchema,
+    externalClosed: z.boolean(),
+    warning: z.string().optional(),
+  }),
 });
 
 export const ResourcesSnapshotResponseSchema = z.object({
@@ -9772,6 +9821,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   HubManagementDaemonDisconnectResponseSchema,
   HubManagementDaemonPermissionsUpdateResponseSchema,
   DiagnosticsResponseSchema,
+  DiscoverLiveCliResponseSchema,
+  HandoffLiveCliResponseSchema,
   ResourcesSnapshotResponseSchema,
   GetDaemonConfigResponseMessageSchema,
   SetDaemonConfigResponseMessageSchema,

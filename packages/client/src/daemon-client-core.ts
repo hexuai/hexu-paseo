@@ -3993,6 +3993,43 @@ export class DaemonClientCore {
     });
   }
 
+  async discoverLiveCliSessions() {
+    if (!this.hostFeatures()?.liveCliSessions)
+      throw new Error("Update the host to import running sessions.");
+    const requestId = this.createRequestId();
+    return this.sendRequest({
+      requestId,
+      message: this.codec.parseInbound({ type: "sessions.live.discover.request", requestId }),
+      timeout: 120_000,
+      options: { skipQueue: true },
+      select: (msg) =>
+        msg.type === "sessions.live.discover.response" && msg.payload.requestId === requestId
+          ? msg.payload
+          : null,
+    });
+  }
+
+  async handoffLiveCliSession(token: string, stopExternal = true) {
+    if (!this.hostFeatures()?.liveCliSessions)
+      throw new Error("Update the host to import running sessions.");
+    const requestId = this.createRequestId();
+    return this.sendRequest({
+      requestId,
+      message: this.codec.parseInbound({
+        type: "sessions.live.handoff.request",
+        requestId,
+        token,
+        stopExternal,
+      }),
+      timeout: 120_000,
+      options: { skipQueue: true },
+      select: (msg) =>
+        msg.type === "sessions.live.handoff.response" && msg.payload.requestId === requestId
+          ? msg.payload
+          : null,
+    });
+  }
+
   async fetchRecentProviderSessions(
     options?: FetchRecentProviderSessionsOptions,
   ): Promise<FetchRecentProviderSessionsPayload> {
