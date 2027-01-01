@@ -921,6 +921,7 @@ export function synthesizeUntrackedTextDiff(
   content: Buffer,
   maxPatchBytes: number,
   remainingBytes: number,
+  lineCount = countBufferLines(content),
 ): { kind: "too_large" } | { kind: "ready"; hunks: DiffHunk[]; bytes: number; text: string } {
   const pathBytes = Buffer.byteLength(path);
   // Matches `diff --git a/<p> b/<p>\nnew file mode 100644\nindex 0000000..0000000\n`
@@ -932,10 +933,6 @@ export function synthesizeUntrackedTextDiff(
     return { kind: "ready", hunks: [], bytes: baseHeaderBytes, text: "" };
   }
   const endsWithNewline = content[content.length - 1] === 10;
-  let lineCount = endsWithNewline ? 0 : 1;
-  for (let i = 0; i < content.length; i++) {
-    if (content[i] === 10) lineCount++;
-  }
   const hunkHeader = lineCount === 1 ? "@@ -0,0 +1 @@" : `@@ -0,0 +1,${lineCount} @@`;
   // Git appends a trailing tab to `+++ b/<path>` when the path contains spaces.
   const hasSpace = path.includes(" ");
@@ -1164,6 +1161,7 @@ async function readComparisonList(
         file.source.content,
         maxPatchBytes,
         remainingBytes,
+        file.entry.additions,
       );
       if (synthesized.kind === "too_large") return { kind: "too_large" };
       const inMemoryNewContent =
