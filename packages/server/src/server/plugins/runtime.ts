@@ -1190,6 +1190,68 @@ export class PluginRuntime {
     input: unknown,
     caller?: PluginRpcCaller,
   ): Promise<{ output: unknown; requiredPermissions: readonly DaemonPermission[] }> {
+    if (method === "hexu.actions.describe" || method === "hexu.actions.tool") {
+      const requiredPermissions = DEFAULT_PLUGIN_RPC_PERMISSIONS;
+      if (!caller?.account.permissions.includes("daemon.manage"))
+        throw new PluginAccessDeniedError(pluginId, method, requiredPermissions);
+      const loaded = this.plugins.get(pluginId);
+      if (!loaded || pluginId === "paseo-manager") throw new Error("Plugin unavailable");
+      const { agentId, actionId } = z
+        .object({
+          agentId: z.string().nullish(),
+          actionId: z.string().optional(),
+        })
+        .parse(input);
+      // Tools run as the plugin's service account. Never widen a scoped connection.
+      const session =
+        agentId && !caller.scopedSession.scope && !caller.account.service
+          ? this.sessionAttachments.managerTools(agentId, pluginId)
+          : undefined;
+      if (method === "hexu.actions.tool") {
+        const args = z.object({ confirm: z.literal(true), input: z.unknown() }).parse(input);
+        const tool = session?.tools.find((t) => "tool:" + t.name === actionId);
+        if (!session || !tool) throw new Error("Tool is not attached to Manager");
+        const output = await this.callTool(
+          pluginId,
+          tool.pluginInstanceId,
+          session.agent,
+          tool.name,
+          args.input,
+        );
+        if (output.isError) throw new Error("Plugin tool failed");
+        return { output, requiredPermissions };
+      }
+      const tools = (session?.tools ?? [])
+        .filter((t) => !actionId || actionId === "tool:" + t.name)
+        .map((t) => ({
+          id: "tool:" + t.name,
+          title: t.title ?? t.name,
+          description: t.description,
+          effect: "change",
+          ...(actionId ? { input: t.inputSchema } : {}),
+        }));
+      const actions = [...loaded.methodPermissions.keys()]
+        .filter((name) => !actionId || actionId === "rpc:" + name)
+        .filter((name) =>
+          loaded.methodPermissions.get(name)?.some((p) => caller.account.permissions.includes(p)),
+        )
+        .map((name) => ({
+          id: "rpc:" + name,
+          title: name,
+          description: "Server RPC",
+          effect: "change",
+        }));
+      if (actionId && actions.length) {
+        const schema = await this.request(loaded, {
+          type: "invoke",
+          requestId: randomUUID(),
+          method,
+          input: actionId.slice(4),
+        });
+        Object.assign(actions[0]!, { input: schema });
+      }
+      return { output: { actions: [...actions, ...tools] }, requiredPermissions };
+    }
     const { loaded, requiredPermissions } = this.resolveContract(pluginId, "rpc", method, caller);
     const callScopeId = caller ? this.openCallScope(loaded, caller) : undefined;
     try {
