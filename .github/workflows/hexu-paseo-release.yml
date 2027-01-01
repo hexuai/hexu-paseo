@@ -1,0 +1,360 @@
+name: hexu-paseo release
+
+on:
+  push:
+    tags:
+      - 'hexu-paseo-v*'
+  workflow_dispatch:
+    inputs:
+      hexu_ref:
+        description: Branch, tag, or commit of maci0/hexu used for native hexud builds
+        type: string
+        default: 'main'
+      build_native:
+        description: Also build native Porffor hexud binaries using maci0/hexu
+        type: boolean
+        default: true
+      quick:
+        description: Use faster archive compression for manual rehearsals
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hexu-paseo-release-${{ github.ref_type == 'tag' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+  NPM_CONFIG_AUDIT: 'false'
+  NPM_CONFIG_FUND: 'false'
+
+jobs:
+  package-js:
+    name: Build and package standalone JS artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Check release tag version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(node -p 'require("./packages/server/package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^"hexu-paseo-v$version"(-[1-9][0-9]*)?$ ]]
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+      - name: Build and typecheck server stack
+        run: |
+          npm run build:server
+          npm run typecheck:server
+      - name: Run core package unit tests
+        run: |
+          npm run test --workspace=@getpaseo/protocol
+          npm run test --workspace=@getpaseo/relay
+          npm run test --workspace=@getpaseo/client
+          npm run test:unit --workspace=@getpaseo/cli
+      - name: Node CLI smoke check
+        run: |
+          node packages/cli/bin/paseo --help | grep -q '^Usage: paseo '
+          expected=$(node -p 'require("./packages/cli/package.json").version')
+          test "$(node packages/cli/bin/paseo --version)" = "$expected"
+      - name: Pack standalone JS tarballs with checksums
+        shell: bash
+        run: |
+          version=$(node -p 'require("./packages/server/package.json").version')
+          mkdir -p dist/packages
+          for ws in @getpaseo/protocol @getpaseo/relay @getpaseo/highlight @getpaseo/plugin @getpaseo/client @getpaseo/server @getpaseo/cli; do
+            npm pack --ignore-scripts --workspace="$ws" --pack-destination dist/packages
+          done
+          archive="hexu-paseo-js-${version}.tar.gz"
+          tar -C dist/packages -czf "dist/$archive" .
+          (cd dist && sha256sum "$archive" > "$archive.sha256" && sha256sum -c "$archive.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hexu-paseo-release-required-js
+          path: dist/hexu-paseo-js-*.tar.gz*
+          if-no-files-found: error
+
+  build-hexud:
+    name: Build native hexud (${{ matrix.label }})
+    if: github.ref_type == 'tag' || inputs.build_native
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux-x64
+            label: Linux x64
+            runner: ubuntu-24.04
+            zig: x86_64-linux-0.17.1.tar.xz
+            zig_sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          - host: windows-x64
+            label: Windows x64
+            runner: windows-2022
+            zig: x86_64-windows-0.17.1.zip
+            zig_sha256: b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e
+    steps: &build_hexud_steps
+      - name: Check out hexu-paseo
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          path: hexu-paseo
+          persist-credentials: false
+      - name: Check out maci0/hexu build harness
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: maci0/hexu
+          ref: ${{ inputs.hexu_ref || 'main' }}
+          path: hexu
+          submodules: true
+          persist-credentials: false
+      - name: Set HEXU_PASEO_DIR
+        shell: bash
+        run: |
+          paseo_dir="$(pwd)/hexu-paseo"
+          if [ "$RUNNER_OS" = Windows ]; then paseo_dir=$(cygpath -m "$paseo_dir"); fi
+          printf 'HEXU_PASEO_DIR=%s\n' "$paseo_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+      - name: Check release tag version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(node -p 'require(process.env.HEXU_PASEO_DIR + "/packages/server/package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^"hexu-paseo-v$version"(-[1-9][0-9]*)?$ ]]
+      - name: Install Rust for hexu and release unpacker
+        shell: bash
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
+          case "$RUNNER_OS" in
+            Linux)
+              rustup target add x86_64-unknown-linux-musl
+              sudo apt-get update
+              sudo apt-get install -y musl-tools
+              echo HEXU_RUST_TARGET=x86_64-unknown-linux-musl >> "$GITHUB_ENV"
+              ;;
+            Windows) rustup target add x86_64-pc-windows-msvc ;;
+          esac
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/zig-archive
+          key: zig-0.17.1-${{ matrix.zig_sha256 }}
+      - name: Install Zig
+        shell: bash
+        env:
+          ZIG_ARCHIVE: zig-${{ matrix.zig }}
+          ZIG_SHA256: ${{ matrix.zig_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/zig-archive"
+          cd "$RUNNER_TEMP/zig-archive"
+          [ -f "$ZIG_ARCHIVE" ] || curl -fsSL "https://ziglang.org/download/0.17.1/$ZIG_ARCHIVE" -o "$ZIG_ARCHIVE"
+          sum=$(command -v shasum >/dev/null && echo shasum -a 256 || echo sha256sum)
+          printf '%s  %s\n' "$ZIG_SHA256" "$ZIG_ARCHIVE" | $sum -c -
+          case "$ZIG_ARCHIVE" in
+            *.zip) "$SYSTEMROOT/System32/tar.exe" -xf "$ZIG_ARCHIVE" -C .. ;;
+            *) tar -xf "$ZIG_ARCHIVE" -C .. ;;
+          esac
+          folder=${ZIG_ARCHIVE%.zip}
+          printf '%s\n' "$RUNNER_TEMP/${folder%.tar.xz}" >> "$GITHUB_PATH"
+      - name: Install native build dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          missing=
+          for tool in gcc g++ make clang cmake pkg-config zstd; do command -v "$tool" || missing+=" $tool"; done
+          if [ -n "$missing" ] || ! dpkg -s libsqlite3-0 > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y build-essential clang cmake pkg-config zstd libsqlite3-0
+          fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Install native build dependencies (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: |
+          pkgs=()
+          for pkg in libuv openssl@3 brotli zstd pkg-config; do
+            brew list --formula "$pkg" >/dev/null 2>&1 || pkgs+=("$pkg")
+          done
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            brew install "${pkgs[@]}"
+          fi
+          mkdir -p "$RUNNER_TEMP/pkgconfig"
+          cat > "$RUNNER_TEMP/pkgconfig/zlib.pc" <<'EOF'
+          Name: zlib
+          Description: macOS system zlib
+          Version: 1.2.12
+          Libs: -lz
+          EOF
+          printf 'PKG_CONFIG_PATH=%s\n' \
+            "$RUNNER_TEMP/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix libuv)/lib/pkgconfig:$(brew --prefix brotli)/lib/pkgconfig:$(brew --prefix zstd)/lib/pkgconfig" \
+            >> "$GITHUB_ENV"
+      - name: Setup MSYS2 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: CLANG64
+          update: false
+          path-type: inherit
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-libuv
+            mingw-w64-clang-x86_64-openssl
+            mingw-w64-clang-x86_64-brotli
+            mingw-w64-clang-x86_64-zstd
+            mingw-w64-clang-x86_64-zlib
+            mingw-w64-clang-x86_64-sqlite3
+            make
+            unzip
+      - name: Configure Windows toolchain environment
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          clang64=$(cygpath -m /clang64)
+          usrbin=$(cygpath -w /usr/bin)
+          clang64w=$(cygpath -w /clang64/bin)
+          printf '%s\n%s\n' "$clang64w" "$usrbin" >> "$GITHUB_PATH"
+          printf 'CC=%s/bin/clang\nCXX=%s/bin/clang++\n' "$clang64" "$clang64" >> "$GITHUB_ENV"
+          printf 'PKG_CONFIG_PATH=%s/lib/pkgconfig\n' "$clang64" >> "$GITHUB_ENV"
+          printf 'PYTHON=python\n' >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'Linux'
+        with:
+          path: hexu/builds/static
+          key: hexu-paseo-static-${{ matrix.host }}-${{ hashFiles('hexu/native/static/sources.sha256', 'hexu/native/static/*.patch', 'hexu/scripts/static-libs.sh', 'hexu/scripts/zig-cc.sh') }}
+      - name: Build and verify native hexud
+        working-directory: hexu
+        shell: bash
+        env:
+          HOST_NAME: ${{ matrix.host }}
+          NODE_OPTIONS: --max-old-space-size=6144
+          PACKAGE_LEVEL: ${{ inputs.quick && '3' || '19' }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          make porffor-compiler
+          make porffor-deps
+          make porffor-build
+          make dist UI= PASEO_IS_BUILT=1
+          exe=""
+          if [[ "$HOST_NAME" == windows-* ]]; then exe=".exe"; fi
+          archive="hexud-$HOST_NAME$exe"
+          sum=$(command -v sha256sum >/dev/null && echo sha256sum || echo shasum -a 256)
+          (cd dist && $sum -c "$archive.sha256")
+          version=$(node -p 'require(process.env.HEXU_PASEO_DIR + "/packages/server/package.json").version')
+          prefix="${RUNNER_TEMP//\\//}/installed"
+          paseo_home="$prefix/paseo-home"
+          if [[ "$HOST_NAME" == windows-* ]]; then
+            windows_root=$(cygpath -u "$SYSTEMROOT")
+            clean_path="$windows_root/System32:$windows_root"
+            PATH="$clean_path" PASEO_HOME="$paseo_home" HEXU_PREFIX="$prefix" "./dist/hexu-$HOST_NAME$exe" install "dist/$archive"
+            candidate="$prefix/opt/hexu/paseo-$version-porffor-$HOST_NAME/hexud.exe"
+            test "$(PATH="$clean_path" "$candidate" --version)" = "$version"
+            "${PYTHON:-python}" scripts/porffor-daemon-check.py "$candidate" --builtins
+          else
+            PATH=/usr/bin:/bin PASEO_HOME="$paseo_home" HEXU_PREFIX="$prefix" "./dist/hexu-$HOST_NAME" install "dist/$archive"
+            test "$(PATH=/usr/bin:/bin "$prefix/bin/hexud" --version)" = "$version"
+            candidate=$(readlink -f "$prefix/bin/hexud")
+            PATH=/usr/bin:/bin python3 scripts/porffor-daemon-check.py "$candidate" --builtins
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hexu-paseo-release-${{ runner.os == 'macOS' && 'optional' || 'required' }}-${{ matrix.host }}
+          path: |
+            hexu/dist/hexud-${{ matrix.host }}*
+            hexu/dist/licenses-${{ matrix.host }}.txt
+          if-no-files-found: error
+
+  build-hexud-macos:
+    name: Build native hexud (${{ matrix.label }})
+    if: github.ref_type == 'tag' || inputs.build_native
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: darwin-arm64
+            label: macOS arm64
+            runner: macos-15
+            zig: aarch64-macos-0.17.1.tar.xz
+            zig_sha256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+          - host: darwin-x64
+            label: macOS x64
+            runner: macos-15-intel
+            zig: x86_64-macos-0.17.1.tar.xz
+            zig_sha256: 9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7
+    steps: *build_hexud_steps
+
+  publish:
+    name: Publish hexu-paseo GitHub release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [package-js, build-hexud]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: hexu-paseo-release-required-*
+          merge-multiple: true
+          path: release
+      - name: Publish verified release assets
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          sums=(*.sha256)
+          test "${#sums[@]}" -gt 0
+          LC_ALL=C sort -k2 "${sums[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes -- *
+
+  publish-macos:
+    name: Add macOS assets to the hexu-paseo release
+    if: ${{ always() && github.event_name == 'push' && github.ref_type == 'tag' && needs.publish.result == 'success' }}
+    needs: [publish, build-hexud-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: hexu-paseo-release-*
+          merge-multiple: true
+          path: release
+      - name: Add verified macOS assets
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=(*darwin*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo '::warning::No macOS job passed, so the release has no macOS assets.'
+            exit 0
+          fi
+          LC_ALL=C sort -k2 -- *.sha256 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber -- "${files[@]}" SHA256SUMS
