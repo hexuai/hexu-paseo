@@ -21,6 +21,8 @@ export interface QueuedMessageSender {
   avatarRevision?: string | null;
   /** True for service accounts (`plugin:<id>`, `"schedule"`, `"system"`, etc.). */
   service?: boolean;
+  /** Plugin steers may join a turn or wait for it to end. */
+  nonReplacingSteer?: boolean;
   /** Call origin captured at enqueue for `PluginHookContext.origin` at dispatch. */
   origin?: PluginCallOrigin;
   /** Session permission ceiling captured at enqueue so live resolution can never widen. */

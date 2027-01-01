@@ -1096,7 +1096,7 @@ describe("Codex active-turn steering admission", () => {
     }
   });
 
-  test("uses the accepted native id after the notification wait expires", async () => {
+  test("steers with the accepted native id before the start notification", async () => {
     const appServer = createFakeCodexAppServer({
       "turn/start": () => ({ turn: { id: "native-accepted" } }),
       "turn/steer": () => ({ turnId: "native-accepted" }),
@@ -1113,9 +1113,6 @@ describe("Codex active-turn steering admission", () => {
       const steer = session.steerActiveTurn("SECOND", {
         expectedTurnId: turnId,
       });
-      await vi.advanceTimersByTimeAsync(1_999);
-      expect(appServer.requests().some(({ method }) => method === "turn/steer")).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
       await expect(steer).resolves.toEqual({ status: "accepted" });
       expect(await appServer.waitForRequest("turn/steer")).toMatchObject({
         threadId: "thread-1",
@@ -1171,6 +1168,7 @@ describe("Codex active-turn steering admission", () => {
 
   test("steers an accepted turn whose native id arrives after startTurn returns", async () => {
     const appServer = createFakeCodexAppServer({
+      "turn/start": () => ({}),
       "turn/steer": () => ({ turn: { id: "native-A" } }),
     });
     const session = new CodexAppServerAgentSession(
@@ -1206,8 +1204,44 @@ describe("Codex active-turn steering admission", () => {
     }
   });
 
+  test("steers while a shell command is still running", async () => {
+    const appServer = createFakeCodexAppServer({
+      "turn/steer": () => ({ turnId: "native-A" }),
+    });
+    const { session, paseoTurnId } = await startPublicSteeringSession(appServer);
+    const events: AgentStreamEvent[] = [];
+    const unsubscribe = session.subscribe((event) => events.push(event));
+    try {
+      appServer.startsTerminalCommand({
+        threadId: "thread-1",
+        turnId: "native-A",
+        itemId: "long-command",
+        command: "sleep 60",
+      });
+      await expect
+        .poll(() => events)
+        .toContainEqual(
+          expect.objectContaining({
+            type: "timeline",
+            item: expect.objectContaining({ callId: "long-command", status: "running" }),
+          }),
+        );
+
+      await expect(
+        session.steerActiveTurn!("Board follow-up", { expectedTurnId: paseoTurnId }),
+      ).resolves.toEqual({ status: "accepted" });
+      expect(await appServer.waitForRequest("turn/steer")).toMatchObject({
+        expectedTurnId: "native-A",
+      });
+      expect(appServer.requests().filter(({ method }) => method === "turn/interrupt")).toEqual([]);
+    } finally {
+      unsubscribe();
+      await session.close();
+    }
+  });
+
   test("releases a waiting steer when the accepted turn ends before identification", async () => {
-    const appServer = createFakeCodexAppServer();
+    const appServer = createFakeCodexAppServer({ "turn/start": () => ({}) });
     const session = new CodexAppServerAgentSession(
       createConfig({ cwd: "/workspace/project" }),
       null,
@@ -1701,6 +1735,7 @@ describe("Codex active-turn steering admission", () => {
 
   test("keeps a steer's clientMessageId off the first prompt's echo while that echo is pending", async () => {
     const appServer = createFakeCodexAppServer({
+      "turn/start": () => ({ turn: { id: "native-A" } }),
       "turn/steer": () => ({ turn: { id: "native-A" } }),
     });
     const session = new CodexAppServerAgentSession(
