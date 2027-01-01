@@ -3,6 +3,7 @@ import { createTempDir } from "../../test-utils/temp-dir.js";
 import path from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { readPluginManifest, type PluginManifest } from "./manifest.js";
+import { PluginSettingsStore } from "./settings/index.js";
 import { WasmServerHost } from "./wasm-server-host.js";
 
 let dir: string;
@@ -193,6 +194,46 @@ test.skipIf(process.platform === "win32")("rejects an escaping symlink", async (
   await expect(WasmServerHost.load(dir, manifest)).rejects.toThrow("outside plugin");
 });
 
+test("loads and writes a 60 KiB settings map and passes it to a guest", async () => {
+  const aliases = Object.fromEntries(
+    Array.from({ length: 6 }, (_, i) => ["prompt" + i, "é".repeat(5 * 1024)]),
+  );
+  const discovery = JSON.stringify({
+    output: { methods: ["read"], stringMap: { id: "aliases", watch: "alias.watch" } },
+  });
+  await writeFile(path.join(dir, "guest.wasm"), binary({ discovery, memory: [1, 2, ...leb(256)] }));
+  host = await WasmServerHost.load(
+    dir,
+    manifest,
+    dir,
+    undefined,
+    new PluginSettingsStore(dir, () => {}),
+  );
+  const initial = await host!.call("settings.aliases.read", {});
+  const write = await host!.call("settings.aliases.write", {
+    revision: (initial as { revision: string }).revision,
+    values: { aliases },
+  });
+  expect(write).toMatchObject({ status: "saved" });
+  expect(await host!.call("settings.aliases.read", {})).toMatchObject({ values: { aliases } });
+  expect(await host!.call("read", { aliases })).toEqual({ value: 42 });
+
+  const revision = (write as { revision: string }).revision;
+  const limit = 512 * 1024;
+  const full = "x".repeat(limit - Buffer.byteLength('{"a":""}'));
+  for (const invalid of [
+    { a: full + "x" },
+    Object.fromEntries(Array.from({ length: 257 }, (_, i) => ["a" + i, "x"])),
+  ]) {
+    expect(
+      await host!.call("settings.aliases.write", { revision, values: { aliases: invalid } }),
+    ).toMatchObject({ status: "invalid", error: expect.stringContaining("512 KiB") });
+  }
+  expect(
+    await host!.call("settings.aliases.write", { revision, values: { aliases: { a: full } } }),
+  ).toMatchObject({ status: "saved" });
+});
+
 test("rejects malformed and oversized files", async () => {
   await expect(load(Uint8Array.of(0, 1, 2))).rejects.toThrow(/WASM/);
   await expect(load(new Uint8Array(512 * 1024 + 1))).rejects.toThrow("oversized");
@@ -200,14 +241,14 @@ test("rejects malformed and oversized files", async () => {
 
 test.each([
   [binary({ memory: [0, 1] }), /bounded/],
-  [binary({ memory: [1, 1, 65] }), /bounded/],
+  [binary({ memory: [1, 1, ...leb(257)] }), /bounded/],
   [binary({ start: true }), /start function/],
   [binary({ imported: "other" }), /Forbidden/],
   [binary({ imported: "hexu_host_now_ms" }), /signature/],
-  [binary({ input: 60000 }), /out of bounds/],
+  [binary({ input: 65535 }), /out of bounds/],
   [binary({ badLoad: trap }), /WASM/],
   [binary({ badLoad: i64(0) }), /length/],
-  [binary({ badLoad: i64(16385) }), /length/],
+  [binary({ badLoad: i64(512 * 1024 + 1) }), /length/],
   [binary({ badLoad: i64(65535 * 2 ** 32 + 2) }), /out of bounds/],
   [binary({ discovery: "{" }), /JSON/],
   [binary({ discovery: Uint8Array.of(255) }), /UTF-8|utf-8/],
@@ -233,7 +274,7 @@ test.each([
   [spin, /timed out/],
 ] as [number[], RegExp][])("recovers after a bad call %#", async (badCall, error) => {
   const guest = await load(binary({ badCall, imported: "hexu_host_log" }));
-  await expect(guest.call("read", "€".repeat(6000))).rejects.toThrow("too large");
+  await expect(guest.call("read", "€".repeat(175_000))).rejects.toThrow("too large");
   await expect(guest.call("fail", {})).rejects.toThrow(error);
   expect(await guest.call("read", {})).toEqual({ value: 42 });
 });
