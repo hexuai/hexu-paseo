@@ -1,5 +1,5 @@
 import { runGitWithLiteralPaths, type GitCommandOptions } from "../../utils/run-git-command.js";
-import { parseDiff } from "../utils/diff-highlighter.js";
+import { parseDiffHeaderPath } from "../utils/diff-highlighter.js";
 import type { ListedFile } from "./git.js";
 
 export interface Patch {
@@ -109,15 +109,13 @@ export function splitGitPatchSections(rawStdout: string, maxBytes: number): Map<
   while (sectionStart < len) {
     const nextSep = rawStdout.indexOf(NL_DIFF_GIT_PREFIX, sectionStart);
     const sectionEnd = nextSep === -1 ? len : nextSep + 1;
-    const hunkStart = rawStdout.indexOf("\n@@ ", sectionStart);
-    const headerEnd = hunkStart !== -1 && hunkStart < sectionEnd ? hunkStart : sectionEnd;
-    const parsed = parseDiff(rawStdout.slice(sectionStart, headerEnd))[0];
-    if (!parsed) throw new Error("Git returned an invalid patch header");
+    const path = parseDiffHeaderPath(rawStdout, sectionStart, sectionEnd);
+    if (path === null) throw new Error("Git returned an invalid patch header");
 
     const section = rawStdout.slice(sectionStart, sectionEnd);
-    const existing = patches.get(parsed.path);
+    const existing = patches.get(path);
     const stdout = existing ? existing.stdout + section : section;
-    patches.set(parsed.path, { stdout, truncated: exceedsUtf8ByteLimit(stdout, maxBytes) });
+    patches.set(path, { stdout, truncated: exceedsUtf8ByteLimit(stdout, maxBytes) });
 
     sectionStart = sectionEnd;
   }
