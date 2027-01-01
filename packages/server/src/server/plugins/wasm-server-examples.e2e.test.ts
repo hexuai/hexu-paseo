@@ -195,15 +195,18 @@ test.skipIf(!alias)("alias shares versioned settings, releases watches and resta
   expect(await call("settings.aliases.read")).toEqual({ ...(saved as object), status: "ready" });
   const args = { ...values, name: "a", args: "all" };
   expect(await call("alias.expand", args)).toEqual({ kind: "prompt", text: "good morning all" });
-  const timings: number[] = [];
   if (process.env.HEXU_WASM_BENCH) {
-    for (let i = 0; i < 1020; i++) {
-      const start = performance.now();
-      await call("alias.expand", args);
-      if (i >= 20) timings.push((performance.now() - start) * 1000);
+    for (const method of ["alias.expand", "settings.aliases.read"]) {
+      const input = method === "alias.expand" ? args : {};
+      const timings: number[] = [];
+      for (let i = 0; i < 1020; i++) {
+        const before = performance.now();
+        await call(method, input);
+        if (i >= 20) timings.push((performance.now() - before) * 1000);
+      }
+      timings.sort((a, b) => a - b);
+      console.log(method, "us p50/p95/p99", timings[500], timings[950], timings[990]);
     }
-    timings.sort((a, b) => a - b);
-    console.log("alias.expand us p50/p95/p99", timings[500], timings[950], timings[990]);
   }
   expect(await call("settings.aliases.reset", saved)).toMatchObject({
     status: "saved",
