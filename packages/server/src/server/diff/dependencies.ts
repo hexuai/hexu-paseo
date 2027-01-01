@@ -101,8 +101,10 @@ export class DiffDependencyObserver {
           ),
         );
       }
-      const workingTree = await this.workspaceGit.requestWorkingTreeWatch(input.cwd, () =>
-        changed(input.worktree ? "endpoints" : "interpretation"),
+      const workingTree = await this.workspaceGit.requestWorkingTreeWatch(
+        input.cwd,
+        () => changed(input.worktree ? "endpoints" : "interpretation"),
+        { cwdIsWorktreeRoot: true },
       );
       return {
         isPolling: () => metadata.some((subscription) => subscription.isPolling()),

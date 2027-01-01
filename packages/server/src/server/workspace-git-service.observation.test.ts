@@ -923,6 +923,29 @@ describe("WorkspaceGitService checkout observation", () => {
     await disposal;
   });
 
+  test("a resolved worktree root skips the watch root probe", async () => {
+    const watcher = createWatcherHarness();
+    const runGitCommand = vi.fn(async (_args: string[]) => ({
+      stdout: "",
+      stderr: "",
+      truncated: false,
+      exitCode: 0,
+      signal: null,
+    }));
+    const service = createService(watcher, { runGitCommand });
+    try {
+      const subscription = await service.requestWorkingTreeWatch(REPO_CWD, vi.fn(), {
+        cwdIsWorktreeRoot: true,
+      });
+      expect(subscription.repoRoot).toBe(REPO_CWD);
+      expect(watcher.records[0]?.directory).toBe(REPO_CWD);
+      expect(runGitCommand.mock.calls.map(([args]) => args[0])).toEqual(["ls-files"]);
+      subscription.unsubscribe();
+    } finally {
+      await service.dispose();
+    }
+  });
+
   test("shares one recursive checkout observer between cwd-equivalent consumers", async () => {
     const watcher = createWatcherHarness();
     const runGitCommand = vi.fn(async (args: string[]) => ({

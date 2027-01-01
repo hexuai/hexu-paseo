@@ -420,6 +420,7 @@ export interface WorkspaceGitService {
   requestWorkingTreeWatch(
     cwd: string,
     onChange: () => void,
+    options?: { cwdIsWorktreeRoot: boolean },
   ): Promise<{ repoRoot: string | null; unsubscribe: () => void }>;
   scheduleRefreshForCwd(cwd: string): void;
   onWorkspaceStateMayHaveChanged(cwd: string): void;
@@ -2188,10 +2189,14 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   async requestWorkingTreeWatch(
     cwd: string,
     onChange: () => void,
+    options?: { cwdIsWorktreeRoot: boolean },
   ): Promise<{ repoRoot: string | null; unsubscribe: () => void }> {
     this.assertNotDisposed();
     cwd = resolve(cwd);
-    const target = await this.ensureWorkingTreeWatchTarget(cwd);
+    const target = await this.ensureWorkingTreeWatchTarget(
+      cwd,
+      options?.cwdIsWorktreeRoot ? { knownRepoRoot: cwd } : undefined,
+    );
     target.listeners.add(onChange);
 
     return {
@@ -2450,7 +2455,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       options?.knownRepoRoot !== undefined
         ? options.knownRepoRoot
         : await this.resolveCheckoutWatchRoot(cwd);
-    const cwdPaths = repoRoot ? await GitObservationPaths.create(cwd) : null;
+    const cwdPaths = repoRoot && repoRoot !== cwd ? await GitObservationPaths.create(cwd) : null;
     this.assertNotDisposed();
     const targetCwd = repoRoot ?? cwd;
     const existingTarget = this.workingTreeWatchTargets.get(targetCwd);
