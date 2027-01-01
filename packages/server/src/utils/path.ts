@@ -102,8 +102,11 @@ function toComparableContainmentPath(value: string, compareAsWindows: boolean): 
     !compareAsWindows &&
     value.length > 1 &&
     !value.endsWith("/") &&
-    !value.includes("/.") &&
-    !value.includes("//")
+    // A hidden name like .git is already canonical. Only repeated separators
+    // and complete "." or ".." segments require resolving an absolute path.
+    (value.startsWith("/")
+      ? !/\/(?:\/|\.{1,2}(?:\/|$))/u.test(value)
+      : !value.includes("/.") && !value.includes("//"))
   ) {
     return value;
   }

@@ -220,6 +220,18 @@ describe("indexed path containment", () => {
     expect(matcher.matches("/repo/a/../other/file")).toBe(false);
   });
 
+  test("distinguishes hidden POSIX names from dot segments", () => {
+    const matcher = createPathContainmentMatcher({
+      roots: ["/repo/.git", "/repo/..hidden", "relative/.cache"],
+      compareAsWindows: false,
+    });
+    expect(matcher.matches("/repo/.git/refs")).toBe(true);
+    expect(matcher.matches("/repo/.git/../file")).toBe(false);
+    expect(matcher.matchesExact("/repo//./.git/.")).toBe(true);
+    expect(matcher.matchesExact("/repo/..hidden")).toBe(true);
+    expect(matcher.matches("./relative/.cache/file")).toBe(true);
+  });
+
   test("handles filesystem roots and empty sets", () => {
     const posixRoot = createPathContainmentMatcher({ roots: ["/"], compareAsWindows: false });
     expect(posixRoot.matches("/repo/file")).toBe(true);
