@@ -754,15 +754,9 @@ function assignAgentNestedOptionalFields(
     if (!Array.isArray(value.lastAvailableModes)) return false;
     const modes: AgentMode[] = [];
     for (let i = 0; i < value.lastAvailableModes.length; i++) {
-      const m = value.lastAvailableModes[i];
-      if (!isPlainRecord(m) || typeof m.id !== "string" || typeof m.label !== "string") {
-        return false;
-      }
-      if (m.description !== undefined && typeof m.description !== "string") return false;
-      const mode: AgentMode = { id: m.id, label: m.label };
-      if (m.description !== undefined) mode.description = m.description;
-      else if ("description" in m) mode.description = undefined;
-      modes.push(mode);
+      const parsed = STORED_AGENT_MODE_SCHEMA.safeParse(value.lastAvailableModes[i]);
+      if (!parsed.success) return false;
+      modes.push(parsed.data);
     }
     out.lastAvailableModes = modes;
   } else if ("lastAvailableModes" in value) {
