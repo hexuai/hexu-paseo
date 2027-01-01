@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { resolveWorkspacePath } from "../../../utils/path.js";
 
 export interface WorkspaceRefreshQueueOptions<T> {
   concurrency: number;
@@ -96,7 +96,7 @@ export function createWorkspaceRefreshQueue<T>(
       }
       const nextPending = new Set<string>();
       for (const cwd of orderedCwds) {
-        const normalized = resolve(cwd);
+        const normalized = resolveWorkspacePath(cwd);
         const active = activeRuns.get(normalized);
         if (active) {
           // If a previously preempted run is still in flight and the directory is back in
@@ -112,7 +112,7 @@ export function createWorkspaceRefreshQueue<T>(
     },
 
     cancel(cwd) {
-      const normalized = resolve(cwd);
+      const normalized = resolveWorkspacePath(cwd);
       pendingCwds.delete(normalized);
       const active = activeRuns.get(normalized);
       if (active) {

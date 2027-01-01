@@ -393,16 +393,19 @@ export function normalizePathForComparison(value: string, compareAsWindows: bool
   return compareAsWindows ? normalized.toLowerCase() : normalized;
 }
 
+function isNormalizedAbsolutePosixPath(value: string): boolean {
+  return value.startsWith("/") && !value.endsWith("/") && !/\/\/|\/\.{1,2}(?:\/|$)/u.test(value);
+}
+
+/** Like path.resolve(value), avoiding repeated normalization of absolute workspace paths. */
+export function resolveWorkspacePath(value: string): string {
+  return nodePath.sep === "/" && isNormalizedAbsolutePosixPath(value)
+    ? value
+    : nodePath.resolve(value);
+}
+
 export function normalizePathPreservingCase(value: string, compareAsWindows: boolean): string {
-  // Most workspace paths are already normalized absolute POSIX paths.
-  if (
-    !compareAsWindows &&
-    value.startsWith("/") &&
-    !value.endsWith("/") &&
-    !/\/\/|\/\.{1,2}(?:\/|$)/u.test(value)
-  ) {
-    return value;
-  }
+  if (!compareAsWindows && isNormalizedAbsolutePosixPath(value)) return value;
   const platformPath = compareAsWindows ? nodePath.win32 : nodePath.posix;
   const comparableValue = compareAsWindows ? stripWindowsNamespacePrefix(value) : value;
   const platformNormalized = platformPath.normalize(comparableValue);

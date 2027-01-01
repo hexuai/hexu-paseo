@@ -1,6 +1,6 @@
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 
 import {
@@ -12,8 +12,25 @@ import {
   getRealpathAwareRelativePath,
   getRealpathAwareRelativePathAsync,
   isPathInsideRoot,
+  resolveWorkspacePath,
   type SyncRealpath,
 } from "./path.js";
+
+test.each([
+  "",
+  ".",
+  "/",
+  "repo/../src",
+  "/repo/.git/worktrees/branch",
+  "/repo//src",
+  "/repo/.",
+  "/repo/../src",
+  "/repo/src/",
+  "C:/repo/src",
+  String.raw`\\server\share\repo`,
+])("resolves workspace path %j like node:path", (value) => {
+  expect(resolveWorkspacePath(value)).toBe(resolve(value));
+});
 
 describe("path equivalence", () => {
   test.each([
