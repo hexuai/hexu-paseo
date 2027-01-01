@@ -797,12 +797,13 @@ async function collectImportedProviderSessions(
   agentManager: SessionStores & Pick<AgentManager, "listAgents">,
   agentStorage: Pick<AgentStorage, "readImportHoldings">,
   providerFilter: Set<string> | undefined,
-): Promise<{ handles: Map<string, Set<string>>; count: number }> {
+): Promise<{ handles: Map<string, Map<string, boolean>>; count: number }> {
   const stores =
     providerFilter &&
     new Set(Array.from(providerFilter, (provider) => sessionStoreId(agentManager, provider)));
-  const handles = new Map<string, Set<string>>();
-  const sessions = new Set<string>();
+  // A handle may be an alias first and a primary session ID later.
+  const handles = new Map<string, Map<string, boolean>>();
+  let count = 0;
   // Keep active sessions deduplicated while allowing archived foreground agents
   // to be restored through the import picker. Archived background/internal agents
   // remain excluded so hidden plugin or internal sessions never leak into import results.
@@ -825,11 +826,12 @@ async function collectImportedProviderSessions(
     if (stores && !stores.has(store)) return;
     let storeHandles = handles.get(store);
     if (!storeHandles) {
-      storeHandles = new Set();
+      storeHandles = new Map();
       handles.set(store, storeHandles);
     }
-    storeHandles.add(handle);
-    if (isSessionId) sessions.add(toProviderSessionHandleKey(store, handle));
+    if (storeHandles.get(handle)) return;
+    storeHandles.set(handle, isSessionId);
+    if (isSessionId) count += 1;
   };
 
   for (const { provider, persistence, id, background, internal } of liveAgents) {
@@ -844,7 +846,7 @@ async function collectImportedProviderSessions(
     collect(provider, handle, isSessionId);
   }
 
-  return { handles, count: sessions.size };
+  return { handles, count };
 }
 
 function toProviderSessionHandleKey(provider: string, providerHandleId: string): string {

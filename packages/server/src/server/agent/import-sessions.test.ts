@@ -163,13 +163,6 @@ function createImportWorkspace(
   };
 }
 
-function importListingStorage(records: StoredAgentRecord[]): Pick<AgentStorage, "listAll" | "get"> {
-  return {
-    listAll: async () => records,
-    get: async (id) => records.find((record) => record.id === id) ?? null,
-  };
-}
-
 function makeRequest(
   overrides: Partial<FetchRecentProviderSessionsRequestMessage> = {},
 ): FetchRecentProviderSessionsRequestMessage {
@@ -364,6 +357,26 @@ test("listImportableProviderSessions applies allowsCwd before sorting and pagina
   });
 
   expect(result.entries.map((entry) => entry.providerHandleId)).toEqual(["in-scope-a"]);
+});
+
+test("the listing limit counts a handle once when an alias becomes a session ID", async () => {
+  const listImportableSessions = vi.fn(async () => makeImportableSessionsResult([]));
+  await listImportableProviderSessions({
+    request: makeRequest({ providers: ["codex"], limit: 5 }),
+    agentManager: { listAgents: () => [], listImportableSessions },
+    agentStorage: {
+      readImportHoldings: async () => ({
+        restorableAgentIds: new Set<string>(),
+        sessions: [false, true, false, true].map((isSessionId) => ({
+          provider: "codex",
+          handle: "shared",
+          isSessionId,
+        })),
+      }),
+    },
+    providerSnapshotManager: { getProviderLabel: () => "Codex" },
+  });
+  expect(listImportableSessions).toHaveBeenCalledWith(expect.objectContaining({ limit: 6 }));
 });
 
 test("listImportableProviderSessions excludes sessions recorded in active previousSessions", async () => {
