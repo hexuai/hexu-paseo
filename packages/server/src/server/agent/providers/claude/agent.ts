@@ -1165,6 +1165,7 @@ interface ToolUseCacheEntry {
   server: string;
   classification: ToolUseClassification;
   started: boolean;
+  emittedSubagentCard?: boolean;
   commandText?: string;
   files?: { path: string; kind: string }[];
   input?: AgentMetadata | null;
@@ -2974,6 +2975,7 @@ class ClaudeAgentSession implements AgentSession {
     // card is rebuilt from the settled call: a running one would replace the settled, labeled card.
     // Late card updates retain the turn that answered the call.
     needsSyntheticParentToolCard: (toolUseId) =>
+      !this.toolUseCache.get(toolUseId)?.emittedSubagentCard &&
       (this.toolUseCache.has(toolUseId) || this.settledSubagentToolCalls.has(toolUseId)) &&
       this.taskProtocolSource.needsSyntheticParentToolCard(toolUseId),
     getSettledParentToolCall: (toolUseId) => this.settledSubagentToolCalls.get(toolUseId)?.item,
@@ -6821,6 +6823,11 @@ class ClaudeAgentSession implements AgentSession {
   ) {
     if (!item) {
       return;
+    }
+    // A labeled launch already represents this child before its first sidechain frame.
+    if (item.status === "running" && item.detail.type === "sub_agent") {
+      const entry = this.toolUseCache.get(item.callId);
+      if (entry) entry.emittedSubagentCard = true;
     }
     if (target) {
       target.push(item);

@@ -191,8 +191,13 @@ export class ProcessFiles {
     return this.writes;
   }
 
-  saveRecord(record: ProcessRecord): void {
-    this.write(() => writePrivateFileAtomic(this.record, JSON.stringify(record), { flush: false }));
+  saveRecord(input: ProcessRecord | (() => Promise<ProcessRecord | null>)): void {
+    this.write(async () => {
+      const record = typeof input === "function" ? await input() : input;
+      if (record) {
+        await writePrivateFileAtomic(this.record, JSON.stringify(record), { flush: false });
+      }
+    });
   }
 
   /** Saved together with the next input, so no daemon finds a turn whose prompt was not sent. */

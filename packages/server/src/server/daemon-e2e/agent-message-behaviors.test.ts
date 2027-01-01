@@ -195,6 +195,10 @@ test("a retry of a delivered queued message is not delivered again", async () =>
       .poll(async () => (await client.listAgentQueue(recipient.id)).items, { timeout: 10_000 })
       .toEqual([]);
 
+    // The host records admission before the provider finishes persisting its turn.
+    await expect
+      .poll(() => runtime.prompts, { timeout: 10_000 })
+      .toEqual(["Long work", "Decision approved"]);
     expect(await send()).not.toHaveProperty("deliveryStatus");
     expect((await client.listAgentQueue(recipient.id)).items).toEqual([]);
     expect(runtime.prompts).toEqual(["Long work", "Decision approved"]);

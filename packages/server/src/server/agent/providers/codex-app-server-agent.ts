@@ -5980,7 +5980,9 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async isThreadAttached(client: CodexAppServerClient, threadId: string): Promise<boolean> {
-    const loaded = toObjectRecord(await client.request("thread/loaded/list", {}, CONTROL_RPC_TIMEOUT_MS));
+    const loaded = toObjectRecord(
+      await client.request("thread/loaded/list", {}, CONTROL_RPC_TIMEOUT_MS),
+    );
     const ids = Array.isArray(loaded?.data) ? loaded.data : [];
     return ids.includes(threadId) && this.attachedThreadId === threadId;
   }
