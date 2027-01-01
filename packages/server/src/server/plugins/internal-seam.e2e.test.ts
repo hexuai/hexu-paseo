@@ -23,7 +23,7 @@ test("built-in and directory plugins share RPC and lifecycle behavior while buil
     expect(await client.listPlugins()).toEqual([]);
     expect(await client.invokePluginRpc("internal-seam", "state", {})).toEqual({ workspaces: 0 });
     expect((await client.getPluginLogs("internal-seam")).map(({ message }) => message)).toContain(
-      "[paseo] Plugin ready",
+      "[hexu] Plugin ready",
     );
     await client.patchDaemonConfig({ pluginsEnabled: true });
     await client.installDirectoryPlugin(directory, "directory-seam");
