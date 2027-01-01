@@ -13,7 +13,12 @@ import type {
   PersistedWorkspaceRecord,
 } from "./workspace-registry.js";
 import type { WorkspaceGitService } from "./workspace-git-service.js";
-import { areEquivalentPaths, createPathContainmentMatcher } from "../utils/path.js";
+import {
+  areEquivalentPaths,
+  createPathContainmentMatcher,
+  looksLikeDefiniteWindowsPath,
+  normalizePathForComparison,
+} from "../utils/path.js";
 import { resolveManagedWorkspaceScopeAsync } from "../utils/managed-workspace.js";
 import {
   deriveProjectKind,
@@ -125,9 +130,30 @@ interface ProjectReconciliationInput {
   changes: ReconciliationChange[];
 }
 
-interface CachedCheckoutRead {
-  cwd: string;
-  checkout: Promise<ProjectCheckoutLitePayload>;
+// Path equivalence uses Windows rules if either operand looks like Windows.
+// Keep insertion order for mixed inputs, where a single key cannot model that rule.
+function createPathLookup<T>(create: (path: string) => T): (path: string) => T {
+  const entries = new Map<string, { path: string; value: T }>();
+  let windows: boolean | undefined;
+  let mixed: Array<{ path: string; value: T }> | undefined;
+  return (path) => {
+    const isWindows = looksLikeDefiniteWindowsPath(path);
+    windows ??= isWindows;
+    if (windows !== isWindows) mixed ??= Array.from(entries.values());
+    if (mixed) {
+      const match = mixed.find((entry) => areEquivalentPaths(entry.path, path));
+      if (match) return match.value;
+      const value = create(path);
+      mixed.push({ path, value });
+      return value;
+    }
+    const key = normalizePathForComparison(path, isWindows);
+    const existing = entries.get(key);
+    if (existing) return existing.value;
+    const value = create(path);
+    entries.set(key, { path, value });
+    return value;
+  };
 }
 
 interface ResolvedPath {
@@ -488,23 +514,19 @@ export class WorkspaceReconciliationService {
     changes: ReconciliationChange[],
     isAffectedDirectory: (cwd: string) => boolean = () => true,
   ): Promise<void> {
-    const checkoutReads: CachedCheckoutRead[] = [];
     const checkoutReadLimit = pLimit(CHECKOUT_READ_CONCURRENCY);
     const readSession = new CheckoutReadSession();
-    const readCheckout = (cwd: string): Promise<ProjectCheckoutLitePayload> => {
-      const existing = checkoutReads.find((read) => areEquivalentPaths(read.cwd, cwd));
-      if (existing) return existing.checkout;
-      const checkout = checkoutReadLimit(() => this.readCheckout(cwd, readSession));
-      checkoutReads.push({ cwd, checkout });
-      return checkout;
-    };
+    const readCheckout = createPathLookup((cwd) =>
+      checkoutReadLimit(() => this.readCheckout(cwd, readSession)),
+    );
     const roots: Array<{ rootPath: string; projects: PersistedProjectRecord[] }> = [];
+    const projectsAt = createPathLookup((rootPath) => {
+      const projects: PersistedProjectRecord[] = [];
+      roots.push({ rootPath, projects });
+      return projects;
+    });
     for (const project of projectsToReconcile) {
-      const root = roots.find((candidate) =>
-        areEquivalentPaths(candidate.rootPath, project.rootPath),
-      );
-      if (root) root.projects.push(project);
-      else roots.push({ rootPath: project.rootPath, projects: [project] });
+      projectsAt(project.rootPath).push(project);
     }
     await Promise.all(
       roots.map(async ({ rootPath, projects }) => {
