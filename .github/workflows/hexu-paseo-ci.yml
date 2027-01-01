@@ -209,7 +209,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
-          repository: maci0/hexu
+          repository: hexuai/hexu
           ref: a5fd03b95e149b3367ee7ee6cab775c9d4600e44
           path: guests
           sparse-checkout: examples/plugins
