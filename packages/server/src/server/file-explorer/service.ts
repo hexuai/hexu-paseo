@@ -303,6 +303,8 @@ export async function listDirectoryEntries({
     bufferSize: DIRECTORY_ENTRY_BATCH_SIZE,
   });
   for await (const dirent of directory) {
+    // A root entry named ~ would resolve to the home directory on the next request.
+    if (!relativeParent && dirent.name === "~") continue;
     batch.push(dirent);
     if (batch.length === DIRECTORY_ENTRY_BATCH_SIZE) await appendBatch();
   }
@@ -701,6 +703,8 @@ export async function readExplorerFileBytes({
       handle,
       basePayload.size,
       basePayload.revision,
+      [],
+      0,
     )) {
       chunks.push(chunk);
     }
