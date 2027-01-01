@@ -215,7 +215,8 @@ export function filterInstalledPlugins(
 function searchText(listing: PluginListing, language: string): string {
   const { name, description } = listingText(listing, language);
   return [listing.name, listing.description, name, description, listing.id, listingAuthor(listing)]
-    .join("\n").toLowerCase();
+    .join("\n")
+    .toLowerCase();
 }
 
 const SORTS: Record<DirectorySort, (left: PluginListing, right: PluginListing) => number> = {
