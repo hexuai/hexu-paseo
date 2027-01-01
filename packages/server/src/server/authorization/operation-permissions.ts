@@ -243,6 +243,8 @@ const INBOUND_PERMISSION = {
   "project.remove.request": "workspace.manage",
   "project.rename.request": "workspace.manage",
   project_icon_request: "workspace.read",
+  "mcp.client.preview.request": "daemon.manage",
+  "mcp.client.probe.request": "daemon.manage",
   "provider.installation.inspect.request": "daemon.read",
   "provider.installation.check_updates.request": "daemon.read",
   // Runs the provider's updater on the host.
@@ -585,6 +587,8 @@ const OUTBOUND_PERMISSION = {
   "project.rename.response": "workspace.manage",
   "project.update": "workspace.read",
   project_icon_response: "workspace.read",
+  "mcp.client.preview.response": "daemon.manage",
+  "mcp.client.probe.response": "daemon.manage",
   "provider.installation.inspect.response": "daemon.read",
   "provider.installation.check_updates.response": "daemon.read",
   "provider.installation.update.response": "daemon.manage",

@@ -1,3 +1,9 @@
+import {
+  McpClientPreviewRequestSchema,
+  McpClientPreviewResponseSchema,
+  McpClientProbeRequestSchema,
+  McpClientProbeResponseSchema,
+} from "./mcp-client.js";
 import { AgentMessageSchema } from "./agent-message.js";
 import {
   AgentQueueCollection,
@@ -4723,6 +4729,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   RefreshProvidersSnapshotRequestMessageSchema,
   ProviderDiagnosticRequestMessageSchema,
   ProviderInstallationInspectRequestMessageSchema,
+  McpClientPreviewRequestSchema,
+  McpClientProbeRequestSchema,
   ProviderInstallationCheckUpdatesRequestMessageSchema,
   ProviderInstallationUpdateRequestMessageSchema,
   ProviderInstallationUpdateSubscribeRequestMessageSchema,
@@ -5096,6 +5104,7 @@ export const ServerInfoStatusPayloadSchema = z
         daemonToolsConfig: z.boolean().optional(),
         // COMPAT(providerInstallation): added in v0.17.0, remove gate after 2027-05-13.
         providerInstallation: z.boolean().optional(),
+        mcpLifecycle: z.boolean().optional(),
         // COMPAT(pluginAuthentication): added in v0.21.4, remove gate after 2027-06-15.
         pluginAuthentication: z.boolean().optional(),
         // COMPAT(providerInstances): added in v0.23.0, remove gate after 2027-06-22.
@@ -9955,6 +9964,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   RefreshProvidersSnapshotResponseMessageSchema,
   ProviderDiagnosticResponseMessageSchema,
   ProviderInstallationInspectResponseMessageSchema,
+  McpClientPreviewResponseSchema,
+  McpClientProbeResponseSchema,
   ProviderInstallationCheckUpdatesResponseMessageSchema,
   ProviderInstallationUpdateResponseMessageSchema,
   ProviderInstallationUpdateSubscribeResponseMessageSchema,
@@ -10196,6 +10207,10 @@ export type ProviderInstanceSecretsSetRequestMessage = z.infer<
 export type ProviderInstanceSecretsSetResponseMessage = z.infer<
   typeof ProviderInstanceSecretsSetResponseMessageSchema
 >;
+export type McpImportSource = z.infer<typeof McpClientPreviewRequestSchema>["source"];
+export type McpClientPreviewResponse = z.infer<typeof McpClientPreviewResponseSchema>;
+export type McpClientProbeResponse = z.infer<typeof McpClientProbeResponseSchema>;
+
 export type ProviderInstallationInspection = z.infer<typeof ProviderInstallationInspectionSchema>;
 export type ProviderInstallationInspectResponseMessage = z.infer<
   typeof ProviderInstallationInspectResponseMessageSchema
