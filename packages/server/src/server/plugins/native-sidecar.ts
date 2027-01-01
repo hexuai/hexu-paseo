@@ -27,6 +27,31 @@ export function resolveNativeCompilerBinary(
 }
 
 /**
+ * Prepends release and plugin-runtime directories to PATH on Windows so prebuilt and cached
+ * native sidecar executables locate sibling DLLs (`libc++.dll`, `libunwind.dll`, `libz-1.dll`,
+ * `libsqlite3-0.dll`).
+ */
+export function withNativeRuntimePath(
+  env: NodeJS.ProcessEnv,
+  execPath: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  if (platform !== "win32") return env;
+  const releaseDir = path.win32.dirname(execPath);
+  const runtimeDir = path.win32.join(releaseDir, "plugin-runtime");
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+  const existing = env[pathKey] ?? "";
+  const entries = existing.split(";").filter(Boolean);
+  const lower = new Set(entries.map((entry) => entry.toLowerCase()));
+  const extra = [releaseDir, runtimeDir].filter((dir) => !lower.has(dir.toLowerCase()));
+  if (extra.length === 0) return env;
+  return {
+    ...env,
+    [pathKey]: [...extra, ...entries].join(";"),
+  };
+}
+
+/**
  * Native binaries cannot evaluate plugin code. They ship a plugin compiler that turns a server
  * bundle into an executable (compiler-native.ts), and run that executable as the plugin process.
  */
@@ -45,7 +70,11 @@ export function spawnNativeSidecar(
   stdio: StdioOptions,
   env: NodeJS.ProcessEnv = process.env,
 ): ChildProcess {
-  const child = spawn(executable, [], { stdio, env, windowsHide: true });
+  const child = spawn(executable, [], {
+    stdio,
+    env: withNativeRuntimePath(env),
+    windowsHide: true,
+  });
   if (child.pid === undefined) {
     child.once("error", () => {});
     throw new Error(`Could not start ${executable}`);
