@@ -571,12 +571,9 @@ export async function listImportableProviderSessions(
           if (input.allowsCwd && !input.allowsCwd(session.cwd)) return false;
           if (
             importedHandles.size > 0 &&
-            importedHandles.has(
-              toProviderSessionHandleKey(
-                sessionStoreId(agentManager, session.provider),
-                session.providerHandleId,
-              ),
-            ) &&
+            importedHandles
+              .get(sessionStoreId(agentManager, session.provider))
+              ?.has(session.providerHandleId) &&
             !isMetadataGenerationSession(session) &&
             (!matchesRequestCwd || matchesRequestCwd(session.cwd)) &&
             (sinceTimestamp === null || session.lastActivityAt.getTime() >= sinceTimestamp)
@@ -800,11 +797,11 @@ async function collectImportedProviderSessions(
   agentManager: SessionStores & Pick<AgentManager, "listAgents">,
   agentStorage: Pick<AgentStorage, "readImportHoldings">,
   providerFilter: Set<string> | undefined,
-): Promise<{ handles: Set<string>; count: number }> {
+): Promise<{ handles: Map<string, Set<string>>; count: number }> {
   const stores =
     providerFilter &&
     new Set(Array.from(providerFilter, (provider) => sessionStoreId(agentManager, provider)));
-  const handles = new Set<string>();
+  const handles = new Map<string, Set<string>>();
   const sessions = new Set<string>();
   // Keep active sessions deduplicated while allowing archived foreground agents
   // to be restored through the import picker. Archived background/internal agents
@@ -826,9 +823,13 @@ async function collectImportedProviderSessions(
   const collect = (provider: string, handle: string, isSessionId: boolean) => {
     const store = sessionStoreId(agentManager, provider);
     if (stores && !stores.has(store)) return;
-    const key = toProviderSessionHandleKey(store, handle);
-    handles.add(key);
-    if (isSessionId) sessions.add(key);
+    let storeHandles = handles.get(store);
+    if (!storeHandles) {
+      storeHandles = new Set();
+      handles.set(store, storeHandles);
+    }
+    storeHandles.add(handle);
+    if (isSessionId) sessions.add(toProviderSessionHandleKey(store, handle));
   };
 
   for (const { provider, persistence, id, background, internal } of liveAgents) {
