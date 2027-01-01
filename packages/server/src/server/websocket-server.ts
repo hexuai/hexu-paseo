@@ -2754,6 +2754,7 @@ export class VoiceAssistantWebSocketServer {
           ws.close(1002, "Invalid frame transport");
         },
         send: (frame, waitForDrain, frameBytes) => {
+          this.checkSourceOpen(ws);
           const params = {
             socket: ws,
             frame,
@@ -2787,7 +2788,9 @@ export class VoiceAssistantWebSocketServer {
 
   private checkSourceOpen(ws: WebSocketLike): void {
     if (!this.sourceIsClosing(ws)) return;
-    void this.releaseSocket(ws, {}).catch((err) => this.logger.error({ err }, "Socket teardown failed"));
+    void this.releaseSocket(ws, {}).catch((err) =>
+      this.logger.error({ err }, "Socket teardown failed"),
+    );
     throw new SourceTransportClosedError();
   }
 
@@ -2843,7 +2846,8 @@ export class VoiceAssistantWebSocketServer {
         await this.sendSocketFrame(ws, frame, frame.byteLength, true);
         this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
       } catch (err) {
-        if (!(err instanceof SourceTransportClosedError)) this.logger.warn({ err }, "ws_send_failed");
+        if (!(err instanceof SourceTransportClosedError))
+          this.logger.warn({ err }, "ws_send_failed");
         throw err;
       }
       return;
@@ -2907,7 +2911,8 @@ export class VoiceAssistantWebSocketServer {
   ): void {
     try {
       void this.sendSocketFrame(ws, frame, frameBytes).then(recordSent, (err) => {
-        if (!(err instanceof SourceTransportClosedError)) this.logger.warn({ err }, "ws_send_failed");
+        if (!(err instanceof SourceTransportClosedError))
+          this.logger.warn({ err }, "ws_send_failed");
       });
     } catch (err) {
       if (!(err instanceof SourceTransportClosedError)) this.logger.warn({ err }, "ws_send_failed");
@@ -5506,7 +5511,7 @@ export class VoiceAssistantWebSocketServer {
 
   private bindSocketHandlers(ws: WebSocketLike): void {
     ws.on("message", (...args: unknown[]) => {
-      if (this.handedOffTunnelSockets.has(ws)) return;
+      if (this.handedOffTunnelSockets.has(ws) || this.releasingSockets.has(ws)) return;
       const data = args[0] as Buffer | ArrayBuffer | Buffer[] | string;
       try {
         this.frameSocket(ws).receive(typeof data === "string" ? data : bufferFromWsData(data));

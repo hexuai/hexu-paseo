@@ -1,9 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { Session } from "./session.js";
-import {
-  VoiceAssistantWebSocketServer,
-  type WebSocketLike,
-} from "./websocket-server.js";
+import { VoiceAssistantWebSocketServer, type WebSocketLike } from "./websocket-server.js";
 import { SourceTransportClosedError } from "./websocket/source-transport-closed.js";
 
 test("stops queued source writes and detaches once when the socket closes during a write", async () => {
