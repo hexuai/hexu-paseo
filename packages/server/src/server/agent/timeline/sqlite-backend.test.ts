@@ -1288,7 +1288,9 @@ describe("timeline write byte bounds", () => {
     });
     const backend = new SqliteTimelineBackend(counting);
     backend.create(scope, { epoch: "e-retired-text" });
-    backend.append(scope, [entry({ type: "assistant_message", text: "first", messageId: "first" })]);
+    backend.append(scope, [
+      entry({ type: "assistant_message", text: "first", messageId: "first" }),
+    ]);
     backend.append(scope, [entry({ type: "reasoning", text: "retired" })]);
     backend.retire(scope, { retireFromSeq: 2, selectChildren: () => [] });
     backend.append(scope, [entry({ type: "assistant_message", text: "last", messageId: "last" })]);
@@ -1325,9 +1327,7 @@ describe("timeline write byte bounds", () => {
       const detail = plan.map((row) => row.detail).join("\n");
       expect(detail).toContain("SEARCH timeline_text USING PRIMARY KEY");
       expect(detail).not.toContain("TEMP B-TREE FOR ORDER BY");
-      const chunks = raw.read((sql) =>
-        sql.all<{ seq_start: number }>(statement, ...bindings),
-      );
+      const chunks = raw.read((sql) => sql.all<{ seq_start: number }>(statement, ...bindings));
       expect(chunks.map((row) => row.seq_start)).toEqual([1, sequence, sequence]);
     }
     raw.close();

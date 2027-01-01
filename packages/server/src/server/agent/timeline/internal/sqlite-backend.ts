@@ -1219,7 +1219,9 @@ function readTextBySeq(
   maxSeq: number,
   completeRange = false,
 ): Map<number, string> {
-  const chunks = sql.all<TextChunk>(...textChunkQuery(scopeId, keys, minSeq, maxSeq, completeRange));
+  const chunks = sql.all<TextChunk>(
+    ...textChunkQuery(scopeId, keys, minSeq, maxSeq, completeRange),
+  );
   const texts = new Map<number, string>();
   let currentSeq = -1;
   let first = "";
