@@ -150,8 +150,8 @@ export type HostOperation = (
   context: HostOperationContext,
 ) => Promise<PaseoToolResult>;
 export const DETACHED_AGENT_GUIDANCE =
-  "Agent detached into its own top-level workspace tab. Parent link, archive cascade, and parent-bound subscriptions were removed; explicit subscriptions are preserved. Call subscribe_agent if you want lifecycle updates.";
-export const ALREADY_DETACHED_AGENT_GUIDANCE = "Agent is already detached with no parent link.";
+  "Agent detached into its own top-level workspace tab. Parent link, archive cascade, and parent-bound subscriptions removed; explicit subscriptions kept. For lifecycle updates, call subscribe_agent.";
+export const ALREADY_DETACHED_AGENT_GUIDANCE = "Agent already detached; no parent link.";
 
 export interface HostOperations {
   createAgent: HostOperation;
