@@ -2498,6 +2498,7 @@ export class AgentManager {
   async listImportableSessions(
     options?: ImportablePersistedAgentQueryOptions,
   ): Promise<ManagedImportableSessionsResult> {
+    const query = options?.query?.trim().toLowerCase();
     const providerEntries = Array.from(this.clients.entries()).filter(
       ([provider, client]) =>
         client.capabilities.supportsSessionListing &&
@@ -2519,10 +2520,11 @@ export class AgentManager {
             IMPORTABLE_SESSION_LIST_TIMEOUT_MS,
             `Timed out listing importable sessions for provider '${provider}' after ${IMPORTABLE_SESSION_LIST_TIMEOUT_MS}ms`,
           );
+          const matches = query
+            ? sessions.filter((session) => matchesImportableSessionQuery(session, query))
+            : sessions;
           return {
-            sessions: sessions
-              .filter((session) => matchesImportableSessionQuery(session, options?.query))
-              .map((session) => Object.assign(session, { provider })),
+            sessions: matches.map((session) => Object.assign(session, { provider })),
             error: null,
           };
         } catch (error) {
@@ -10914,16 +10916,18 @@ export class AgentManager {
   }
 }
 
-function matchesImportableSessionQuery(
-  session: ImportableProviderSession,
-  rawQuery: string | undefined,
-): boolean {
-  const query = rawQuery?.trim().toLowerCase();
-  if (!query) return true;
-  const cwdBasename = basename(session.cwd.replaceAll("\\", "/"));
-  return [session.title, session.firstPromptPreview, session.lastPromptPreview, cwdBasename].some(
-    (value) => value?.toLowerCase().includes(query),
-  );
+function matchesImportableSessionQuery(session: ImportableProviderSession, query: string): boolean {
+  if (session.title?.toLowerCase().includes(query)) return true;
+  if (session.firstPromptPreview?.toLowerCase().includes(query)) return true;
+  if (
+    session.lastPromptPreview !== session.firstPromptPreview &&
+    session.lastPromptPreview?.toLowerCase().includes(query)
+  )
+    return true;
+  const cwd = session.cwd;
+  return basename(cwd.includes("\\") ? cwd.replaceAll("\\", "/") : cwd)
+    .toLowerCase()
+    .includes(query);
 }
 
 const IMPORTABLE_SESSION_TOP_K_HEAP_THRESHOLD = 1024;
