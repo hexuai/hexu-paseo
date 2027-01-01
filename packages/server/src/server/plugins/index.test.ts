@@ -69,7 +69,7 @@ const emptyUsageRuntime = {
   fetchUsage: async () => undefined,
   discoverUsage: async () => [],
   invokeWithPermissions: async () => ({ output: undefined, requiredPermissions: [] }),
-  startSubscription: () => {
+  observe: async () => {
     throw new Error("No subscriptions in this test");
   },
 } satisfies Pick<

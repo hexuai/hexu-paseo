@@ -1,4 +1,5 @@
 import { PluginIdSchema } from "@getpaseo/protocol/plugin-config";
+import { raceAbort } from "../../utils/race-abort.js";
 import { restoreLegacyPluginStorage } from "./legacy-storage.js";
 import { readDaemonPluginManifest, type PluginManifest } from "./manifest.js";
 import { WasmServerHost } from "./wasm-server-host.js";
@@ -128,6 +129,7 @@ import {
   type ValidatedPluginNotification,
 } from "./notifications.js";
 
+const PLUGIN_START_WAIT_MS = 45_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const WORKTREE_MANAGER_TIMEOUT_MS = 120_000;
 const TOOL_CALL_TIMEOUT_MS = 10 * 60_000;
@@ -630,6 +632,10 @@ export class PluginRuntime {
   private worktreeManagers: LoadedPlugin[] = [];
   private worktreeRemoveCount = 0;
   private worktreeRestoreCount = 0;
+  private readonly starting = new Map<
+    string,
+    { completion: Promise<void>; canPublish: () => boolean }
+  >();
   /** Launched plugins waiting for their publish turn. They can be stopped like published ones. */
   private readonly awaitingPublication = new Set<LoadedPlugin>();
   private readonly launchSlots: LimitFunction;
@@ -705,18 +711,20 @@ export class PluginRuntime {
     publishTurn: Promise<unknown> = Promise.resolve(),
   ): Promise<void> {
     if (this.plugins.has(pluginId)) throw new Error(`Plugin is already running: ${pluginId}`);
-    this.appendLog(pluginId, "stdout", "[hexu] Loading plugin");
-    const loaded = await this.loadDirectoryPlugin(pluginId, configuredPath, canPublish).catch(
-      (error) => {
-        this.appendLog(
-          pluginId,
-          "stderr",
-          `[hexu] Plugin failed to load: ${describeError(error)}`,
-        );
-        throw error;
-      },
-    );
-    await this.publishPlugin({ loaded, publishTurn, canPublish });
+    await this.trackStartup(pluginId, canPublish, async () => {
+      this.appendLog(pluginId, "stdout", "[hexu] Loading plugin");
+      const loaded = await this.loadDirectoryPlugin(pluginId, configuredPath, canPublish).catch(
+        (error) => {
+          this.appendLog(
+            pluginId,
+            "stderr",
+            `[hexu] Plugin failed to load: ${describeError(error)}`,
+          );
+          throw error;
+        },
+      );
+      await this.publishPlugin({ loaded, publishTurn, canPublish });
+    });
   }
 
   async startBuiltinPlugin(
@@ -724,6 +732,10 @@ export class PluginRuntime {
     publishTurn: Promise<unknown> = Promise.resolve(),
   ): Promise<void> {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
+    await this.trackStartup(input.id, () => true, () => this.loadBuiltin(input, publishTurn));
+  }
+
+  private async loadBuiltin(input: BuiltinPlugin, publishTurn: Promise<unknown>): Promise<void> {
     this.appendLog(input.id, "stdout", "[hexu] Loading plugin");
     await this.restoreLegacyStorage(input.id);
     const directory = path.resolve(input.directory);
@@ -763,6 +775,41 @@ export class PluginRuntime {
       clientBundle,
     });
     await this.publishPlugin({ loaded, publishTurn, canPublish: () => true });
+  }
+
+  private async trackStartup(
+    pluginId: string,
+    canPublish: () => boolean,
+    start: () => Promise<void>,
+  ): Promise<void> {
+    const completion = Promise.resolve().then(start);
+    const startup = { completion, canPublish };
+    if (!this.starting.has(pluginId)) this.starting.set(pluginId, startup);
+    try {
+      await completion;
+    } finally {
+      if (this.starting.get(pluginId) === startup) this.starting.delete(pluginId);
+    }
+  }
+
+  private async waitForStartup(pluginId: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const startup = this.starting.get(pluginId);
+    if (!startup || this.plugins.has(pluginId)) return;
+    if (!startup.canPublish()) throw new Error(`Plugin is disabled: ${pluginId}`);
+
+    const timeout = AbortSignal.timeout(PLUGIN_START_WAIT_MS);
+    const waitSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    try {
+      await raceAbort(waitSignal, startup.completion);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (timeout.aborted) throw new Error(`Timed out waiting for plugin to start: ${pluginId}`);
+      throw new Error(`Plugin failed to start: ${pluginId}: ${describeError(error)}`, {
+        cause: error,
+      });
+    }
+    signal?.throwIfAborted();
   }
 
   private async publishPlugin(input: {
@@ -1199,8 +1246,9 @@ export class PluginRuntime {
     method: string,
     input: unknown,
     caller?: PluginRpcCaller,
+    signal?: AbortSignal,
   ): Promise<unknown> {
-    const { output } = await this.invokeWithPermissions(pluginId, method, input, caller);
+    const { output } = await this.invokeWithPermissions(pluginId, method, input, caller, signal);
     return output;
   }
 
@@ -1209,7 +1257,10 @@ export class PluginRuntime {
     method: string,
     input: unknown,
     caller?: PluginRpcCaller,
+    signal?: AbortSignal,
   ): Promise<{ output: unknown; requiredPermissions: readonly DaemonPermission[] }> {
+    await this.waitForStartup(pluginId, signal);
+    signal?.throwIfAborted();
     if (method === "hexu.actions.describe" || method === "hexu.actions.tool") {
       const requiredPermissions = DEFAULT_PLUGIN_RPC_PERMISSIONS;
       if (!caller?.account.permissions.includes("daemon.manage"))
@@ -1246,18 +1297,22 @@ export class PluginRuntime {
     }
     const { loaded, requiredPermissions } = this.resolveContract(pluginId, "rpc", method, caller);
     if (loaded.wasm) {
-      return { output: await loaded.wasm.call(method, input), requiredPermissions };
+      return { output: await loaded.wasm.call(method, input, signal), requiredPermissions };
     }
     const callScopeId = caller ? this.openCallScope(loaded, caller) : undefined;
     try {
-      const output = await this.request(loaded, {
-        type: "invoke",
-        requestId: randomUUID(),
-        method,
-        input,
-        ...(callScopeId !== undefined ? { callScopeId } : {}),
-        ...(caller ? { account: caller.account, origin: caller.origin } : {}),
-      });
+      const output = await this.request(
+        loaded,
+        {
+          type: "invoke",
+          requestId: randomUUID(),
+          method,
+          input,
+          ...(callScopeId !== undefined ? { callScopeId } : {}),
+          ...(caller ? { account: caller.account, origin: caller.origin } : {}),
+        },
+        { signal },
+      );
       return { output, requiredPermissions };
     } finally {
       if (callScopeId !== undefined) {
@@ -1321,6 +1376,18 @@ export class PluginRuntime {
       this.closeCallScope(loaded, subscription.callScopeId);
     }
     return subscription;
+  }
+
+  async observe(
+    pluginId: string,
+    method: string,
+    input: unknown,
+    caller?: PluginRpcCaller,
+    signal?: AbortSignal,
+  ): Promise<PluginRuntimeSubscription> {
+    await this.waitForStartup(pluginId, signal);
+    signal?.throwIfAborted();
+    return this.startSubscription(pluginId, method, input, caller);
   }
 
   /** Starts one subscriber's handler in the plugin process. */

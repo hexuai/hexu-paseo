@@ -1896,6 +1896,85 @@ export default function contribute(server: { registerProvider(provider: Provider
     }
   });
 
+  it("waits for plugin publication before invoking or subscribing", async () => {
+    const id = "starting";
+    const directory = await createPlugin(id, "export default () => undefined;");
+    const publish = Promise.withResolvers<void>();
+    const child = createReloadChild(id, [], ["read"], [], () => ({ subscriptions: ["feed"] }));
+    const send = child.send.bind(child);
+    const requests: string[] = [];
+    child.send = (message, callback) => {
+      if (message.type !== "invoke" && message.type !== "subscribe") {
+        return send(message, callback);
+      }
+      requests.push(message.type);
+      callback?.(null);
+      queueMicrotask(() =>
+        child.emitMessage({ type: "result", requestId: message.requestId, output: "ready" }),
+      );
+      return true;
+    };
+    const runtime = createTestRuntime({ spawnChild: () => child });
+    const startup = runtime.startPlugin(id, directory, () => true, publish.promise);
+    const call = runtime.invoke(id, "read", {});
+    const observed = runtime.observe(id, "feed", {});
+    const settled = vi.fn();
+    void call.then(settled, settled);
+    void observed.then(settled, settled);
+    try {
+      await expect.poll(() => pluginMessages(runtime, id)).toContain("[hexu] Loading plugin");
+      expect(settled).not.toHaveBeenCalled();
+      expect(requests).toEqual([]);
+      publish.resolve();
+      await expect(call).resolves.toBe("ready");
+      const subscription = await observed;
+      await subscription.ready;
+      subscription.release();
+      expect(requests.sort()).toEqual(["invoke", "subscribe"]);
+    } finally {
+      publish.resolve();
+      await startup;
+      await runtime.stopAll();
+    }
+  });
+
+  it("rejects a startup wait on abort or disable without waiting for publication", async () => {
+    const id = "blocked";
+    const directory = await createPlugin(id, "export default () => undefined;");
+    const publish = Promise.withResolvers<void>();
+    const runtime = createTestRuntime({ spawnChild: () => createReloadChild(id, [], ["read"]) });
+    let enabled = true;
+    const startup = runtime.startPlugin(id, directory, () => enabled, publish.promise);
+    const failedStart = expect(startup).rejects.toThrow(/cancelled/i);
+    try {
+      const controller = new AbortController();
+      const invocation = runtime.invoke(id, "read", {}, undefined, controller.signal);
+      controller.abort(new Error("Caller disconnected"));
+      await expect(invocation).rejects.toThrow("Caller disconnected");
+      enabled = false;
+      await expect(runtime.invoke(id, "read", {})).rejects.toThrow("Plugin is disabled: blocked");
+      await expect(runtime.invoke("uninstalled", "read", {})).rejects.toThrow(
+        "Plugin is not available: uninstalled",
+      );
+    } finally {
+      enabled = false;
+      publish.resolve();
+      await failedStart;
+      await runtime.stopAll();
+    }
+  });
+
+  it("reports startup failure to a waiting invocation", async () => {
+    const runtime = createTestRuntime();
+    const directory = createTempDirSync("missing-plugin-manifest-");
+    const startup = runtime.startPlugin("broken", directory);
+    const failedStart = expect(startup).rejects.toThrow();
+    await expect(runtime.invoke("broken", "read", {})).rejects.toThrow(
+      "Plugin failed to start: broken",
+    );
+    await failedStart;
+  });
+
   it("releases a subscription in the plugin when its subscribe times out", async () => {
     vi.useFakeTimers();
     try {

@@ -169,11 +169,11 @@ test.skipIf(!alias)("alias shares versioned settings, releases watches and resta
   const call = async (name: string, input: unknown = {}) =>
     (await service.invokePluginRpc(id, name, input, owner)).output;
   const watch = () => service.subscribePluginRpc(id, "alias.watch", {}, owner);
-  const early = watch();
+  const early = await watch();
   early.release();
   await early.ready;
   const events: unknown[] = [];
-  const live = watch();
+  const live = await watch();
   await live.ready;
   live.attach({ event: (event) => events.push(event), closed: () => {} });
   expect(events).toEqual([{ revision: "missing", aliases: {} }]);

@@ -78,7 +78,7 @@ interface PluginRuntimePort {
   restoreWorktree?: PluginWorktreeManagerRuntime["restoreWorktree"];
   catalog: PluginRuntime["catalog"];
   invokeWithPermissions: PluginRuntime["invokeWithPermissions"];
-  startSubscription: PluginRuntime["startSubscription"];
+  observe: PluginRuntime["observe"];
   getLogs(pluginId: string): PluginLogEntry[];
   clearLogs(pluginId: string): void;
   getProviderRegistrations?(pluginId: string): readonly PluginProviderMetadata[];
@@ -957,8 +957,9 @@ export class PluginService {
     method: string,
     input: unknown,
     caller: PluginRpcCaller,
+    signal?: AbortSignal,
   ): ReturnType<PluginRuntime["invokeWithPermissions"]> {
-    return this.runtime.invokeWithPermissions(pluginId, method, input, caller);
+    return this.runtime.invokeWithPermissions(pluginId, method, input, caller, signal);
   }
 
   subscribePluginRpc(
@@ -966,8 +967,9 @@ export class PluginService {
     method: string,
     input: unknown,
     caller: PluginRpcCaller,
-  ): PluginRuntimeSubscription {
-    return this.runtime.startSubscription(pluginId, method, input, caller);
+    signal?: AbortSignal,
+  ): Promise<PluginRuntimeSubscription> {
+    return this.runtime.observe(pluginId, method, input, caller, signal);
   }
 
   async stopAllPlugins(): Promise<void> {

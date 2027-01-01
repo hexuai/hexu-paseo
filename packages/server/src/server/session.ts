@@ -4068,7 +4068,13 @@ export class Session {
       const caller = this.getPluginRpcCaller?.();
       if (!caller) throw new Error("Missing plugin RPC caller identity");
       return this.pluginRuntime
-        .invokePluginRpc(msg.pluginId, msg.method, msg.input, caller)
+        .invokePluginRpc(
+          msg.pluginId,
+          msg.method,
+          msg.input,
+          caller,
+          this.delivery.requestSignal,
+        )
         .then(({ output, requiredPermissions }) =>
           this.replyPluginRpc(msg, output, requiredPermissions),
         );
@@ -4114,12 +4120,19 @@ export class Session {
     if (!this.pluginRuntime) throw new Error("Plugin service is unavailable");
     const caller = this.getPluginRpcCaller?.();
     if (!caller) throw new Error("Missing plugin RPC caller identity");
-    const subscription = this.pluginRuntime.subscribePluginRpc(
+    const signal = this.delivery.requestSignal;
+    const subscription = await this.pluginRuntime.subscribePluginRpc(
       request.pluginId,
       request.method,
       request.input,
       caller,
+      signal,
     );
+    if (signal.aborted) {
+      subscription.release();
+      await subscription.ready.catch(() => undefined);
+      return;
+    }
     const allow = () => this.authorization.allows(subscription.requiredPermissions);
     const owner = this.delivery.begin(
       "plugin-rpc",
