@@ -727,26 +727,42 @@ export class WorkspaceReconciliationService {
         .map((workspace) => workspace.cwd),
     ];
 
+    // Mixed-platform comparisons depend on both operands. Only index roots
+    // when one normalization rule applies to all active and watched paths.
+    const windows = looksLikeDefiniteWindowsPath(rootPaths[0] ?? "");
+    const samePlatform = (path: string) => looksLikeDefiniteWindowsPath(path) === windows;
+    const indexed =
+      rootPaths.every(samePlatform) &&
+      this.watchers.every(({ rootPath }) => samePlatform(rootPath));
+    const key = (path: string) => normalizePathForComparison(path, windows);
+    const active = indexed ? new Set(rootPaths.map(key)) : null;
+    const watched = new Set<string>();
     for (let index = this.watchers.length - 1; index >= 0; index -= 1) {
       const target = this.watchers[index]!;
-      const stillActive = rootPaths.some((rootPath) =>
-        areEquivalentPaths(rootPath, target.rootPath),
-      );
-      if (stillActive) continue;
+      if (active) {
+        const path = key(target.rootPath);
+        if (active.has(path)) {
+          watched.add(path);
+          continue;
+        }
+      } else if (rootPaths.some((path) => areEquivalentPaths(path, target.rootPath))) {
+        continue;
+      }
       target.watcher.close();
       this.watchers.splice(index, 1);
     }
 
     for (const rootPath of rootPaths) {
-      const alreadyWatching = this.watchers.some((target) =>
-        areEquivalentPaths(target.rootPath, rootPath),
-      );
-      if (alreadyWatching) continue;
-      this.watchRoot(rootPath);
+      if (active) {
+        const path = key(rootPath);
+        if (!watched.has(path) && this.watchRoot(rootPath)) watched.add(path);
+      } else if (!this.watchers.some((target) => areEquivalentPaths(target.rootPath, rootPath))) {
+        this.watchRoot(rootPath);
+      }
     }
   }
 
-  private watchRoot(rootPath: string): void {
+  private watchRoot(rootPath: string): boolean {
     try {
       let watcher: ProjectRootWatcher;
       watcher = this.watchProjectRoot(
@@ -766,10 +782,12 @@ export class WorkspaceReconciliationService {
         },
       );
       this.watchers.push({ rootPath, watcher });
+      return true;
     } catch (error) {
       // The periodic reconciliation is the convergence path for roots that
       // are temporarily missing or unwatchable.
       this.logger.debug({ err: error, rootPath }, "Root is not watchable yet");
+      return false;
     }
   }
 
