@@ -1,3 +1,9 @@
+import {
+  AsyncQuestionAnswerRequest,
+  AsyncQuestionAnswerResponse,
+  AsyncQuestionListRequest,
+  AsyncQuestionListResponse,
+} from "./async-questions.js";
 import { AgentMessageSchema } from "./agent-message.js";
 import {
   AgentQueueCollection,
@@ -4684,6 +4690,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   AgentTimelineListPromptsRequestMessageSchema,
   ProviderSubagentListRequestMessageSchema,
   ProviderSubagentsArchiveRequestMessageSchema,
+  AsyncQuestionListRequest,
+  AsyncQuestionAnswerRequest,
   AgentBackgroundWorkListRequestMessageSchema,
   AgentBackgroundWorkStopRequestMessageSchema,
   AgentQueueSyncRequestMessageSchema,
@@ -5301,6 +5309,7 @@ export const ServerInfoStatusPayloadSchema = z
             replayed: z.number().int().nonnegative().optional(),
           })
           .optional(),
+        asyncQuestions: z.boolean().optional(),
         workspaceSetupObservation: z.boolean().optional(),
         workspaceSortTimes: z.boolean().optional(),
         // COMPAT(canonicalSubmittedPrompts): added in v0.2.6, remove gate after 2027-01-30.
@@ -9651,6 +9660,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ProviderSubagentsArchiveResponseMessageSchema,
   ProviderSubagentTimelineResponseMessageSchema,
   ProviderSubagentUpdateMessageSchema,
+  AsyncQuestionListResponse,
+  AsyncQuestionAnswerResponse,
   AgentBackgroundWorkListResponseMessageSchema,
   AgentBackgroundWorkStopResponseMessageSchema,
   AgentBackgroundWorkUpdateMessageSchema,
