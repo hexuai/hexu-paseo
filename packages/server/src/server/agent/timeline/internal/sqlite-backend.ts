@@ -1247,43 +1247,38 @@ interface BatchFoldState {
 }
 
 function compactTextRow(sql: WriteSql, scopeId: number, seqStart: number, fromSeq?: number): void {
-  // Exclude `TRUNCATED_TEXT_MARKER_SEQ` so the sentinel marker row stays distinct for cold-cache checks.
-  const chunks =
-    fromSeq === undefined
-      ? sql.all<{ seq: number; text_json: string }>(
-          "SELECT seq, text_json FROM timeline_text WHERE scope_id = ? AND seq_start = ? " +
-            "AND seq < ? ORDER BY seq",
-          scopeId,
-          seqStart,
-          TRUNCATED_TEXT_MARKER_SEQ,
-        )
-      : sql.all<{ seq: number; text_json: string }>(
-          "SELECT seq, text_json FROM timeline_text WHERE scope_id = ? AND seq_start = ? " +
-            "AND seq >= ? AND seq < ? ORDER BY seq",
-          scopeId,
-          seqStart,
-          fromSeq,
-          TRUNCATED_TEXT_MARKER_SEQ,
-        );
-  if (chunks.length <= 1) return;
-  let combined = "";
-  for (let i = 0; i < chunks.length; i++) {
-    combined += JSON.parse(chunks[i]!.text_json) as string;
-  }
-  const keepSeq = chunks[0]!.seq;
+  // Each chunk is a JSON string. Join the escaped interiors in sequence order so
+  // compaction never sends the accumulated text through JS or changes its byte budget.
+  // The truncation marker stays separate for cold-cache checks.
+  const start = fromSeq ?? seqStart;
   sql.run(
-    "UPDATE timeline_text SET text_json = ? WHERE scope_id = ? AND seq_start = ? AND seq = ?",
-    JSON.stringify(combined),
+    `UPDATE timeline_text SET text_json = (
+       SELECT '"' || group_concat(substr(text_json, 2, length(text_json) - 2), '' ORDER BY seq) || '"'
+       FROM timeline_text WHERE scope_id = ? AND seq_start = ? AND seq >= ? AND seq < ?
+     ) WHERE scope_id = ? AND seq_start = ? AND seq = (
+       SELECT min(seq) FROM timeline_text WHERE scope_id = ? AND seq_start = ? AND seq >= ? AND seq < ?
+     )`,
     scopeId,
     seqStart,
-    keepSeq,
+    start,
+    TRUNCATED_TEXT_MARKER_SEQ,
+    scopeId,
+    seqStart,
+    scopeId,
+    seqStart,
+    start,
+    TRUNCATED_TEXT_MARKER_SEQ,
   );
   sql.run(
-    "DELETE FROM timeline_text WHERE scope_id = ? AND seq_start = ? AND seq > ? AND seq < ?",
+    `DELETE FROM timeline_text WHERE scope_id = ? AND seq_start = ? AND seq < ? AND seq > (
+       SELECT min(seq) FROM timeline_text WHERE scope_id = ? AND seq_start = ? AND seq >= ?
+     )`,
     scopeId,
     seqStart,
-    keepSeq,
     TRUNCATED_TEXT_MARKER_SEQ,
+    scopeId,
+    seqStart,
+    start,
   );
 }
 
@@ -1402,19 +1397,7 @@ function foldSourceRow(
   const fold = foldTimelineRow({ row, identityRow: undefined, lastRow });
   if (fold.kind === "adjacent") {
     // `lastRow` has no text, so the merged text is this chunk alone.
-    if (
-      appendBoundedText(
-        sql,
-        record.id,
-        fold.row,
-        row.seq,
-        extractStreamedText(fold.row.item),
-        false,
-        textBudgetState,
-      )
-    ) {
-      recordTextChunk(sql, record.id, fold.row.seqStart, row.seq, false, state);
-    }
+    appendBoundedText(sql, record.id, fold.row, row.seq, false, textBudgetState, state);
     state.lastActiveText = withoutText(fold.row);
     state.pendingRow = state.lastActiveText;
     coverSourceSeq(sql, record, row.seq, fold.row, state);
@@ -1429,19 +1412,7 @@ function foldSourceRow(
     const merged = mergeAssistantEntries(continuingAssistant, fold.row);
     const updated: ProjectedTimelineRow = { ...merged, seq: merged.seqEnd };
     // `continuingAssistant` has no text, so `updated` carries only the new chunk.
-    if (
-      appendBoundedText(
-        sql,
-        record.id,
-        updated,
-        row.seq,
-        extractStreamedText(updated.item),
-        false,
-        textBudgetState,
-      )
-    ) {
-      recordTextChunk(sql, record.id, updated.seqStart, row.seq, false, state);
-    }
+    appendBoundedText(sql, record.id, updated, row.seq, false, textBudgetState, state);
     saveRow(sql, record.id, updated);
     sql.run(
       `UPDATE timeline_rows SET span_start = 0 WHERE ${ACTIVE} AND span_start = 1 ` +
@@ -1477,19 +1448,7 @@ function foldSourceRow(
     identityLive: identity !== null,
   });
   if (isTextItemType(fold.row.item.type)) {
-    if (
-      appendBoundedText(
-        sql,
-        record.id,
-        fold.row,
-        row.seq,
-        extractStreamedText(fold.row.item),
-        true,
-        textBudgetState,
-      )
-    ) {
-      recordTextChunk(sql, record.id, fold.row.seqStart, row.seq, true, state);
-    }
+    appendBoundedText(sql, record.id, fold.row, row.seq, true, textBudgetState, state);
     state.lastActiveText = withoutText(fold.row);
   } else {
     state.lastActiveText = null;
@@ -1687,28 +1646,26 @@ function appendBoundedText(
   scopeId: number,
   row: ProjectedTimelineRow,
   seq: number,
-  chunk: string,
   isNew: boolean,
   textBudgetState: TextBudgetState,
-): boolean {
-  if (row.item.type !== "assistant_message" && row.item.type !== "reasoning") return false;
+  fold: BatchFoldState,
+): void {
+  if (row.item.type !== "assistant_message" && row.item.type !== "reasoning") return;
   const previousBytes = isNew ? 0 : loadTextUsedBytes(sql, scopeId, row.seqStart, textBudgetState);
-  if (previousBytes === STREAMED_TEXT_TRUNCATED) return false;
+  if (previousBytes === STREAMED_TEXT_TRUNCATED) return;
   const state = appendStreamedTextState({
     item: row.item,
-    chunk,
+    chunk: extractStreamedText(row.item),
     previousBytes,
   });
-  let insertedChunk = false;
   if (state.text.length > 0 || !state.truncated) {
     insertTextValue(sql, scopeId, row.seqStart, seq, state.text);
-    insertedChunk = true;
+    recordTextChunk(sql, scopeId, row.seqStart, seq, isNew, fold);
   }
   if (state.truncated) {
     insertTextValue(sql, scopeId, row.seqStart, TRUNCATED_TEXT_MARKER_SEQ, state.marker);
   }
   textBudgetState.pending.set(row.seqStart, state.nextBytes);
-  return insertedChunk;
 }
 
 function parseRow(record: Pick<RowRecord, "row">): ProjectedTimelineRow {

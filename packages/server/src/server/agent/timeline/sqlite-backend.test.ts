@@ -1067,6 +1067,24 @@ describe("timeline write byte bounds", () => {
     database.close();
   });
 
+  it("preserves escaped text and chunk order across multiple compactions", async () => {
+    const database = openTestTimelineDatabase();
+    const sqlite = new SqliteTimelineBackend(database);
+    const timeline = new AgentTimeline(sqlite);
+    await timeline.create(scope, { epoch: "e" });
+    const chunks = Array.from({ length: 70 }, (_, i) => `${i}: "\\\n\0🦉`);
+    chunks[31] = "\ud83d";
+    chunks[32] = "\ude00";
+    for (const text of chunks) {
+      await timeline.append(scope, [entry({ type: "assistant_message", text })]);
+    }
+    await timeline.close();
+    const rows = readAllBackendRows(sqlite, scope);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.item).toMatchObject({ type: "assistant_message", text: chunks.join("") });
+    database.close();
+  });
+
   it("truncates split surrogate pairs identically in SQLite and Memory", async () => {
     const database = openTestTimelineDatabase();
     const sqlite = new SqliteTimelineBackend(database);
