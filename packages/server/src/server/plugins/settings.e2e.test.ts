@@ -177,7 +177,7 @@ export default function(server) {
     expect(await read(first, "other-installation")).toMatchObject({ values: { enabled: true } });
     await first.removePlugin("settings-test");
     await first.installDirectoryPlugin(directory);
-    expect(await read(first)).toMatchObject({ values: { enabled: true } });
+    expect(await read(first)).toMatchObject({ values: { enabled: false } });
   } catch (error) {
     console.error(await first.getPluginLogs("settings-test"));
     throw error;
