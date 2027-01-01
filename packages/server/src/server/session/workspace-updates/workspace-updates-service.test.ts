@@ -4,7 +4,10 @@ import type { SessionOutboundMessage, WorkspaceDescriptorPayload } from "../../m
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { SessionDelivery, type OwnedSubscription } from "../owned-subscriptions/index.js";
 import { createPersistedWorkspaceRecord } from "../../workspace-registry.js";
-import { createWorkspaceUpdatesService, type WorkspaceUpdatesServiceDeps } from "./workspace-updates-service.js";
+import {
+  createWorkspaceUpdatesService,
+  type WorkspaceUpdatesServiceDeps,
+} from "./workspace-updates-service.js";
 
 function workspace(
   id: string,
@@ -31,7 +34,8 @@ function workspace(
 async function observeWorkspaces(
   registry?: WorkspaceUpdatesServiceDeps["workspaceRegistry"],
   forgetWorkspace: (id: string) => void = () => {},
-  listEmptyProjects: WorkspaceUpdatesServiceDeps["workspaceDirectory"]["listEmptyProjects"] = async () => [],
+  listEmptyProjects: WorkspaceUpdatesServiceDeps["workspaceDirectory"]["listEmptyProjects"] = async () =>
+    [],
 ) {
   const sent: SessionOutboundMessage[] = [];
   const delivery = new SessionDelivery((_source, message) => {
@@ -92,7 +96,7 @@ test("going live releases only the held updates that are newer than the snapshot
   ]);
 });
 
-test("project removal deduplicates active and archived workspaces and skips deferred ones", async () => {
+test("project removal deduplicates visible workspaces and skips deferred ones", async () => {
   const record = (id: string) =>
     createPersistedWorkspaceRecord({
       workspaceId: id,
@@ -111,12 +115,14 @@ test("project removal deduplicates active and archived workspaces and skips defe
       get: async (id) => record(id),
     },
     (id) => forgotten.push(id),
-    async () => [{
-      projectId: "project",
-      projectDisplayName: "project",
-      projectRootPath: "/repo",
-      projectKind: "git",
-    }],
+    async () => [
+      {
+        projectId: "project",
+        projectDisplayName: "project",
+        projectRootPath: "/repo",
+        projectKind: "git",
+      },
+    ],
   );
   subscription.seed({
     workspaces: [

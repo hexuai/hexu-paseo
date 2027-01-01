@@ -358,18 +358,20 @@ export class AgentProcessHost {
             errorsStart: 0,
           });
           surviving.adopt(child);
-          if (child.pid !== undefined) void this.recordProcess(files, child.pid);
+          const pid = child.pid;
+          if (pid !== undefined) {
+            // Queue the identity lookup before the first input can be acknowledged.
+            files.saveRecord(async () => {
+              const birth = await readProcessBirth(pid);
+              return birth === null ? null : this.describe({ pid, birth }, false);
+            });
+          }
           return surviving.asChildProcess();
         } finally {
           void closeAll(own);
         }
       },
     };
-  }
-
-  private async recordProcess(files: ProcessFiles, pid: number): Promise<void> {
-    const birth = await readProcessBirth(pid);
-    if (birth !== null) files.saveRecord(this.describe({ pid, birth }, false));
   }
 
   private async prepareTakeover(interrupted: InterruptedProcess): Promise<PreparedAgentProcess> {
