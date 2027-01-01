@@ -201,10 +201,7 @@ test("loads and writes a 60 KiB settings map and passes it to a guest", async ()
   const discovery = JSON.stringify({
     output: { methods: ["read"], stringMap: { id: "aliases", watch: "alias.watch" } },
   });
-  await writeFile(
-    path.join(dir, "guest.wasm"),
-    binary({ discovery, memory: [1, 2, ...leb(256)] }),
-  );
+  await writeFile(path.join(dir, "guest.wasm"), binary({ discovery, memory: [1, 2, ...leb(256)] }));
   host = await WasmServerHost.load(
     dir,
     manifest,

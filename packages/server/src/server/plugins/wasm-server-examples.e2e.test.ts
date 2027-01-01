@@ -196,9 +196,9 @@ test.skipIf(!alias)("alias shares versioned settings, releases watches and resta
   const args = { ...values, name: "a", args: "all" };
   expect(await call("alias.expand", args)).toEqual({ kind: "prompt", text: "good morning all" });
   const prompt = "Review the source. ".repeat(27_500);
-  expect(await call("alias.expand", { aliases: { big: prompt }, name: "big", args: "all" })).toEqual(
-    { kind: "prompt", text: prompt + " all" },
-  );
+  expect(
+    await call("alias.expand", { aliases: { big: prompt }, name: "big", args: "all" }),
+  ).toEqual({ kind: "prompt", text: prompt + " all" });
   if (process.env.HEXU_WASM_BENCH) {
     for (const method of ["alias.expand", "settings.aliases.read"]) {
       const input = method === "alias.expand" ? args : {};
