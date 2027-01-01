@@ -1305,20 +1305,18 @@ export class WorkspaceDirectory {
       this.deps.workspaceRegistry.listActive(),
       this.deps.projectRegistry.list(),
     ]);
-    return activeWorkspaceRecords(workspaces, projects)
-      .filter(
-        (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
-      )
-      .sort(compareWorkspaceObservationPriority)
-      .map((workspace) => ({
-        id: workspace.workspaceId,
-        workspaceDirectory: workspace.cwd,
-        workspaceKind: workspace.kind,
-        background: workspace.background === true,
-        pinnedAt: workspace.pinnedAt ?? null,
-        createdAt: workspace.createdAt,
-        updatedAt: workspace.updatedAt,
-      }));
+    const targets = activeWorkspaceRecords(workspaces, projects).filter(
+      (workspace) => !this.deps.workspaceRegistry.isPublicationDeferred?.(workspace.workspaceId),
+    );
+    return sortWorkspaceObservationTargets(targets).map((workspace) => ({
+      id: workspace.workspaceId,
+      workspaceDirectory: workspace.cwd,
+      workspaceKind: workspace.kind,
+      background: workspace.background === true,
+      pinnedAt: workspace.pinnedAt ?? null,
+      createdAt: workspace.createdAt,
+      updatedAt: workspace.updatedAt,
+    }));
   }
 
   async listObservationStatusByWorkspaceId(
