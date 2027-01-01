@@ -1,3 +1,4 @@
+import type { GitCheckoutTopologyPaths } from "../../utils/git-rev-parse-path.js";
 import { resolve, relative } from "node:path";
 import type { Logger } from "pino";
 import { runGitCommand } from "../../utils/run-git-command.js";
@@ -12,6 +13,7 @@ import type { RevisionWatch } from "./revision-probe.js";
 import { pollDiffMetadata } from "./metadata-poll.js";
 
 export interface DiffDependencies extends Omit<RevisionWatch, "changed" | "gitDirectory"> {
+  topology?: GitCheckoutTopologyPaths;
   movingRevision: boolean;
   index: boolean;
   worktree: boolean;
@@ -47,13 +49,12 @@ export class DiffDependencyObserver {
   ): Promise<DiffDependencySubscription> {
     const hasMutableEndpoints =
       input.movingRevision || input.checkoutBase !== undefined || input.index || input.worktree;
-    const rootPaths = await runGitCommand(["rev-parse", "--absolute-git-dir", "--git-common-dir"], {
-      cwd: input.cwd,
-    });
-    const [gitDir, commonDir] = rootPaths.stdout.split(/\r?\n/);
-    if (!gitDir || !commonDir) throw new Error("Git returned incomplete metadata roots");
-    const worktreeRoot = resolve(input.cwd, gitDir);
-    const commonRoot = resolve(input.cwd, commonDir);
+    const { worktreeRoot, commonRoot } = input.topology
+      ? {
+          worktreeRoot: resolve(input.topology.absoluteGitDir),
+          commonRoot: input.topology.gitCommonDir,
+        }
+      : await readMetadataRoots(input.cwd);
     const roots: [string, GitMetadataScope[]][] =
       commonRoot === worktreeRoot
         ? [[worktreeRoot, ["worktree", "common"]]]
@@ -195,4 +196,15 @@ export class DiffDependencyObserver {
   async close(): Promise<void> {
     await this.observer.close();
   }
+}
+
+async function readMetadataRoots(cwd: string) {
+  const rootPaths = await runGitCommand(["rev-parse", "--absolute-git-dir", "--git-common-dir"], {
+    cwd,
+  });
+  const [gitDir, commonDir] = rootPaths.stdout.split(/\r?\n/);
+  if (!gitDir || !commonDir) throw new Error("Git returned incomplete metadata roots");
+  const worktreeRoot = resolve(cwd, gitDir);
+  const commonRoot = resolve(cwd, commonDir);
+  return { worktreeRoot, commonRoot };
 }

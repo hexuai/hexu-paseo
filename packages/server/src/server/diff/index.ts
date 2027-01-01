@@ -1,3 +1,8 @@
+import { resolve } from "node:path";
+import {
+  parseGitTopologyRevParse,
+  type GitCheckoutTopologyPaths,
+} from "../../utils/git-rev-parse-path.js";
 import type { Logger } from "pino";
 import { TOTAL_DIFF_MAX_BYTES } from "../../utils/checkout-git.js";
 import { DEFAULT_MAX_OUTPUT_BYTES, runGitCommand } from "../../utils/run-git-command.js";
@@ -74,9 +79,35 @@ export interface DiffSubscription {
   start(): Promise<void>;
   release(): Promise<void>;
 }
+interface DiffRoot {
+  cwd: string;
+  topology?: GitCheckoutTopologyPaths;
+}
+
+async function readDiffRoot(cwd: string, includeMetadata: boolean): Promise<DiffRoot> {
+  if (includeMetadata) {
+    // Absolute metadata paths also work when cwd is a symlink to a subdirectory.
+    const result = await runGitCommand(
+      [
+        "rev-parse",
+        "--show-toplevel",
+        "--path-format=absolute",
+        "--absolute-git-dir",
+        "--git-common-dir",
+      ],
+      { cwd, acceptExitCodes: [0, 128] },
+    );
+    if (result.exitCode !== 0) throw new DiffReadError("NOT_GIT_REPO", "Not a git repository");
+    const topology = parseGitTopologyRevParse(cwd, result.stdout);
+    if (topology) return { cwd: resolve(topology.worktreeRoot), topology };
+    // Older Git versions may echo --path-format instead of interpreting it.
+  }
+  return { cwd: await worktreeRoot(cwd) };
+}
+
 export class DiffSubscriptions {
   private targets = new Map<string, Target>();
-  private pendingRoots = new Map<string, Promise<string>>();
+  private pendingRoots = new Map<string, Promise<DiffRoot>>();
   private pendingCommitRevisions = new Map<
     string,
     Promise<{ cwd: string; head: string; parent: string | undefined }>
@@ -102,11 +133,13 @@ export class DiffSubscriptions {
     };
   }
   // Only share overlapping reads. A later request can see a new or moved repository.
-  private resolveRoot(cwd: string): Promise<string> {
+  private resolveRoot(cwd: string, includeMetadata = false): Promise<DiffRoot> {
     const expanded = expandTilde(cwd);
     const existing = this.pendingRoots.get(expanded);
     if (existing) return existing;
-    const pending = worktreeRoot(expanded).finally(() => this.pendingRoots.delete(expanded));
+    const pending = readDiffRoot(expanded, includeMetadata).finally(() =>
+      this.pendingRoots.delete(expanded),
+    );
     this.pendingRoots.set(expanded, pending);
     return pending;
   }
@@ -115,7 +148,7 @@ export class DiffSubscriptions {
     const existing = this.pendingCommitRevisions.get(key);
     if (existing) return existing;
     const pending = (async () => {
-      const cwd = await this.resolveRoot(input.cwd);
+      const { cwd } = await this.resolveRoot(input.cwd);
       const result = await runGitCommand(
         ["rev-list", "--parents", "--max-count=1", "--end-of-options", input.sha],
         { cwd },
@@ -166,7 +199,7 @@ export class DiffSubscriptions {
           resolved.sha !== null ? new Map([[compare.base.rev, resolved.sha]]) : undefined,
       };
     }
-    return { cwd: await this.resolveRoot(compare.cwd) };
+    return this.resolveRoot(compare.cwd);
   }
   async readOnce(
     compare: Compare,
@@ -245,9 +278,10 @@ export class DiffSubscriptions {
   }
   async subscribe(compare: Compare, emit: Listener["emit"]): Promise<DiffSubscription> {
     validateCompare(compare);
+    const { cwd, topology } = await this.resolveRoot(compare.cwd, true);
     compare = {
       ...compare,
-      cwd: await this.resolveRoot(compare.cwd),
+      cwd,
       mergeBase: compare.mergeBase === true,
       ignoreWhitespace: compare.ignoreWhitespace === true,
       highlight: compare.highlight !== false,
@@ -284,6 +318,7 @@ export class DiffSubscriptions {
           .declareDependencies(
             {
               cwd: compare.cwd,
+              topology,
               movingRevision: [compare.base, compare.head].some(
                 (endpoint) => endpoint.kind === "rev" && isMovingRevision(endpoint.rev),
               ),

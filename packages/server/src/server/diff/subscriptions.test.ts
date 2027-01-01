@@ -67,7 +67,8 @@ async function createObservedWorktreeDiff(prefix: string) {
 
 test("overlapping subscriptions share only the pending worktree root lookup", async () => {
   const fixture = await createObservedWorktreeDiff("diff-root-lookup-");
-  const subscribe = () => fixture.subscriptions.subscribe(fixture.compare, async () => {});
+  const subscribe = (highlight = true) =>
+    fixture.subscriptions.subscribe({ ...fixture.compare, highlight }, async () => {});
   const lookups = () =>
     getGitCommandMetrics().submissions.filter(
       ({ args, cwd }) =>
@@ -75,7 +76,11 @@ test("overlapping subscriptions share only the pending worktree root lookup", as
     );
   startGitCommandMetrics();
   try {
-    const first = await Promise.all([subscribe(), subscribe(), subscribe()]);
+    const first = await Promise.all([subscribe(), subscribe(false), subscribe()]);
+    expect(fixture.subscriptions.getMetrics().targets).toBe(2);
+    expect(
+      getGitCommandMetrics().submissions.filter(({ args }) => args.includes("--git-common-dir")),
+    ).toHaveLength(1);
     expect(lookups()).toHaveLength(1);
     const later = await subscribe();
     expect(lookups()).toHaveLength(2);
