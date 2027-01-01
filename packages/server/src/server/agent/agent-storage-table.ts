@@ -513,11 +513,11 @@ export class AgentStorageTable {
   }
 
   /** Writes the record unless it is already stored in this form, and says whether it wrote. */
-  writeIfChanged(record: StoredAgentRecord): boolean {
+  writeIfChanged(record: StoredAgentRecord, previous: StoredAgentRecord | null): boolean {
     const json = encodeAgentRecord(record);
     return this.database.write((sql) => {
       if (!upsertAgent(sql, record, json)) return false;
-      replaceProviderSessions(sql, record);
+      replaceProviderSessions(sql, record, previous);
       return true;
     });
   }
@@ -622,25 +622,51 @@ function upsertAgent(
   return changes > 0;
 }
 
-function replaceProviderSessions(sql: WriteSql, record: StoredAgentRecord): void {
-  sql.run("DELETE FROM agent_provider_sessions WHERE agent_id = ?", record.id);
+function replaceProviderSessions(
+  sql: WriteSql,
+  record: StoredAgentRecord,
+  previous: StoredAgentRecord | null = null,
+): void {
   const handles = [
     ...(record.persistence ? [{ handle: record.persistence, isCurrent: 1 }] : []),
     ...(record.previousSessions ?? []).map((handle) => ({ handle, isCurrent: 0 })),
   ];
-  for (const { handle, isCurrent } of handles) {
-    for (const { handle: sessionId, isSessionId } of providerSessionHandles(handle)) {
-      sql.run(
-        "INSERT INTO agent_provider_sessions " +
-          "(agent_id, provider, session_id, is_current, is_session_id) VALUES (?, ?, ?, ?, ?) " +
-          "ON CONFLICT DO UPDATE SET is_session_id = max(is_session_id, excluded.is_session_id)",
-        record.id,
-        handle.provider,
-        sessionId,
-        isCurrent,
-        isSessionId ? 1 : 0,
-      );
-    }
+  const rows = handles.flatMap(({ handle, isCurrent }) =>
+    providerSessionHandles(handle).map(({ handle: id, isSessionId }) => [
+      handle.provider,
+      id,
+      isCurrent,
+      isSessionId ? 1 : 0,
+    ]),
+  );
+  // A cached record is only a hint. Verify the actual rows before skipping
+  // writes. A different order or merged aliases fall back to rebuilding.
+  if (
+    rows.length &&
+    previous &&
+    previous.persistence?.sessionId === record.persistence?.sessionId &&
+    previous.previousSessions?.length === record.previousSessions?.length
+  ) {
+    const stored = sql.all<{ value: string }>(
+      "SELECT json_array(provider, session_id, is_current, is_session_id) AS value " +
+        "FROM agent_provider_sessions WHERE agent_id = ? ORDER BY rowid",
+      record.id,
+    );
+    if (
+      stored.length === rows.length &&
+      stored.every((row, i) => row.value === JSON.stringify(rows[i]))
+    )
+      return;
+  }
+  sql.run("DELETE FROM agent_provider_sessions WHERE agent_id = ?", record.id);
+  for (const row of rows) {
+    sql.run(
+      "INSERT INTO agent_provider_sessions " +
+        "(agent_id, provider, session_id, is_current, is_session_id) VALUES (?, ?, ?, ?, ?) " +
+        "ON CONFLICT DO UPDATE SET is_session_id = max(is_session_id, excluded.is_session_id)",
+      record.id,
+      ...row,
+    );
   }
 }
 

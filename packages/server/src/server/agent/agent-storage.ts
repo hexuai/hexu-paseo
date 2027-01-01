@@ -1322,7 +1322,7 @@ export class AgentStorage {
     const copy: StoredAgentRecord = JSON.parse(encodeAgentRecord(record));
     const parsed = parseStoredAgentRecordFast(copy);
     const next = parsed !== INVALID ? parsed : (STORED_AGENT_SCHEMA.safeParse(copy).data ?? copy);
-    if (!table.writeIfChanged(next)) return;
+    if (!table.writeIfChanged(next, previous)) return;
     this.cacheRecord(next);
     this.emitRecordChange({ previous, next });
   }

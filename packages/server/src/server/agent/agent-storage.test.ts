@@ -797,6 +797,32 @@ describe("AgentStorage", () => {
     ]);
   });
 
+  test("title edits leave provider rows intact while handle changes replace them", async () => {
+    const database = openDatabase();
+    const counted = openStorage(database);
+    const changes = () =>
+      database.read((sql) => sql.get<{ n: number }>("SELECT total_changes() AS n")!.n);
+    const record = {
+      ...storedRecord("a"),
+      persistence: { provider: "codex", sessionId: "now", nativeHandle: "thread" },
+      previousSessions: [{ provider: "codex", sessionId: "past" }],
+    };
+    await counted.upsert(record);
+    const before = changes();
+    await counted.setTitle("a", "Renamed");
+    expect(changes() - before).toBe(1);
+    await counted.upsert({
+      ...record,
+      persistence: { ...record.persistence, nativeHandle: "other" },
+      previousSessions: [{ provider: "codex", sessionId: "earlier" }],
+    });
+    expect(await counted.listByProviderSession("codex", "thread")).toEqual([]);
+    expect(await counted.listByProviderSession("codex", "other")).toHaveLength(1);
+    const options = { includePreviousSessions: true };
+    expect(await counted.listByProviderSession("codex", "past", options)).toEqual([]);
+    expect(await counted.listByProviderSession("codex", "earlier", options)).toHaveLength(1);
+  });
+
   test("queries agents by workspace", async () => {
     await storage.applySnapshot(
       createManagedAgent({ id: "workspace-agent", workspaceId: "workspace-1" }),
