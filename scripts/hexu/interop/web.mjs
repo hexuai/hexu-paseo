@@ -113,21 +113,25 @@ export async function browserJourney({ chromium, daemon, client, workspaceId, ag
         "the UI-created terminal",
         async () => (await client.listTerminals(cwd, undefined, { workspaceId })).terminals[0],
       );
-      const runTerminal = async (suffix, value) => {
-        await terminal.click();
-        await page.keyboard.type(`printf 'browser-interop-${suffix}:%s\\n' "$((20+${value}))"`);
-        await page.keyboard.press("Enter");
-        await page.waitForFunction(
-          (expected) => {
+      const expectTerminalLine = async (line) => {
+        try {
+          await page.waitForFunction((expected) => {
             const buffer = window.__paseoTerminal?.buffer.active;
             if (!buffer) return false;
             for (let row = 0; row < buffer.length; row++) {
               if (buffer.getLine(row)?.translateToString(true).includes(expected)) return true;
             }
             return false;
-          },
-          `browser-interop-${suffix}:${20 + value}`,
-        );
+          }, line);
+        } catch (cause) {
+          throw new Error(`Terminal did not render ${line}: ${cause.message}`, { cause });
+        }
+      };
+      const runTerminal = async (suffix, value) => {
+        await terminal.click();
+        await page.keyboard.type(`printf 'browser-interop-${suffix}:%s\\n' "$((20+${value}))"`);
+        await page.keyboard.press("Enter");
+        await expectTerminalLine(`browser-interop-${suffix}:${20 + value}`);
       };
       await runTerminal("before", 22);
 
@@ -140,6 +144,12 @@ export async function browserJourney({ chromium, daemon, client, workspaceId, ag
         .getByTestId(`workspace-tab-terminal_${terminalInfo.id}`)
         .filter({ visible: true });
       await terminalTab.click();
+      // A replacement WebSocket can open before its terminal observation is restored.
+      client.sendTerminalInput(terminalInfo.id, {
+        type: "input",
+        data: "printf 'reconnected-terminal:%s\\n' \"$((6*7))\"\r",
+      });
+      await expectTerminalLine("reconnected-terminal:42");
       await runTerminal("after", 23);
       await agentTab.click();
       await send("Stream separate Thinking paragraphs.");
