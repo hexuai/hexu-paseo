@@ -951,10 +951,14 @@ export function synthesizeUntrackedTextDiff(
     return { kind: "too_large" };
   }
   const text = content.toString("utf8");
-  const rawLines = (endsWithNewline ? text.slice(0, -1) : text).split("\n");
-  const lines: DiffLine[] = [{ type: "header", content: hunkHeader }];
-  for (let i = 0; i < rawLines.length; i++) {
-    lines.push({ type: "add", content: rawLines[i]! });
+  const lines: DiffLine[] = [];
+  lines.length = lineCount + 1;
+  lines[0] = { type: "header", content: hunkHeader };
+  let start = 0;
+  for (let i = 1; i <= lineCount; i++) {
+    const end = i === lineCount && !endsWithNewline ? text.length : text.indexOf("\n", start);
+    lines[i] = { type: "add", content: text.slice(start, end) };
+    start = end + 1;
   }
   return {
     kind: "ready",
