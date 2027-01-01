@@ -795,16 +795,23 @@ export class PluginRuntime {
     }
   }
 
-  private async waitForStartup(pluginId: string, signal?: AbortSignal): Promise<void> {
+  private waitForStartup(pluginId: string, signal?: AbortSignal): Promise<void> | undefined {
     signal?.throwIfAborted();
     const startup = this.starting.get(pluginId);
     if (!startup || this.plugins.has(pluginId)) return;
     if (!startup.canPublish()) throw new Error(`Plugin is disabled: ${pluginId}`);
+    return this.awaitStartup(pluginId, startup.completion, signal);
+  }
 
+  private async awaitStartup(
+    pluginId: string,
+    completion: Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const timeout = AbortSignal.timeout(PLUGIN_START_WAIT_MS);
     const waitSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     try {
-      await raceAbort(waitSignal, startup.completion);
+      await raceAbort(waitSignal, completion);
     } catch (error) {
       signal?.throwIfAborted();
       if (timeout.aborted) {
@@ -1264,8 +1271,11 @@ export class PluginRuntime {
     callerSource?: PluginRpcCallerSource,
     signal?: AbortSignal,
   ): Promise<{ output: unknown; requiredPermissions: readonly DaemonPermission[] }> {
-    await this.waitForStartup(pluginId, signal);
-    signal?.throwIfAborted();
+    const startup = this.waitForStartup(pluginId, signal);
+    if (startup) {
+      await startup;
+      signal?.throwIfAborted();
+    }
     const caller = typeof callerSource === "function" ? callerSource() : callerSource;
     return this.invokeReadyPlugin(pluginId, method, input, caller, signal);
   }
@@ -1401,8 +1411,11 @@ export class PluginRuntime {
     callerSource?: PluginRpcCallerSource,
     signal?: AbortSignal,
   ): Promise<PluginRuntimeSubscription> {
-    await this.waitForStartup(pluginId, signal);
-    signal?.throwIfAborted();
+    const startup = this.waitForStartup(pluginId, signal);
+    if (startup) {
+      await startup;
+      signal?.throwIfAborted();
+    }
     const caller = typeof callerSource === "function" ? callerSource() : callerSource;
     return this.startSubscription(pluginId, method, input, caller);
   }
