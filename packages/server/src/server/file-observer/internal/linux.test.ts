@@ -1063,3 +1063,52 @@ test.skipIf(process.platform !== "linux")(
     }
   },
 );
+
+test.skipIf(process.platform !== "linux")(
+  "a rename burst removes orphaned descendant watches after the parent watcher fails",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "linux-orphan-watch-"));
+    const parent = join(root, "removed");
+    const child = join(parent, "child");
+    await mkdir(child, { recursive: true });
+    const paths = createObserverPaths(process.platform);
+    const observer = createFileObserver();
+    const watchers = new Map<string, EventEmitter>();
+    const deleted = new Set<string>();
+    const backend = createLinuxBackends(paths, {
+      observe(directory, listener) {
+        const watcher = new EventEmitter();
+        watcher.on("change", listener);
+        watchers.set(directory, watcher);
+        return Object.assign(watcher, { close: () => watchers.delete(directory) }) as never;
+      },
+    })({
+      root,
+      precision: "exact",
+      metrics: observer.getDiagnostics(),
+      isActive: () => true,
+      isIgnored: () => false,
+      isIgnoredRoot: () => false,
+      isPathInside: paths.isInside,
+      queueEvent(type, path) {
+        if (type === "delete") deleted.add(path);
+      },
+      fail(error) {
+        throw error;
+      },
+    });
+    try {
+      await backend.start();
+      await rm(parent, { recursive: true });
+      watchers.get(parent)!.emit("error", Object.assign(new Error("gone"), { code: "ENOENT" }));
+      expect(watchers.has(child)).toBe(true);
+      for (let i = 0; i < 32; i++) watchers.get(root)!.emit("change", "rename", "file-" + i);
+      await expect.poll(() => deleted.has(child)).toBe(true);
+      expect([...watchers.keys()]).toEqual([root]);
+    } finally {
+      await backend.close();
+      await observer.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

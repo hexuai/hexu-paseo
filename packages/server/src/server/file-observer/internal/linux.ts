@@ -1,6 +1,6 @@
 import { type BigIntStats, type Dirent, type FSWatcher, type Stats, watch } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import type {
   BackendDiagnostics,
   CreateObservationBackend,
@@ -301,10 +301,19 @@ class LinuxBackend implements ObservationBackend {
   }
 
   private async reconcile(scopes: string[], mode: ReconcileMode): Promise<void> {
+    // Collapsed scopes are disjoint. A scan can only add watches under its own
+    // scope, so this index stays valid for all remaining scopes in the batch.
+    let watchedParents: Set<string> | undefined;
     for (const scope of scopes) {
       const snapshot = await this.scan(scope, mode);
       if (!this.host.isActive()) return;
-      if (mode === "changes") {
+      if (!snapshot && scopes.length >= 8 && process.platform === "linux") {
+        // A rename burst mostly names ordinary files. Avoid walking every
+        // watcher per file, including when a parent watch was already lost.
+        watchedParents ??= this.collectWatchedParents();
+        if (!this.watchers.has(scope) && !watchedParents.has(scope)) continue;
+      }
+      if (snapshot && mode === "changes") {
         for (const path of snapshot.filesDiscoveredBeforeCoverage) {
           this.host.queueEvent("create", path);
         }
@@ -313,13 +322,26 @@ class LinuxBackend implements ObservationBackend {
         const disappeared =
           directory !== this.host.root &&
           this.host.isPathInside(scope, directory) &&
-          !snapshot.directories.has(directory);
+          !snapshot?.directories.has(directory);
         if (!disappeared) continue;
         entry.watcher.close();
         this.watchers.delete(directory);
         this.host.queueEvent("delete", directory);
       }
     }
+  }
+
+  private collectWatchedParents(): Set<string> {
+    const parents = new Set([this.host.root]);
+    for (const directory of this.watchers.keys()) {
+      if (directory === this.host.root) continue;
+      let parent = dirname(directory);
+      while (!parents.has(parent)) {
+        parents.add(parent);
+        parent = dirname(parent);
+      }
+    }
+    return parents;
   }
 
   private watchSnapshotDirectory(directory: string, identity: DirectoryIdentity): boolean {
@@ -423,10 +445,10 @@ class LinuxBackend implements ObservationBackend {
     return false;
   }
 
-  private async scan(scope: string, mode: ReconcileMode): Promise<DirectorySnapshot> {
+  private async scan(scope: string, mode: ReconcileMode): Promise<DirectorySnapshot | null> {
     const scopeIdentity = await this.statDirectoryIdentity(scope);
     if (!scopeIdentity || !this.host.isActive() || this.host.isIgnored(scope)) {
-      return { directories: new Set(), filesDiscoveredBeforeCoverage: new Set() };
+      return null;
     }
     const directories = new Set<string>([scope]);
     const filesDiscoveredBeforeCoverage = new Set<string>();
