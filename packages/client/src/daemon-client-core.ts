@@ -5319,6 +5319,7 @@ export class DaemonClientCore {
     query: string;
     cursor?: number;
     limit?: number;
+    signal?: AbortSignal;
   }): Promise<
     Extract<SessionOutboundMessage, { type: "search.transcripts.query.response" }>["payload"]
   > {
