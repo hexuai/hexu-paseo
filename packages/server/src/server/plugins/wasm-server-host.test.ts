@@ -248,7 +248,7 @@ test.each([
   [binary({ start: true }), /start function/],
   [binary({ imported: "other" }), /Forbidden/],
   [binary({ imported: "hexu_host_now_ms" }), /signature/],
-  [binary({ input: 60000 }), /out of bounds/],
+  [binary({ input: 65535 }), /out of bounds/],
   [binary({ badLoad: trap }), /WASM/],
   [binary({ badLoad: i64(0) }), /length/],
   [binary({ badLoad: i64(512 * 1024 + 1) }), /length/],

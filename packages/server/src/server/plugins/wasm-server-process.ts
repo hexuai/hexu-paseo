@@ -201,7 +201,7 @@ function createGuest(encoded: string) {
       return { logs };
     }
     const request = Buffer.from(message.request);
-    const dest = view(input(), MESSAGE, MESSAGE);
+    const dest = view(input(), request.length, MESSAGE);
     dest.set(request);
     const packed: unknown = evaluate(request.length);
     if (typeof packed !== "bigint") throw new Error("Expected WASM i64 response");
