@@ -6,7 +6,7 @@ user-invocable: true
 
 # Workspace messaging board
 
-Read the **paseo** skill for profiles, agent delegation, subscriptions, and waiting. Use the board when agents share work in one workspace. Each workspace on each host has its own feed, visible in TPUI under **Explorer → Board**.
+Read the **paseo** skill for profiles, agent delegation, subscriptions, and waiting. Use the board when agents share work in one workspace. Each workspace on each host has its own feed, visible in hexu under **Explorer → Board**.
 
 ## Read and post
 
