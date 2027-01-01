@@ -27,6 +27,17 @@ describe("path equivalence", () => {
     expect(createPathEquivalenceMatcher(left)(right)).toBe(true);
   });
 
+  test.each([
+    ["/repo//src", "/repo/src"],
+    ["/repo/./src", "/repo/src"],
+    ["/repo/src/..", "/repo"],
+    ["/repo/../.config/", "/.config"],
+    ["/repo/.", "/repo"],
+  ])("normalizes POSIX segments in %s", (input, expected) => {
+    expect(areEquivalentPaths(input, expected)).toBe(true);
+    expect(createPathEquivalenceMatcher(expected)(input)).toBe(true);
+  });
+
   test("keeps POSIX path casing significant", () => {
     expect(
       areEquivalentPaths("/Users/Administrator/GhostFactory", "/users/administrator/ghostfactory"),

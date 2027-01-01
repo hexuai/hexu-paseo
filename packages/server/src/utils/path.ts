@@ -38,6 +38,7 @@ export function selfAndAncestors(path: string): string[] {
 }
 
 export function areEquivalentPaths(left: string, right: string): boolean {
+  if (left === right) return true;
   const compareAsWindows = shouldCompareAsWindows(left, right);
   return (
     normalizePathForComparison(left, compareAsWindows) ===
@@ -393,6 +394,15 @@ export function normalizePathForComparison(value: string, compareAsWindows: bool
 }
 
 export function normalizePathPreservingCase(value: string, compareAsWindows: boolean): string {
+  // Most workspace paths are already normalized absolute POSIX paths.
+  if (
+    !compareAsWindows &&
+    value.startsWith("/") &&
+    !value.endsWith("/") &&
+    !/\/\/|\/\.{1,2}(?:\/|$)/u.test(value)
+  ) {
+    return value;
+  }
   const platformPath = compareAsWindows ? nodePath.win32 : nodePath.posix;
   const comparableValue = compareAsWindows ? stripWindowsNamespacePrefix(value) : value;
   const platformNormalized = platformPath.normalize(comparableValue);
