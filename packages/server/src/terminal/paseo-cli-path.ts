@@ -24,11 +24,15 @@ export function resolvePaseoCliExecutablePath(): string | null {
   }
 
   if (process.versions.v8 === "0.0.0") {
-    const sibling = join(
-      dirname(process.execPath),
-      process.platform === "win32" ? "paseo.exe" : "paseo",
-    );
-    return existsSync(sibling) ? sibling : null;
+    const ext = process.platform === "win32" ? ".exe" : "";
+    const execDir = dirname(process.execPath);
+    for (const name of ["paseo", "hexu-server", "hexud"]) {
+      const sibling = join(execDir, `${name}${ext}`);
+      if (existsSync(sibling)) {
+        return sibling;
+      }
+    }
+    return null;
   }
   const cliEntrypoint = resolvePaseoCliBinEntrypoint();
   if (!cliEntrypoint) {
