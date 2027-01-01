@@ -2088,6 +2088,56 @@ export const PluginCatalogGetRequestSchema = z.object({
     .optional(),
 });
 
+const PluginStorageScopeSchema = z.enum(["settings", "data"]);
+export const PluginStorageOperationSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("list") }),
+  z.object({ kind: z.literal("preview"), scope: PluginStorageScopeSchema, path: z.string().max(4096) }),
+  z.object({ kind: z.literal("delete"), scope: PluginStorageScopeSchema, path: z.string().max(4096) }),
+  z.object({ kind: z.literal("clear"), scope: z.enum(["settings", "data", "all"]) }),
+]);
+export type PluginStorageOperation = z.infer<typeof PluginStorageOperationSchema>;
+
+export const PluginStorageRequestSchema = z.object({
+  type: z.literal("plugin.storage.manage.request"),
+  requestId: z.string(),
+  pluginId: PluginIdSchema,
+  operation: PluginStorageOperationSchema,
+});
+
+const PluginStorageResultSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("list"),
+    roots: z.object({ settings: z.string(), data: z.string() }),
+    entries: z.array(z.object({
+      scope: PluginStorageScopeSchema,
+      path: z.string(),
+      size: z.number(),
+      modifiedAt: z.string(),
+      directory: z.boolean(),
+    })).max(500),
+    totalBytes: z.number(),
+    truncated: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal("preview"),
+    text: z.string().optional(),
+    binary: z.boolean(),
+    truncated: z.boolean(),
+  }),
+  z.object({ kind: z.literal("changed"), backupPath: z.string() }),
+]);
+export type PluginStorageResult = z.infer<typeof PluginStorageResultSchema>;
+
+export const PluginStorageResponseSchema = z.object({
+  type: z.literal("plugin.storage.manage.response"),
+  payload: z.object({
+    requestId: z.string(),
+    pluginId: PluginIdSchema,
+    result: PluginStorageResultSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
 export const PluginListRequestSchema = z.object({
   type: z.literal("plugin.list.request"),
   requestId: z.string(),
@@ -4625,6 +4675,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ResourcesSnapshotRequestSchema,
   PluginCatalogGetRequestSchema,
   PluginListRequestSchema,
+  PluginStorageRequestSchema,
   PluginLogsGetRequestSchema,
   PluginDirectoryInstallRequestSchema,
   PluginDirectoryInspectRequestSchema,
@@ -5128,6 +5179,7 @@ export const ServerInfoStatusPayloadSchema = z
         // so a theme plugin cannot start there at all.
         pluginThemes: z.boolean().optional(),
         pluginSettings: z.boolean().optional(),
+        pluginStorage: z.boolean().optional(),
         pluginTimelineItems: z.boolean().optional(),
         // COMPAT(pluginSubscriptions): added in v0.15.0, remove gate after 2027-05-02.
         pluginSubscriptions: z.boolean().optional(),
@@ -9569,6 +9621,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   BrowserAutomationExecuteRequestSchema,
   PluginCatalogGetResponseSchema,
   PluginListResponseSchema,
+  PluginStorageResponseSchema,
   PluginLogsGetResponseSchema,
   PluginDirectoryInstallResponseSchema,
   PluginDirectoryInspectResponseSchema,

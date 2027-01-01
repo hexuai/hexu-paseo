@@ -69,6 +69,9 @@ jobs:
           --workspace=@getpaseo/server --workspace=@getpaseo/cli
       - name: Build server, client, protocol, and CLI
         run: npm run build:server
+      - name: Test plugin storage
+        working-directory: packages/server
+        run: ../../node_modules/.bin/vitest run src/server/plugins/storage.test.ts
       - name: Typecheck, contracts, and CLI smoke check
         shell: bash
         env:
