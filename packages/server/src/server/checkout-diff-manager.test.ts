@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { writeFile, rm, mkdir } from "node:fs/promises";
+import { createTempDir, removeTempDir } from "../test-utils/temp-dir.js";
 import { join } from "node:path";
 import pino from "pino";
 import { expect, test } from "vitest";
@@ -338,9 +339,9 @@ test("cold many-file reads batch Git patches while matching the legacy reader", 
 test("one-shot read skips watchers and identity hashing while matching subscribe output", async () => {
   const { startGitCommandMetrics, stopGitCommandMetrics } =
     await import("../utils/run-git-command.js");
-  const cwd = await mkdtemp(join(tmpdir(), "oneshot-diff-"));
+  const cwd = await createTempDir("oneshot-diff-");
   const subDir = join(cwd, "sub");
-  const nonRepo = await mkdtemp(join(tmpdir(), "oneshot-nonrepo-"));
+  const nonRepo = await createTempDir("oneshot-nonrepo-");
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   let watchRequests = 0;
   const manager = new CheckoutDiffManager({
@@ -403,7 +404,7 @@ test("one-shot read skips watchers and identity hashing while matching subscribe
     expect(nonRepoRead.error?.code).toBe("NOT_GIT_REPO");
   } finally {
     await manager.dispose();
-    await rm(cwd, { recursive: true, force: true });
-    await rm(nonRepo, { recursive: true, force: true });
+    await removeTempDir(cwd);
+    await removeTempDir(nonRepo);
   }
 }, 30_000);
