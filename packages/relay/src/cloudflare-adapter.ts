@@ -131,6 +131,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+function hasAttachmentFlag(ws: WebSocket, flag: "retired" | "receivedServerFrame"): boolean {
+  const attachment = deserializeAttachment(ws);
+  return isRecord(attachment) && attachment[flag] === true;
+}
+
+function setAttachmentFlag(ws: WebSocket, flag: "retired" | "receivedServerFrame"): void {
+  if (hasAttachmentFlag(ws, flag)) return;
+  const attachment = deserializeAttachment(ws);
+  serializeAttachment(ws, { ...(isRecord(attachment) ? attachment : {}), [flag]: true });
+}
+
 function requestOffersTurbopaseo(request: Request): boolean {
   const header = request.headers.get("Sec-WebSocket-Protocol");
   if (!header) return false;
@@ -224,9 +235,26 @@ export class RelayDurableObject {
     } as CFResponseInit);
   }
 
+  // A closed socket stays listed until its close event arrives, so skip retired ones.
+  private activeServerDataSockets(connectionId: string): WebSocket[] {
+    return this.state
+      .getWebSockets(`server:${connectionId}`)
+      .filter((ws) => !hasAttachmentFlag(ws, "retired"));
+  }
+
+  // The late close event of a retired socket must not affect the connections that follow it.
+  private retireServerDataSocket(ws: WebSocket, code: number, reason: string): void {
+    setAttachmentFlag(ws, "retired");
+    try {
+      ws.close(code, reason);
+    } catch {
+      // The socket may already be closed.
+    }
+  }
+
   private hasServerDataSocket(connectionId: string): boolean {
     try {
-      return this.state.getWebSockets(`server:${connectionId}`).length > 0;
+      return this.activeServerDataSockets(connectionId).length > 0;
     } catch {
       return false;
     }
@@ -250,8 +278,20 @@ export class RelayDurableObject {
         ws.close(1008, "Replaced by new connection");
       }
     } else if (args.isServerData) {
-      for (const ws of this.state.getWebSockets(`server:${args.resolvedConnectionId}`)) {
-        ws.close(1008, "Replaced by new connection");
+      const replaced = this.activeServerDataSockets(args.resolvedConnectionId);
+      if (replaced.length === 0) return;
+      for (const ws of replaced) {
+        this.retireServerDataSocket(ws, 1008, "Replaced by new connection");
+      }
+      // Clients that heard from the replaced socket may hold its session keys and must
+      // re-handshake. Other clients can handshake with the new socket.
+      for (const ws of this.state.getWebSockets(`client:${args.resolvedConnectionId}`)) {
+        if (!hasAttachmentFlag(ws, "receivedServerFrame")) continue;
+        try {
+          ws.close(1012, "Server disconnected");
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -310,14 +350,16 @@ export class RelayDurableObject {
       if (this.hasServerDataSocket(connectionId)) return;
 
       // First nudge: send a full sync list.
+      const nudgedControls = this.state.getWebSockets("server-control");
       this.notifyControls({ type: "sync", connectionIds: this.listConnectedConnectionIds() });
 
       setTimeout(() => {
         if (!this.hasClientSocket(connectionId)) return;
         if (this.hasServerDataSocket(connectionId)) return;
 
-        // Still nothing: assume control is stuck and force a reconnect.
-        for (const ws of this.state.getWebSockets("server-control")) {
+        // Still nothing: assume control is stuck and force a reconnect. A control socket that
+        // connected after the nudge is a replacement and stays open.
+        for (const ws of nudgedControls) {
           try {
             ws.close(1011, "Control unresponsive");
           } catch {
@@ -584,7 +626,7 @@ export class RelayDurableObject {
     }
 
     if (role === "client") {
-      const servers = this.state.getWebSockets(`server:${connectionId}`);
+      const servers = this.activeServerDataSockets(connectionId);
       const buffered = this.pendingFrames.get(connectionId);
       if (servers.length === 0 || (buffered && buffered.length > 0)) {
         // Buffer behind any unsent frames so a direct send cannot overtake them.
@@ -608,9 +650,12 @@ export class RelayDurableObject {
     }
 
     // server data socket -> client
+    // Frames from a retired socket use keys the remaining clients do not have.
+    if (attachment.retired === true) return;
     const targets = this.state.getWebSockets(`client:${connectionId}`);
     for (const target of targets) {
       try {
+        setAttachmentFlag(target, "receivedServerFrame");
         target.send(message);
       } catch (error) {
         console.error(`[Relay DO] Failed to forward server->client(${connectionId}):`, error);
@@ -648,18 +693,15 @@ export class RelayDurableObject {
 
       this.pendingFrames.delete(connectionId);
       // Last socket for this session closed: now clean up matching server-data socket.
-      for (const serverWs of this.state.getWebSockets(`server:${connectionId}`)) {
-        try {
-          serverWs.close(1001, "Client disconnected");
-        } catch {
-          // ignore
-        }
+      for (const serverWs of this.activeServerDataSockets(connectionId)) {
+        this.retireServerDataSocket(serverWs, 1001, "Client disconnected");
       }
       this.notifyControls({ type: "disconnected", connectionId });
       return;
     }
 
     if (role === "server" && connectionId) {
+      if (attachment.retired === true) return;
       // Force the client to reconnect and re-handshake when the daemon side drops.
       for (const clientWs of this.state.getWebSockets(`client:${connectionId}`)) {
         try {
