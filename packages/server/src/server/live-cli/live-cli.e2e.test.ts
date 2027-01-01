@@ -1,15 +1,7 @@
 import { execFileSync } from "node:child_process";
-import {
-  mkdtempSync,
-  mkdirSync,
-  writeFileSync,
-  readFileSync,
-  existsSync,
-  realpathSync,
-  statSync,
-  rmSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync, readFileSync, existsSync, statSync } from "node:fs";
+import { createTempDirSync } from "../../test-utils/temp-dir.js";
+import { waitForProcessExit } from "../../test-utils/process-probe.js";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
@@ -31,7 +23,7 @@ import { processes } from "./processes.js";
 import { handoff } from "./handoff.js";
 
 const shim = String.raw`
-import json,os,signal,sys,time
+import json,os,signal,socket,sys,time
 from pathlib import Path
 info=json.loads(Path('config').read_text())
 log=open(info['file'],'a',encoding='utf8')
@@ -64,7 +56,10 @@ else:
     signal.signal(signal.SIGTERM,close)
 message('user','first prompt')
 message('assistant','first reply')
-Path('ready').write_text(str(os.getpid()))
+listener=socket.socket()
+listener.bind(('127.0.0.1',0))
+listener.listen()
+Path('ready').write_text(str(listener.getsockname()[1]))
 while not Path('done').exists() and Path('config').exists():
     if Path('begin').exists():
         Path('begin').unlink()
@@ -129,6 +124,7 @@ function descriptor(f: Fixture) {
 
 class FileProvider extends MockLoadTestAgentClient {
   fail = false;
+  truncate = false;
   constructor(
     override readonly provider: string,
     private fixtures: Fixture[],
@@ -143,7 +139,7 @@ class FileProvider extends MockLoadTestAgentClient {
     context: ImportProviderSessionContext,
   ) {
     if (this.fail) throw new Error("Simulated import failure");
-    const f = this.fixtures.find((f) => f.id === input.providerHandleId)!;
+    const f = this.fixtures.find((item) => item.id === input.providerHandleId)!;
     const history: AgentStreamEvent[] = parseHistory(readFileSync(f.file)).messages.map(
       ({ role, text }) => ({
         type: "timeline",
@@ -151,6 +147,7 @@ class FileProvider extends MockLoadTestAgentClient {
         item: { type: role === "user" ? "user_message" : "assistant_message", text },
       }),
     );
+    if (this.truncate) history.pop();
     const imported = await importSessionFromPersistence({
       provider: this.provider,
       request: input,
@@ -170,13 +167,22 @@ class FileProvider extends MockLoadTestAgentClient {
         return session;
       },
     });
-    writeFileSync(path.join(f.cwd, "imported"), String(imported.timeline.length));
+    if (!this.truncate)
+      writeFileSync(path.join(f.cwd, "imported"), String(imported.timeline.length));
     return imported;
   }
 }
 
 it("hands real terminal processes to the daemon without losing the last turn", async () => {
-  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "live-cli-")));
+  const root = createTempDirSync("live-cli-");
+  const exited = (f: Fixture) =>
+    waitForProcessExit(
+      {
+        kind: "tcp",
+        port: Number(readFileSync(path.join(f.cwd, "ready"), "utf8")),
+      },
+      { timeoutMs: 5000 },
+    );
   vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(root, "claude"));
   vi.stubEnv("CODEX_HOME", path.join(root, "codex"));
   const fixtures: Fixture[] = [];
@@ -272,6 +278,20 @@ it("hands real terminal processes to the daemon without losing the last turn", a
         f.pid,
         "import failed: alive, no signal, log unchanged, no provisional agent",
       );
+      provider.truncate = true;
+      await expect(client.handoffLiveCliSession(await token(f))).rejects.toThrow(
+        /verify the resumed agent|saved messages verified/,
+      );
+      provider.truncate = false;
+      process.kill(f.pid, 0);
+      expect(readFileSync(f.file).equals(before)).toBe(true);
+      expect(existsSync(path.join(f.cwd, "signal"))).toBe(false);
+      expect(await daemon.daemon.agentStorage.listActive()).toHaveLength(index);
+      console.log(
+        f.provider,
+        f.pid,
+        "incomplete provider replay refused before close, original log intact",
+      );
       const ticket = await token(f);
       writeFileSync(path.join(f.cwd, "begin"), "");
       await vi.waitFor(() => expect(readFileSync(f.file, "utf8")).toContain("in flight"));
@@ -283,7 +303,7 @@ it("hands real terminal processes to the daemon without losing the last turn", a
       expect(result.externalClosed).toBe(true);
       expect(readFileSync(path.join(f.cwd, "imported"), "utf8")).toBe("6");
       expect(readFileSync(path.join(f.cwd, "signal"), "utf8")).toBe("after import");
-      expect(() => process.kill(f.pid, 0)).toThrow();
+      await exited(f);
       expect(result.agent.workspaceId).toBeTruthy();
       expect(result.agent.cwd).toBe(f.cwd);
       await client.sendMessage(result.agent.id, "next turn");
@@ -338,15 +358,9 @@ it("hands real terminal processes to the daemon without losing the last turn", a
     console.log(stubborn.pid, "snapshot imported, terminal alive, owned handle excluded");
   } finally {
     for (const f of fixtures) writeFileSync(path.join(f.cwd, "done"), "");
-    await vi.waitFor(
-      () => {
-        for (const f of fixtures) expect(() => process.kill(f.pid, 0)).toThrow();
-      },
-      { timeout: 5000 },
-    );
+    await Promise.all(fixtures.filter((f) => existsSync(path.join(f.cwd, "ready"))).map(exited));
     await client.close();
     await daemon.close();
     vi.unstubAllEnvs();
-    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   }
 }, 150_000);

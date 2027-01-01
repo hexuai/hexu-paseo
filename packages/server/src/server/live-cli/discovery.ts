@@ -11,6 +11,7 @@ import { providerSessionHandles, type AgentStorage } from "../agent/agent-storag
 import { isMetadataGenerationSession } from "../agent/import-sessions.js";
 import { processes, type ProcessRow } from "./processes.js";
 import { snapshot } from "./history.js";
+import { claudeTranscriptPath } from "../agent/providers/claude/project-dir.js";
 
 export interface Context {
   agentManager: AgentManager;
@@ -22,6 +23,7 @@ export interface Candidate {
   row: Running;
   session: Descriptor;
   file?: string;
+  inferred?: boolean;
   expires: number;
 }
 
@@ -119,13 +121,34 @@ async function logFile(row: Running, session: Descriptor) {
     if (hit) return hit;
   }
   if (row.provider === "claude") {
-    const project = session.cwd.replace(/[^a-zA-Z0-9]/g, "-");
-    const hit = await safe(path.join(root, project, handle + ".jsonl"));
-    if (hit) return hit;
+    const file = await claudeTranscriptPath({
+      cwd: session.cwd,
+      sessionId: handle,
+      configDir: path.dirname(root),
+    });
+    return safe(file);
   }
   const files = await readdir(root, { recursive: true, withFileTypes: true }).catch(() => []);
   const matching = files.filter((f) => f.isFile() && matchesFile(f.name, handle));
   if (matching.length === 1) return safe(path.join(matching[0]!.parentPath, matching[0]!.name));
+}
+
+async function describeLog(row: Running, session: Descriptor) {
+  const file = await logFile(row, session);
+  const history = file && (await snapshot(file).catch(() => undefined));
+  const canClose = !!history && !!history.messages.length && !history.partial;
+  return {
+    file: canClose ? file : undefined,
+    details: {
+      sessionId: session.providerHandleId,
+      title: (session.title ?? session.firstPromptPreview)?.slice(0, 240),
+      lastActivityAt: session.lastActivityAt.toISOString(),
+      messageCount: history ? history.messages.length : undefined,
+      importable: true,
+      canClose,
+      reason: canClose ? undefined : "Snapshot only. No verifiable session log for graceful close.",
+    },
+  };
 }
 
 export class LiveSessions {
@@ -183,23 +206,15 @@ export class LiveSessions {
         });
         continue;
       }
-      const file = await logFile(row, session);
-      const history = file && (await snapshot(file).catch(() => undefined));
-      const canClose = !!history && !!history.messages.length && !history.partial;
-      const preview = session.title ?? session.firstPromptPreview;
-      sessions.push({
-        ...base,
-        sessionId: session.providerHandleId,
-        title: preview?.slice(0, 240),
-        lastActivityAt: session.lastActivityAt.toISOString(),
-        messageCount: history ? history.messages.length : undefined,
-        importable: true,
-        canClose,
-        reason: canClose
-          ? undefined
-          : "Snapshot only. No verifiable session log for graceful close.",
+      const { file, details } = await describeLog(row, session);
+      sessions.push({ ...base, ...details });
+      this.candidates.set(token, {
+        row,
+        session,
+        file,
+        inferred: !match.strong,
+        expires: Date.now() + 15 * 60_000,
       });
-      this.candidates.set(token, { row, session, file, expires: Date.now() + 15 * 60_000 });
       if (this.candidates.size > 512) this.candidates.delete(this.candidates.keys().next().value!);
     }
     return { sessions, warnings };

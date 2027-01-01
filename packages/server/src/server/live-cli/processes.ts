@@ -104,7 +104,7 @@ export function parseStat(input: string) {
   return { parent: Number(fields[1]), start: fields[19], zombie: fields[0] === "Z" };
 }
 
-const marker = /(?:^|\0)(?:HEXU|PASEO)_AGENT_ID=/;
+const marker = /^(?:HEXU|PASEO)_AGENT_ID=/;
 async function linuxProcesses(): Promise<ProcessRow[]> {
   const ticks = Number(await output("getconf", ["CLK_TCK"]).catch(() => "100"));
   const boot = Date.now() - Number((await readFile("/proc/uptime", "utf8")).split(" ")[0]) * 1000;
@@ -130,7 +130,7 @@ async function linuxProcesses(): Promise<ProcessRow[]> {
           if (!providerFor(argv)) return;
           row.managed = true;
           const env = await readFile(dir + "/environ", "utf8");
-          if (marker.test(env)) return;
+          if (env.split("\0").some((key) => marker.test(key))) return;
           const comm = (await readFile(dir + "/comm", "utf8")).trim();
           if (!comm) return;
           row.cwd = await readlink(dir + "/cwd");
@@ -219,13 +219,10 @@ async function macProcesses() {
 }
 
 export async function processes() {
-  const rows =
-    process.platform === "linux"
-      ? await linuxProcesses()
-      : process.platform === "darwin"
-        ? await macProcesses()
-        : await windowsProcesses();
-  return external(rows);
+  if (process.platform === "linux") return external(await linuxProcesses());
+  if (process.platform === "darwin") return external(await macProcesses());
+  if (process.platform === "win32") return external(await windowsProcesses());
+  return [];
 }
 
 export function sameIdentity(a: ProcessRow, b: ProcessRow) {
@@ -267,9 +264,12 @@ export async function gracefulExit(row: ProcessRow, file: string, modified: bigi
           "/usr/bin/python3",
           ["-I", "-c", linuxClose, id, row.start, file, String(modified)],
           { timeout: 3000 },
-          (error) => (error ? reject(error) : resolve()),
+          (error) => {
+            if (error) reject(error);
+            else resolve();
+          },
         );
-        child.stdin?.on("error", reject).end(JSON.stringify(row.argv) + "\n");
+        child.stdin?.on("error", () => child.stdin?.destroy()).end(JSON.stringify(row.argv) + "\n");
       });
     } else {
       const current = parsePs(

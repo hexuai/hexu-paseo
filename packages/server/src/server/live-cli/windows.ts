@@ -70,6 +70,7 @@ export async function windowsProcesses() {
     for (const row of candidates) {
       const entry = details[row.pid];
       if (entry) [row.cwd, row.managed] = entry;
+      else if (extra !== "{}") row.managed = true;
     }
   }
   return rows;

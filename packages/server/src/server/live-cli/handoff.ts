@@ -5,9 +5,9 @@ import {
   type ImportProviderSessionInput,
 } from "../agent/import-sessions.js";
 import { providerSessionHandles } from "../agent/agent-storage.js";
-import { type Candidate, type Context, owned } from "./discovery.js";
+import { type Candidate, type Context, owned, correlate } from "./discovery.js";
 import { processes, sameIdentity, gracefulExit } from "./processes.js";
-import { snapshot, backup, verifyHistory } from "./history.js";
+import { snapshot, backup, verifyHistory, onlyResumeContext } from "./history.js";
 
 type Dependencies = Context &
   Pick<ImportProviderSessionInput, "workspaceProvisioning" | "logger"> & {
@@ -38,6 +38,26 @@ async function checkProcess(candidate: Candidate, ctx: Dependencies) {
   if (!row)
     throw new Error("PID " + candidate.row.pid + " changed or is no longer external. Re-scan.");
   return row;
+}
+
+// A directory match can go stale even when the PID and command stay unchanged.
+async function verifyInferredSession(candidate: Candidate, ctx: Dependencies) {
+  if (!candidate.inferred) return;
+  const { provider, cwd, providerHandleId } = candidate.session;
+  const { sessions, providerErrors } = await ctx.agentManager.listImportableSessions({
+    providerFilter: new Set([provider]),
+    cwd,
+    limit: 500,
+    scanLimit: 500,
+  });
+  const match = correlate(candidate.row, sessions);
+  if (
+    providerErrors.length ||
+    !match ||
+    match.ambiguous ||
+    match.session.providerHandleId !== providerHandleId
+  )
+    throw new Error("The working directory no longer identifies one session. Re-scan.");
 }
 
 async function waitForIdle(file: string, candidate: Candidate, ctx: Dependencies) {
@@ -71,6 +91,7 @@ export async function handoff(
   const { provider, providerHandleId, cwd } = session;
   const request = { provider, providerHandleId, cwd, requestId };
   if (Date.now() > candidate.expires) throw new Error("Selection expired. Re-scan.");
+  await verifyInferredSession(candidate, ctx);
   if (!stopExternal) {
     await checkProcess(candidate, ctx);
     return importProviderSession({ ...ctx, request });
@@ -99,6 +120,14 @@ export async function handoff(
         }
         verifyHistory(history.messages, entries);
         if (!exited) {
+          const resumed = await snapshot(file);
+          if (onlyResumeContext(provider, history.data, resumed.data)) {
+            history = await waitForIdle(file, candidate, ctx);
+            if (!history.data.equals(resumed.data))
+              throw new Error("The terminal changed during import. Wait and re-scan.");
+            recovery = await backup(ctx.home, history.data);
+          }
+          await verifyInferredSession(candidate, ctx);
           const current = await checkProcess(candidate, ctx);
           const latest = await snapshot(file);
           if (
@@ -114,7 +143,10 @@ export async function handoff(
           exited = true;
         }
         const final = await snapshot(file);
-        if (!final.data.equals(history.data)) {
+        if (
+          !final.data.equals(history.data) &&
+          !onlyResumeContext(provider, history.data, final.data)
+        ) {
           recovery = await backup(ctx.home, final.data);
           if (!final.data.subarray(0, history.data.length).equals(history.data) || final.active)
             throw new Error("Session changed unexpectedly during exit.");
@@ -133,6 +165,7 @@ export async function handoff(
         recovery +
         ". " +
         (error instanceof Error ? error.message : "History verification failed."),
+      { cause: error },
     );
   }
 }

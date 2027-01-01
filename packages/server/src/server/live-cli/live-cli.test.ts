@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { external, parseLsof, parsePs, parseStat, providerFor, sameIdentity } from "./processes.js";
 import { parseCim } from "./windows.js";
 import { correlate } from "./discovery.js";
-import { parseHistory, verifyHistory } from "./history.js";
+import { parseHistory, verifyHistory, onlyResumeContext } from "./history.js";
 
 const row = {
   pid: 100,
@@ -113,6 +113,40 @@ describe("turn boundaries", () => {
     parseHistory(Buffer.from(items.map((item) => JSON.stringify(item)).join("\n")));
   const user = { type: "user", message: { content: "hello" } };
   const reply = { type: "assistant", message: { content: "done" } };
+  it("counts native Codex turns, excluding injected project context and retaining a trailing flush", () => {
+    const completed = (type: string, text: string) => ({
+      type: "event_msg",
+      payload: { type: "item_completed", item: { type, content: [{ text }] } },
+    });
+    const history = parse(
+      { type: "event_msg", payload: { type: "task_started" } },
+      { type: "response_item", payload: { role: "user", content: "setup" } },
+      { type: "response_item", payload: { role: "user", content: "question" } },
+      completed("UserMessage", "question"),
+      completed("AgentMessage", "answer"),
+      { type: "response_item", payload: { role: "assistant", content: "answer" } },
+      { type: "event_msg", payload: { type: "task_complete" } },
+      user,
+      reply,
+    );
+    expect(history.messages.map((m) => m.text)).toEqual(["question", "answer", "hello", "done"]);
+    expect(history.active).toBe(false);
+  });
+  it("only accepts appended Codex developer messages as resume context", () => {
+    const before = Buffer.from("{}\n");
+    const append = (role: string) =>
+      Buffer.from(
+        "{}\n" +
+          JSON.stringify({ type: "response_item", payload: { type: "message", role } }) +
+          "\n",
+      );
+    expect(onlyResumeContext("codex", before, append("developer"))).toBe(true);
+    expect(onlyResumeContext("codex", before, append("user"))).toBe(false);
+    expect(
+      onlyResumeContext("codex", before, Buffer.concat([append("developer"), append("user")])),
+    ).toBe(false);
+    expect(onlyResumeContext("claude", before, append("developer"))).toBe(false);
+  });
   it("holds unfinished user, tool and reasoning turns", () => {
     expect(parse(user).active).toBe(true);
     expect(

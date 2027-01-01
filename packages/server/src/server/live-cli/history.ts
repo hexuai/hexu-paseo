@@ -8,38 +8,88 @@ interface Message {
   text: string;
 }
 
-// Read the native turn boundaries independently of the provider's history replay.
-// Codex writes both event_msg and response_item for the same message.
-export function parseHistory(data: Buffer) {
-  const messages: Message[] = [];
-  const events: Message[] = [];
-  let pending = false;
-  let task = false;
-  let partial = false;
-  const lines = data.toString("utf8").split("\n");
-  for (const [index, line] of lines.entries()) {
-    if (!line.trim()) continue;
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      if (index !== lines.length - 1)
-        throw new Error("Unreadable history. Check the session log before importing.");
-      partial = true;
-      break;
+interface NativeMessage {
+  role?: string;
+  type?: string;
+  text?: string;
+  content?: string | { type: string; text?: string }[];
+  phase?: string;
+  stop_reason?: string;
+  stopReason?: string;
+}
+
+function readMessage(msg: NativeMessage, fallback?: string) {
+  const role = msg.role ?? fallback;
+  if (role !== "user" && role !== "assistant") return;
+  const blocks = Array.isArray(msg.content) ? msg.content : [];
+  const text =
+    typeof msg.content === "string"
+      ? msg.content
+      : blocks
+          .map((b) => b.text ?? "")
+          .join("")
+          .trim() ||
+        msg.text ||
+        "";
+  const pending =
+    role === "user" ||
+    !text ||
+    msg.phase === "commentary" ||
+    msg.stop_reason === "tool_use" ||
+    msg.stopReason === "toolUse" ||
+    blocks.some((b) => b.type === "tool_use");
+  return { message: { role, text } as Message, pending };
+}
+
+interface NativeEvent extends NativeMessage {
+  message?: string;
+  item?: NativeMessage;
+}
+
+function completedMessage(event: NativeEvent) {
+  if (event.type === "item_completed" && event.item) {
+    if (event.item.type === "UserMessage") return readMessage(event.item, "user");
+    if (event.item.type === "AgentMessage") return readMessage(event.item, "assistant");
+  }
+  if (event.type === "user_message") return readMessage({ text: event.message }, "user");
+  if (event.type === "agent_message")
+    return readMessage({ text: event.message, phase: event.phase }, "assistant");
+}
+
+// Codex records setup context as user-role response items too. Prefer the
+// explicit message events for each turn, including older event_msg logs.
+class Transcript {
+  readonly messages: Message[] = [];
+  private readonly raw: Message[] = [];
+  private readonly events: Message[] = [];
+  private pending = false;
+  private task = false;
+
+  private flush() {
+    const records = this.events.some((row) => row.role === "user") ? this.events : this.raw;
+    for (const record of records) this.messages.push(record);
+    this.raw.length = this.events.length = 0;
+  }
+
+  private event(event: NativeEvent) {
+    if (event.type === "task_started") {
+      this.flush();
+      this.task = true;
     }
-    if (entry.type === "event_msg") {
-      const { type, message } = entry.payload;
-      if (type === "task_started") task = true;
-      if (type === "task_complete" || type === "turn_aborted") task = pending = false;
-      if (type === "user_message" || type === "agent_message") {
-        pending = type === "user_message" || entry.payload.phase === "commentary";
-        if (typeof message === "string")
-          events.push({ role: type === "user_message" ? "user" : "assistant", text: message });
-      }
-      continue;
+    if (event.type === "task_complete" || event.type === "turn_aborted") {
+      this.flush();
+      this.task = this.pending = false;
     }
-    const msg = entry.type === "response_item" ? entry.payload : (entry.message ?? entry);
+    const result = completedMessage(event);
+    if (result) {
+      this.pending = result.pending;
+      if (result.message.text) this.events.push(result.message);
+    }
+  }
+
+  add(entry: { type: string; message?: NativeMessage; payload: NativeEvent; isMeta?: boolean }) {
+    if (entry.type === "event_msg") return this.event(entry.payload);
+    const msg = entry.type === "response_item" ? entry.payload : entry.message;
     if (
       [
         "function_call",
@@ -48,32 +98,68 @@ export function parseHistory(data: Buffer) {
         "custom_tool_call_output",
         "tool_use",
         "tool_result",
-      ].includes(msg.type) ||
-      ["tool", "toolResult"].includes(msg.role)
+      ].includes(msg?.type ?? entry.type) ||
+      ["tool", "toolResult"].includes(msg?.role ?? "")
     )
-      pending = true;
-    const role = msg.role ?? entry.type;
-    if (role !== "user" && role !== "assistant") continue;
-    const blocks: { type: string; text?: string }[] = Array.isArray(msg.content) ? msg.content : [];
-    const text =
-      typeof msg.content === "string"
-        ? msg.content
-        : blocks
-            .map((b) => b.text ?? "")
-            .join("")
-            .trim() || (typeof msg.text === "string" ? msg.text : "");
-    pending =
-      role === "user" ||
-      !text ||
-      msg.phase === "commentary" ||
-      msg.stop_reason === "tool_use" ||
-      msg.stopReason === "toolUse" ||
-      blocks.some((b) => b.type === "tool_use");
-    if (text && !entry.isMeta) messages.push({ role, text });
+      this.pending = true;
+    const result = readMessage(msg ?? entry, entry.type);
+    if (result) {
+      this.pending = result.pending;
+      if (result.message.text && !entry.isMeta) this.raw.push(result.message);
+    }
   }
-  // Event rows exclude the initial developer instructions and environment context.
-  const turns = events.some((e) => e.role === "user") ? events : messages;
-  return { messages: turns, active: pending || task, partial };
+
+  finish(partial: boolean) {
+    this.flush();
+    return { messages: this.messages, active: this.pending || this.task, partial };
+  }
+}
+
+export function parseHistory(data: Buffer) {
+  const history = new Transcript();
+  const lines = data.toString("utf8").split("\n");
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch (error) {
+      if (index === lines.length - 1) return history.finish(true);
+      throw new Error("Unreadable history. Check the session log before importing.", {
+        cause: error,
+      });
+    }
+    history.add(entry);
+  }
+  return history.finish(false);
+}
+
+/** Resuming Codex installs the current developer instructions in the rollout.
+ * Accept only complete, append-only context records, never a user or tool turn. */
+export function onlyResumeContext(provider: string, before: Buffer, after: Buffer) {
+  if (
+    provider !== "codex" ||
+    after.length <= before.length ||
+    !after.subarray(0, before.length).equals(before)
+  )
+    return false;
+  const extra = after.subarray(before.length).toString("utf8");
+  if (!extra.endsWith("\n")) return false;
+  return extra
+    .trimEnd()
+    .split("\n")
+    .every((line) => {
+      try {
+        const record = JSON.parse(line);
+        return (
+          record.type === "response_item" &&
+          record.payload?.type === "message" &&
+          record.payload.role === "developer"
+        );
+      } catch {
+        return false;
+      }
+    });
 }
 
 export async function snapshot(file: string) {
