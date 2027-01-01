@@ -1297,6 +1297,73 @@ describe("agent MCP end-to-end (offline)", () => {
 });
 
 describe("agent MCP protocol negotiation", () => {
+  test.each(["auto", "legacy"] as const)(
+    "opt-in clients hydrate and call a compact tool over %s MCP",
+    async (mode) => {
+      const daemon = await startOfflineDaemon();
+      const fullClient = new StandardMcpClient(
+        { name: "full-tools", version: "1.0.0" },
+        { versionNegotiation: { mode } },
+      );
+      const lazyClient = new StandardMcpClient(
+        { name: "lazy-tools", version: "1.0.0" },
+        { versionNegotiation: { mode } },
+      );
+      try {
+        await fullClient.connect(
+          new StandardMcpHttpTransport(new URL(daemon.mcpUrl), {
+            requestInit: daemon.localRequest,
+          }),
+        );
+        await lazyClient.connect(
+          new StandardMcpHttpTransport(new URL(daemon.mcpUrl), {
+            requestInit: { ...daemon.localRequest, headers: { "x-hexu-lazy-tools": "1" } },
+          }),
+        );
+        const full = (await fullClient.listTools()).tools;
+        const lazy = (await lazyClient.listTools()).tools;
+        expect(lazy.map(({ name }) => name).sort()).toEqual(
+          [...full.map(({ name }) => name), "get_tool_schema"].sort(),
+        );
+        expect(JSON.stringify(lazy).length).toBeLessThan(JSON.stringify(full).length / 2);
+
+        const name = "list_workspaces";
+        const fullTool = full.find((tool) => tool.name === name)!;
+        expect(lazy.find((tool) => tool.name === name)).toEqual({
+          ...fullTool,
+          inputSchema: { type: "object" },
+        });
+        const input = { name, arguments: { limit: 1 } };
+        const direct = await lazyClient.callTool(input);
+        expect(direct).toEqual(await fullClient.callTool(input));
+        expect(direct.structuredContent).toMatchObject({ workspaces: [] });
+
+        const hydrated = await lazyClient.callTool({
+          name: "get_tool_schema",
+          arguments: { name },
+        });
+        const schema = { name, inputSchema: fullTool.inputSchema };
+        expect(hydrated.structuredContent).toEqual(schema);
+        expect(hydrated.content).toEqual([{ type: "text", text: JSON.stringify(schema) }]);
+        expect(await lazyClient.callTool(input)).toEqual(direct);
+
+        const invalid = { name, arguments: { limit: "invalid" } };
+        const invalidResponse = await lazyClient.callTool(invalid);
+        expect(invalidResponse.isError).toBe(true);
+        expect(invalidResponse).toEqual(await fullClient.callTool(invalid));
+        expect(
+          await lazyClient.callTool({
+            name: "get_tool_schema",
+            arguments: { name: "not_in_catalog" },
+          }),
+        ).toMatchObject({ isError: true, content: [{ type: "text", text: "Unknown tool." }] });
+      } finally {
+        await Promise.allSettled([fullClient.close(), lazyClient.close()]);
+        await daemon.stop();
+      }
+    },
+  );
+
   test("a client pinned to 2026-07-28 lists and calls tools", async () => {
     const daemon = await startOfflineDaemon();
     try {

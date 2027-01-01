@@ -12,11 +12,15 @@ export type AgentMcpServerOptions = PaseoToolHostDependencies;
 
 export { createPaseoMcpServer };
 
-export async function createAgentMcpServer(options: AgentMcpServerOptions): Promise<McpServer> {
-  return createPaseoMcpServer(await createPaseoToolCatalog(options), {
-    name: "agent-mcp",
-    version: "2.0.0",
-  });
+export async function createAgentMcpServer(
+  options: AgentMcpServerOptions,
+  registration?: { lazyTools?: boolean },
+): Promise<McpServer> {
+  return createPaseoMcpServer(
+    await createPaseoToolCatalog(options),
+    { name: "agent-mcp", version: "2.0.0" },
+    registration,
+  );
 }
 
 /** An MCP server that serves exactly the tools in `catalog`, even when it has none. */
