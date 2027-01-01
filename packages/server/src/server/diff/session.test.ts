@@ -33,6 +33,7 @@ test("a failed physical send releases that subscriber while its sibling complete
   const first = {};
   const second = {};
   let failFirst = false;
+  const bodyBuffers = new Map<object, Uint8Array>();
   const firstFrames: DiffFrame[] = [];
   const secondFrames: DiffFrame[] = [];
   const delivery = new SessionDelivery(
@@ -40,6 +41,7 @@ test("a failed physical send releases that subscriber while its sibling complete
     async (source, bytes) => {
       if (source === first && failFirst) throw new Error("Physical send failed");
       const frame = decodeDiffFrame(bytes);
+      if (frame.opcode === DiffOpcode.Bodies) bodyBuffers.set(source, bytes);
       const received = source === first ? firstFrames : secondFrames;
       received.push(frame);
     },
@@ -72,6 +74,16 @@ test("a failed physical send releases that subscriber while its sibling complete
       const received = source === first ? firstFrames : secondFrames;
       await waitForEnd(received);
     }
+    bodyBuffers.clear();
+    firstFrames.length = 0;
+    secondFrames.length = 0;
+    await writeFile(join(cwd, "x.ts"), "export const value = 10;\n");
+    await Promise.all([waitForEnd(firstFrames), waitForEnd(secondFrames)]);
+    const firstBody = firstFrames.find((frame) => frame.opcode === DiffOpcode.Bodies);
+    const secondBody = secondFrames.find((frame) => frame.opcode === DiffOpcode.Bodies);
+    expect(bodyBuffers.get(first)).not.toBe(bodyBuffers.get(second));
+    expect(firstBody?.slot).toBe(0);
+    expect(secondBody).toEqual({ ...firstBody, slot: 1 });
     secondFrames.length = 0;
     failFirst = true;
     await writeFile(join(cwd, "x.ts"), "export const value = 2;\n");

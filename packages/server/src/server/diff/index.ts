@@ -2,7 +2,7 @@ import type { Logger } from "pino";
 import { TOTAL_DIFF_MAX_BYTES } from "../../utils/checkout-git.js";
 import { DEFAULT_MAX_OUTPUT_BYTES, runGitCommand } from "../../utils/run-git-command.js";
 import { expandTilde, createRealpathAwarePathMatcher } from "../../utils/path.js";
-import { packBodies } from "./batches.js";
+import { packBodies, sharedBodyEncoder } from "./batches.js";
 import { setImmediate } from "node:timers/promises";
 import {
   DiffOpcode,
@@ -38,7 +38,7 @@ interface RecordCache {
   bytes: number;
 }
 interface Listener {
-  emit(frame: DiffFrame): Promise<void>;
+  emit(frame: DiffFrame, encodeBodies?: (slot: number) => Uint8Array): Promise<void>;
   active: boolean;
   delivery: Promise<void>;
 }
@@ -381,6 +381,10 @@ export class DiffSubscriptions {
     }, 150);
   }
   private async emit(target: Target, frame: DiffFrame): Promise<void> {
+    const encodeBodies =
+      frame.opcode === DiffOpcode.Bodies && target.listeners.size > 1
+        ? sharedBodyEncoder(frame)
+        : undefined;
     // Delivery failure is per-listener: a dead socket must not abort the revision for
     // healthy listeners, nor drive run()'s catch into re-emitting to the same dead
     // listener and committing a corrupt error state. Drop the failed listener here.
@@ -388,7 +392,7 @@ export class DiffSubscriptions {
       [...target.listeners]
         .filter((listener) => listener.active)
         .map(async (listener) => {
-          const sent = listener.delivery.then(() => listener.emit(frame));
+          const sent = listener.delivery.then(() => listener.emit(frame, encodeBodies));
           listener.delivery = sent.catch(() => {});
           try {
             await sent;

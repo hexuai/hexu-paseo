@@ -60,9 +60,13 @@ export class DiffSession {
       releaseDemand = this.retainWorkspaceDemand(`diff:${owner.id}`, msg.cwd);
     }
     try {
-      subscription = await this.subscriptions.subscribe(msg, async (frame) => {
+      subscription = await this.subscriptions.subscribe(msg, async (frame, encodeBodies) => {
         if (owner.signal.aborted) return;
         try {
+          if (encodeBodies) {
+            await owner.emitBinaryAndWait(encodeBodies(slot));
+            return;
+          }
           const slotted = { ...frame, slot };
           const frames = msg.chunkedManifest
             ? encodeDiffFrameChunks(slotted)

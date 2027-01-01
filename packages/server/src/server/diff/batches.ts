@@ -1,4 +1,9 @@
-import { encodeDiffFrame, DiffOpcode, type DiffBody } from "@getpaseo/protocol/binary-frames/index";
+import {
+  encodeDiffFrame,
+  DiffOpcode,
+  type DiffBodies,
+  type DiffBody,
+} from "@getpaseo/protocol/binary-frames/index";
 
 // Published bodies are immutable. Replay can reuse the size until the revision
 // changes, since the revision itself is encoded as a variable-length integer.
@@ -38,4 +43,16 @@ export async function* packBodies(
     }
   }
   if (batch.length) yield batch;
+}
+
+// A shared live update differs only in the one-byte slot after the opcode.
+// Each owner needs its own Uint8Array for SessionDelivery's ownership checks.
+export function sharedBodyEncoder(frame: DiffBodies): (slot: number) => Uint8Array {
+  let encoded: Uint8Array | undefined;
+  return (slot) => {
+    encoded ??= encodeDiffFrame(frame);
+    const bytes = encoded.slice();
+    bytes[1] = slot;
+    return bytes;
+  };
 }
