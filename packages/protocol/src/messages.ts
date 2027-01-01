@@ -1295,6 +1295,12 @@ export const RecentProviderSessionDescriptorPayloadSchema = z.object({
   firstPromptPreview: z.string().nullable(),
   lastPromptPreview: z.string().nullable(),
   lastActivityAt: z.string(),
+  partial: z.string().optional(),
+  skipped: z.string().optional(),
+  model: z.string().optional(),
+  tiny: z.boolean().optional(),
+  missingFolder: z.boolean().optional(),
+  alreadyImported: z.boolean().optional(),
 });
 
 export type RecentProviderSessionDescriptorPayload = z.infer<
@@ -1873,7 +1879,7 @@ export const FetchRecentProviderSessionsRequestMessageSchema = z.object({
   cwd: z.string().optional(),
   providers: z.array(z.string()).optional(),
   since: z.string().optional(),
-  limit: z.number().int().positive().max(200).optional(),
+  limit: z.number().int().positive().max(5000).optional(),
   query: z.string().optional(),
 });
 
@@ -5876,6 +5882,7 @@ export const FetchRecentProviderSessionsResponseMessageSchema = z.object({
   payload: z.object({
     requestId: z.string(),
     entries: z.array(RecentProviderSessionDescriptorPayloadSchema),
+    reviewLimit: z.number().int().positive().optional(),
     filteredAlreadyImportedCount: z.number().int().nonnegative().optional(),
     providerErrors: z
       .array(
