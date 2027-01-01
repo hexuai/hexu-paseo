@@ -33,6 +33,7 @@ See [development.md](development.md) for dev daemon startup, lint/format checks,
 | [architecture.md](architecture.md) | Role of `hexu-paseo` in hexu, approved naming vs Paseo interop boundaries, and fork capabilities over `0.23.2` |
 | [development.md](development.md) | Local build, test, lint, upstream sync discipline, and standalone CI/release pipelines |
 | [roadmap.md](roadmap.md) | Current `0.23.2-tp` baseline, active backend tracks, and non-goals |
+| [AGENTS.md](AGENTS.md) | Repository rules, documentation standards, and release notes and changelog standards |
 
 ## Directory ownership
 
