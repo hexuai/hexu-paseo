@@ -3,6 +3,7 @@ import type { Logger } from "pino";
 
 import { spawnProcess } from "../../../utils/spawn.js";
 import { terminateWithTreeKill } from "../../../utils/tree-kill.js";
+import { ProviderStderr } from "./provider-stderr.js";
 import { JsonlFrameDecoder, ProviderStreamLimitError } from "./jsonl-frame-decoder.js";
 export { supportsJsonlRpcProtocolV2 } from "./jsonl-frame-decoder.js";
 
@@ -20,7 +21,6 @@ const STOP_WORK_TIMEOUT_MS = 5_000;
 
 class JsonlRpcRequestTimeout extends Error {}
 
-const STDERR_BUFFER_LIMIT = 8192;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 2_000;
 const FORCE_SHUTDOWN_TIMEOUT_MS = 1_000;
 
@@ -93,7 +93,7 @@ export class JsonlRpcProcess {
   private readonly pending = new Map<string, PendingRequest>();
   private readonly messageSubscribers = new Set<(message: Record<string, unknown>) => void>();
   private readonly exitSubscribers = new Set<(exit: JsonlRpcExit) => void>();
-  private stderrBuffer = "";
+  private readonly stderr = new ProviderStderr();
   private nextRequestId = 1;
   private readonly closeController = new AbortController();
   private streamFailure: ProviderStreamLimitError | null = null;
@@ -126,10 +126,7 @@ export class JsonlRpcProcess {
       this.handleStdoutChunk(chunk);
     });
     this.child.stderr.on("data", (chunk) => {
-      this.stderrBuffer += chunk.toString();
-      if (this.stderrBuffer.length > STDERR_BUFFER_LIMIT) {
-        this.stderrBuffer = this.stderrBuffer.slice(-STDERR_BUFFER_LIMIT);
-      }
+      this.stderr.append(chunk);
     });
     this.child.stdin.on("error", (error) => {
       this.handleStdinError(error);
@@ -142,7 +139,7 @@ export class JsonlRpcProcess {
       const error =
         this.streamFailure ??
         new Error(
-          `${this.diagnosticName} process exited with code ${code ?? "null"} and signal ${signal ?? "null"}\n${this.stderrBuffer}`.trim(),
+          `${this.diagnosticName} process exited with code ${code ?? "null"} and signal ${signal ?? "null"}\n${this.stderr.read()}`.trim(),
         );
       const exit = { code, signal, error, stopTimedOut: this.stopTimedOut };
       for (const subscriber of this.exitSubscribers) {
@@ -193,7 +190,7 @@ export class JsonlRpcProcess {
         this.pending.delete(id);
         reject(
           new JsonlRpcRequestTimeout(
-            `${this.diagnosticName} request timed out phase=${command.type} elapsedMs=${Date.now() - startedAt} timeoutMs=${requestTimeoutMs}\n${this.stderrBuffer}`.trim(),
+            `${this.diagnosticName} request timed out phase=${command.type} elapsedMs=${Date.now() - startedAt} timeoutMs=${requestTimeoutMs}\n${this.stderr.read()}`.trim(),
           ),
         );
       });

@@ -5,6 +5,7 @@ import { z } from "zod";
 import { terminateWithTreeKill } from "../../../../utils/tree-kill.js";
 
 import { OUTPUT_OFFSET_KEY, REPLAY_END_TYPE } from "../../agent-process/agent-process-host.js";
+import { ProviderStderr } from "../provider-stderr.js";
 import { ProviderLineReader, ProviderStreamLimitError } from "../jsonl-frame-decoder.js";
 
 // A measured long-thread resume was 19.75 MB; preserve the existing 32 MiB fixture
@@ -15,7 +16,6 @@ export const CODEX_MCP_STARTUP_STATUS_METHOD = "mcpServer/startupStatus/updated"
 const DEFAULT_TIMEOUT_MS = 14 * 24 * 60 * 60 * 1000;
 const APP_SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_MS = 2_000;
 const APP_SERVER_FORCE_SHUTDOWN_TIMEOUT_MS = 1_000;
-const STDERR_BUFFER_LIMIT = 8192;
 
 interface JsonRpcRequest {
   id: number;
@@ -242,7 +242,7 @@ export class CodexAppServerClient {
   private disposed = false;
   private exited = false;
   private disposing: Promise<void> | null = null;
-  private stderrBuffer = "";
+  private readonly stderr = new ProviderStderr();
 
   private readonly ownsProcessGroup: boolean;
 
@@ -279,10 +279,7 @@ export class CodexAppServerClient {
     };
 
     child.stderr.on("data", (chunk) => {
-      this.stderrBuffer += chunk.toString();
-      if (this.stderrBuffer.length > STDERR_BUFFER_LIMIT) {
-        this.stderrBuffer = this.stderrBuffer.slice(-STDERR_BUFFER_LIMIT);
-      }
+      this.stderr.append(chunk);
     });
 
     child.on("error", (err) => {
@@ -303,7 +300,7 @@ export class CodexAppServerClient {
         new CodexAppServerExitError({
           exitCode: code,
           exitSignal: signal,
-          stderr: this.stderrBuffer,
+          stderr: this.stderr.read(),
         }),
       );
     };
