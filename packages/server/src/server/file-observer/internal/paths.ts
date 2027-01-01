@@ -25,6 +25,8 @@ export function createObserverPaths(platform: NodeJS.Platform): ObserverPaths {
   }
 
   function collapse(paths: string[]): string[] {
+    if (paths.length < 2) return paths.slice();
+
     // Plain lexicographic sort does not put a parent immediately before its
     // descendants: a sibling whose name extends the parent's with a
     // character that sorts below the separator (e.g. "app" vs "app-web")
@@ -33,7 +35,7 @@ export function createObserverPaths(platform: NodeJS.Platform): ObserverPaths {
     // holds and one backward look is enough.
     const decorated = [...new Set(paths)].map((path) => ({
       path,
-      key: comparable(path).split(pathApi.sep).join("\0"),
+      key: comparable(path).replaceAll(pathApi.sep, "\0"),
     }));
     decorated.sort((left, right) => {
       if (left.key < right.key) return -1;
