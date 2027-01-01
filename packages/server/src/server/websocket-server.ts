@@ -102,6 +102,7 @@ import { getCachedHostMachineKind } from "./host-machine-kind.js";
 import { getHostName } from "./host-name.js";
 import { randomUUID } from "node:crypto";
 import { EventLoopDelayMonitor } from "./websocket/event-loop-delay.js";
+import { SourceTransportClosedError } from "./websocket/source-transport-closed.js";
 import type {
   AgentAttentionEvent,
   AgentManager,
@@ -2722,6 +2723,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly tp3ShmRings = new WeakMap<WebSocketLike, Tp3ShmRing>();
   private readonly tp3ShmPaths = new WeakMap<WebSocketLike, string>();
   private readonly activeTp3ShmPaths = new Set<string>();
+  private readonly releasingSockets = new WeakSet<WebSocketLike>();
   private readonly frameSockets = new WeakMap<WebSocketLike, FrameTransport>();
   private readonly turbopaseoSessions = new WeakMap<WebSocketLike, TurbopaseoServerSession>();
   private readonly turbopaseoPending = new WeakMap<WebSocketLike, WSOutboundMessage[]>();
@@ -2752,6 +2754,7 @@ export class VoiceAssistantWebSocketServer {
           ws.close(1002, "Invalid frame transport");
         },
         send: (frame, waitForDrain, frameBytes) => {
+          this.checkSourceOpen(ws);
           const params = {
             socket: ws,
             frame,
@@ -2779,12 +2782,25 @@ export class VoiceAssistantWebSocketServer {
     return queued > 0 ? queued : null;
   }
 
-  private sendSocketFrame(
+  private sourceIsClosing(ws: WebSocketLike): boolean {
+    return ws.readyState >= 2 || this.releasingSockets.has(ws);
+  }
+
+  private checkSourceOpen(ws: WebSocketLike): void {
+    if (!this.sourceIsClosing(ws)) return;
+    void this.releaseSocket(ws, {}).catch((err) =>
+      this.logger.error({ err }, "Socket teardown failed"),
+    );
+    throw new SourceTransportClosedError();
+  }
+
+  private async sendSocketFrame(
     ws: WebSocketLike,
     frame: string | Uint8Array,
     bytes: number,
     waitForDrain = false,
   ): Promise<void> {
+    this.checkSourceOpen(ws);
     const shm = this.tp3ShmRings.get(ws);
     if (shm && shm.readyState === 1 && typeof frame !== "string") {
       if (shm.trySendFrame(0x02, frame)) {
@@ -2795,16 +2811,25 @@ export class VoiceAssistantWebSocketServer {
     const admittedBytes = transport.isWriting
       ? bytes
       : Math.min(bytes, ws.maxFrameBytes ?? 32 * 1024 * 1024);
-    if (!this.ensureOutboundCapacity(ws, admittedBytes))
-      return Promise.reject(new Error("Source is closed"));
-    return transport.send(frame, { waitForDrain, byteLength: bytes });
+    if (!this.ensureOutboundCapacity(ws, admittedBytes)) {
+      this.checkSourceOpen(ws);
+      throw new Error("Source is closed");
+    }
+    try {
+      await transport.send(frame, { waitForDrain, byteLength: bytes });
+    } catch (error) {
+      this.checkSourceOpen(ws);
+      throw error;
+    }
   }
 
   private async sendMessageToClientAndWait(
     ws: WebSocketLike,
     message: WSOutboundMessage,
   ): Promise<void> {
+    this.checkSourceOpen(ws);
     if (!this.canDeliverJsonToSocket(ws, message, true)) {
+      this.checkSourceOpen(ws);
       throw new Error("Source message delivery unavailable");
     }
     const tp = this.turbopaseoSessions.get(ws);
@@ -2821,7 +2846,8 @@ export class VoiceAssistantWebSocketServer {
         await this.sendSocketFrame(ws, frame, frame.byteLength, true);
         this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
       } catch (err) {
-        this.logger.warn({ err }, "ws_send_failed");
+        if (!(err instanceof SourceTransportClosedError))
+          this.logger.warn({ err }, "ws_send_failed");
         throw err;
       }
       return;
@@ -2834,7 +2860,7 @@ export class VoiceAssistantWebSocketServer {
       await this.sendSocketFrame(ws, serialized.payload, serialized.bytes, true);
       this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
     } catch (err) {
-      this.logger.warn({ err }, "ws_send_failed");
+      if (!(err instanceof SourceTransportClosedError)) this.logger.warn({ err }, "ws_send_failed");
       throw err;
     }
   }
@@ -2856,6 +2882,7 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private async sendBinaryToClientAndWait(ws: WebSocketLike, frame: Uint8Array): Promise<void> {
+    this.checkSourceOpen(ws);
     if (!this.sessions.get(ws)?.session.delivery.permitsBinary(ws, frame)) {
       this.incrementRuntimeCounter("applicationBinaryRejected");
       this.logger.warn({ bytes: frame.byteLength }, "ws_application_binary_delivery_denied");
@@ -2871,7 +2898,7 @@ export class VoiceAssistantWebSocketServer {
       await this.sendSocketFrame(ws, wireFrame, wireFrame.byteLength, true);
       this.runtimeMetrics.recordOutboundBinaryFrame(ws.bufferedAmount);
     } catch (err) {
-      this.logger.warn({ err }, "ws_send_failed");
+      if (!(err instanceof SourceTransportClosedError)) this.logger.warn({ err }, "ws_send_failed");
       throw err;
     }
   }
@@ -2884,15 +2911,16 @@ export class VoiceAssistantWebSocketServer {
   ): void {
     try {
       void this.sendSocketFrame(ws, frame, frameBytes).then(recordSent, (err) => {
-        this.logger.warn({ err }, "ws_send_failed");
+        if (!(err instanceof SourceTransportClosedError))
+          this.logger.warn({ err }, "ws_send_failed");
       });
     } catch (err) {
-      this.logger.warn({ err }, "ws_send_failed");
+      if (!(err instanceof SourceTransportClosedError)) this.logger.warn({ err }, "ws_send_failed");
     }
   }
 
   private ensureOutboundCapacity(ws: WebSocketLike, frameBytes: number): boolean {
-    if (ws.readyState !== 1) return false;
+    if (this.sourceIsClosing(ws) || ws.readyState !== 1) return false;
     if (
       physicalSocketHasCapacity(
         { bufferedAmount: this.socketBufferedAmount(ws) ?? undefined },
@@ -2919,9 +2947,7 @@ export class VoiceAssistantWebSocketServer {
   private closePhysicalSocket(params: ClosePhysicalSocketParams): void {
     const { ws, logMessage, logFields } = params;
     this.applicationSocketLease.release(ws);
-    if (ws.readyState !== 1) {
-      return;
-    }
+    if (this.sourceIsClosing(ws) || ws.readyState !== 1) return;
     const identity = this.socketIdentities.get(ws);
     this.logger.warn(
       {
@@ -3142,7 +3168,7 @@ export class VoiceAssistantWebSocketServer {
       },
       onMessageToSource: async (source, msg) => {
         if (!connection || !connection.sockets.has(source as WebSocketLike)) {
-          return;
+          throw new SourceTransportClosedError();
         }
         await this.sendMessageToClientAndWait(source as WebSocketLike, wrapSessionMessage(msg));
       },
@@ -3154,7 +3180,7 @@ export class VoiceAssistantWebSocketServer {
       },
       onBinaryMessageToSource: async (source, frame) => {
         if (!connection || !connection.sockets.has(source as WebSocketLike)) {
-          throw new Error("File transfer source socket is no longer attached");
+          throw new SourceTransportClosedError();
         }
         await this.sendBinaryToClientAndWait(source as WebSocketLike, frame);
       },
@@ -5485,7 +5511,7 @@ export class VoiceAssistantWebSocketServer {
 
   private bindSocketHandlers(ws: WebSocketLike): void {
     ws.on("message", (...args: unknown[]) => {
-      if (this.handedOffTunnelSockets.has(ws)) return;
+      if (this.handedOffTunnelSockets.has(ws) || this.releasingSockets.has(ws)) return;
       const data = args[0] as Buffer | ArrayBuffer | Buffer[] | string;
       try {
         this.frameSocket(ws).receive(typeof data === "string" ? data : bufferFromWsData(data));
@@ -5512,7 +5538,9 @@ export class VoiceAssistantWebSocketServer {
       const active = this.sessions.get(ws);
       const pending = this.pendingConnections.get(ws);
       const log = active?.connectionLogger ?? pending?.connectionLogger ?? this.logger;
-      log.error({ err }, "Client error");
+      if (!this.sourceIsClosing(ws) || (err as NodeJS.ErrnoException).code !== "EPIPE") {
+        log.error({ err }, "Client error");
+      }
       await this.releaseSocket(ws, { error: err });
     });
   }
@@ -5523,6 +5551,9 @@ export class VoiceAssistantWebSocketServer {
    * Responses to them stop at the closed socket.
    */
   private async releaseSocket(ws: WebSocketLike, details: SocketDetachDetails): Promise<void> {
+    if (this.releasingSockets.has(ws)) return;
+    // Stop outbound writes immediately while already-received frames finish applying.
+    this.releasingSockets.add(ws);
     const transport = this.frameSockets.get(ws);
     await transport?.flushInbound();
     transport?.close();

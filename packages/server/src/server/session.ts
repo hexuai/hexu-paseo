@@ -1,4 +1,5 @@
 // New session subsystems live under `session/<domain>/`, not in this file.
+import { SourceTransportClosedError } from "./websocket/source-transport-closed.js";
 import { managePluginStorage } from "./plugins/storage.js";
 import {
   findCheckoutWorkspace,
@@ -12277,9 +12278,11 @@ export class Session {
       pending = Promise.reject(error);
     }
     // Legacy producers fire and forget; owned streams await the same failure.
-    void pending.catch((error) =>
-      this.sessionLogger.warn({ err: error }, "Failed to emit source frame"),
-    );
+    void pending.catch((error) => {
+      if (!(error instanceof SourceTransportClosedError)) {
+        this.sessionLogger.warn({ err: error }, "Failed to emit source frame");
+      }
+    });
     return pending;
   }
 
