@@ -176,6 +176,9 @@ export interface PluginScopedSessionIdentity {
   transport?: AccessTransport;
 }
 
+// Resolve a live session caller at dispatch, since its access can change during startup.
+export type PluginRpcCallerSource = PluginRpcCaller | (() => PluginRpcCaller);
+
 export interface PluginRpcCaller {
   readonly account: PluginAccount;
   readonly origin: PluginCallOrigin;
@@ -1256,11 +1259,12 @@ export class PluginRuntime {
     pluginId: string,
     method: string,
     input: unknown,
-    caller?: PluginRpcCaller,
+    callerSource?: PluginRpcCallerSource,
     signal?: AbortSignal,
   ): Promise<{ output: unknown; requiredPermissions: readonly DaemonPermission[] }> {
     await this.waitForStartup(pluginId, signal);
     signal?.throwIfAborted();
+    const caller = typeof callerSource === "function" ? callerSource() : callerSource;
     if (method === "hexu.actions.describe" || method === "hexu.actions.tool") {
       const requiredPermissions = DEFAULT_PLUGIN_RPC_PERMISSIONS;
       if (!caller?.account.permissions.includes("daemon.manage"))
@@ -1382,11 +1386,12 @@ export class PluginRuntime {
     pluginId: string,
     method: string,
     input: unknown,
-    caller?: PluginRpcCaller,
+    callerSource?: PluginRpcCallerSource,
     signal?: AbortSignal,
   ): Promise<PluginRuntimeSubscription> {
     await this.waitForStartup(pluginId, signal);
     signal?.throwIfAborted();
+    const caller = typeof callerSource === "function" ? callerSource() : callerSource;
     return this.startSubscription(pluginId, method, input, caller);
   }
 

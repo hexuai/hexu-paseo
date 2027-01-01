@@ -1938,7 +1938,7 @@ export default function contribute(server: { registerProvider(provider: Provider
     }
   });
 
-  it("rejects a startup wait on abort or disable without waiting for publication", async () => {
+  it("rejects a startup wait on abort, timeout, or disable before publication", async () => {
     const id = "blocked";
     const directory = await createPlugin(id, "export default () => undefined;");
     const publish = Promise.withResolvers<void>();
@@ -1949,8 +1949,22 @@ export default function contribute(server: { registerProvider(provider: Provider
     try {
       const controller = new AbortController();
       const invocation = runtime.invoke(id, "read", {}, undefined, controller.signal);
+      const observation = runtime.observe(id, "feed", {}, undefined, controller.signal);
       controller.abort(new Error("Caller disconnected"));
-      await expect(invocation).rejects.toThrow("Caller disconnected");
+      await Promise.all([
+        expect(invocation).rejects.toThrow("Caller disconnected"),
+        expect(observation).rejects.toThrow("Caller disconnected"),
+      ]);
+
+      const timeout = new AbortController();
+      const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(timeout.signal);
+      const waiting = runtime.invoke(id, "read", {});
+      const duration = deadline.mock.calls[0]?.[0];
+      deadline.mockRestore();
+      timeout.abort();
+      await expect(waiting).rejects.toThrow("Timed out waiting for plugin to start: blocked");
+      expect(duration).toBe(45_000);
+
       enabled = false;
       await expect(runtime.invoke(id, "read", {})).rejects.toThrow("Plugin is disabled: blocked");
       await expect(runtime.invoke("uninstalled", "read", {})).rejects.toThrow(

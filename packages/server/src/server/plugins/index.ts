@@ -30,6 +30,7 @@ import {
   PluginRuntime,
   type AccessAuthenticators,
   type PluginRpcCaller,
+  type PluginRpcCallerSource,
   type PluginWorktreeManagerRuntime,
 } from "./runtime.js";
 export type { PluginRpcCaller };
@@ -956,7 +957,7 @@ export class PluginService {
     pluginId: string,
     method: string,
     input: unknown,
-    caller: PluginRpcCaller,
+    caller: PluginRpcCallerSource,
     signal?: AbortSignal,
   ): ReturnType<PluginRuntime["invokeWithPermissions"]> {
     return this.runtime.invokeWithPermissions(pluginId, method, input, caller, signal);
@@ -966,7 +967,7 @@ export class PluginService {
     pluginId: string,
     method: string,
     input: unknown,
-    caller: PluginRpcCaller,
+    caller: PluginRpcCallerSource,
     signal?: AbortSignal,
   ): Promise<PluginRuntimeSubscription> {
     return this.runtime.observe(pluginId, method, input, caller, signal);

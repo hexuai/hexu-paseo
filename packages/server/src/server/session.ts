@@ -4065,7 +4065,7 @@ export class Session {
   private dispatchPluginRpcMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     if (msg.type === "plugin.rpc.invoke.request") {
       if (!this.pluginRuntime) throw new Error("Plugin service is unavailable");
-      const caller = this.getPluginRpcCaller?.();
+      const caller = this.getPluginRpcCaller;
       if (!caller) throw new Error("Missing plugin RPC caller identity");
       return this.pluginRuntime
         .invokePluginRpc(
@@ -4118,7 +4118,7 @@ export class Session {
     request: Extract<SessionInboundMessage, { type: "plugin.rpc.subscribe.request" }>,
   ): Promise<void> {
     if (!this.pluginRuntime) throw new Error("Plugin service is unavailable");
-    const caller = this.getPluginRpcCaller?.();
+    const caller = this.getPluginRpcCaller;
     if (!caller) throw new Error("Missing plugin RPC caller identity");
     const signal = this.delivery.requestSignal;
     const subscription = await this.pluginRuntime.subscribePluginRpc(
