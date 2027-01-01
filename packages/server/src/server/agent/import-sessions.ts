@@ -31,7 +31,7 @@ const METADATA_GENERATION_PROMPT_PREFIX =
   "Generate metadata for a coding agent based on the user prompt.";
 const IMPORT_SESSION_SEARCH_SCAN_LIMIT = 500;
 
-type SessionStores = Partial<Pick<AgentManager, "getSessionStoreProviders">>;
+type SessionStores = Partial<Pick<AgentManager, "getSessionStoreProviders" | "listAgentsReadonly">>;
 
 // A stable representative lets all aliases use the same handle key without
 // multiplying the listing window by the number of configured profiles.
@@ -564,25 +564,28 @@ export async function listImportableProviderSessions(
   const matchesRequestCwd = request.cwd ? createRealpathAwarePathMatcher(request.cwd) : null;
   // Alias-aware import keys need the agent manager, so filter before top-K selection.
   let filteredAlreadyImportedCount = 0;
-  const candidates = listing.sessions.filter((session) => {
-    if (input.allowsCwd && !input.allowsCwd(session.cwd)) return false;
-    if (isMetadataGenerationSession(session)) return false;
-    if (
-      importedHandles.size > 0 &&
-      importedHandles.has(
-        toProviderSessionHandleKey(
-          sessionStoreId(agentManager, session.provider),
-          session.providerHandleId,
-        ),
-      ) &&
-      (!matchesRequestCwd || matchesRequestCwd(session.cwd)) &&
-      (sinceTimestamp === null || session.lastActivityAt.getTime() >= sinceTimestamp)
-    ) {
-      filteredAlreadyImportedCount += 1;
-      return false;
-    }
-    return true;
-  });
+  const candidates =
+    !input.allowsCwd && importedHandles.size === 0
+      ? listing.sessions
+      : listing.sessions.filter((session) => {
+          if (input.allowsCwd && !input.allowsCwd(session.cwd)) return false;
+          if (
+            importedHandles.size > 0 &&
+            importedHandles.has(
+              toProviderSessionHandleKey(
+                sessionStoreId(agentManager, session.provider),
+                session.providerHandleId,
+              ),
+            ) &&
+            !isMetadataGenerationSession(session) &&
+            (!matchesRequestCwd || matchesRequestCwd(session.cwd)) &&
+            (sinceTimestamp === null || session.lastActivityAt.getTime() >= sinceTimestamp)
+          ) {
+            filteredAlreadyImportedCount += 1;
+            return false;
+          }
+          return true;
+        });
   const { sessions: selectedSessions } = selectTopImportableSessions(candidates, {
     limit,
     sinceTimestamp,
@@ -806,7 +809,18 @@ async function collectImportedProviderSessions(
   // Keep active sessions deduplicated while allowing archived foreground agents
   // to be restored through the import picker. Archived background/internal agents
   // remain excluded so hidden plugin or internal sessions never leak into import results.
-  const liveAgents = agentManager.listAgents();
+  // Snapshot only the fields used across the storage read.
+  const liveAgents = agentManager.listAgentsReadonly
+    ? agentManager
+        .listAgentsReadonly()
+        .map(({ provider, persistence, id, background, internal }) => ({
+          provider,
+          persistence,
+          id,
+          background,
+          internal,
+        }))
+    : agentManager.listAgents();
   const stored = await agentStorage.readImportHoldings(liveAgents.map((agent) => agent.id));
 
   const collect = (provider: string, handle: string, isSessionId: boolean) => {
