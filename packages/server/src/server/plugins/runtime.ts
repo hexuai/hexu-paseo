@@ -696,13 +696,13 @@ export class PluginRuntime {
     publishTurn: Promise<unknown> = Promise.resolve(),
   ): Promise<void> {
     if (this.plugins.has(pluginId)) throw new Error(`Plugin is already running: ${pluginId}`);
-    this.appendLog(pluginId, "stdout", "[paseo] Loading plugin");
+    this.appendLog(pluginId, "stdout", "[hexu] Loading plugin");
     const loaded = await this.loadDirectoryPlugin(pluginId, configuredPath, canPublish).catch(
       (error) => {
         this.appendLog(
           pluginId,
           "stderr",
-          `[paseo] Plugin failed to load: ${describeError(error)}`,
+          `[hexu] Plugin failed to load: ${describeError(error)}`,
         );
         throw error;
       },
@@ -715,7 +715,7 @@ export class PluginRuntime {
     publishTurn: Promise<unknown> = Promise.resolve(),
   ): Promise<void> {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
-    this.appendLog(input.id, "stdout", "[paseo] Loading plugin");
+    this.appendLog(input.id, "stdout", "[hexu] Loading plugin");
     const directory = path.resolve(input.directory);
     const native = isNativeBuild();
     let manifest: PluginManifest;
@@ -778,7 +778,7 @@ export class PluginRuntime {
       throw error;
     }
     this.registerPlugin(loaded);
-    this.appendLog(loaded.id, "stdout", "[paseo] Plugin ready");
+    this.appendLog(loaded.id, "stdout", "[hexu] Plugin ready");
   }
 
   async validatePlugin(configuredPath: string): Promise<void> {
@@ -2367,10 +2367,10 @@ export class PluginRuntime {
         session.plugin.sessionClosed = attachment.closed;
       }
       replacement.receive(frame, isBinary);
-      this.appendLog(pluginId, "stdout", "[paseo] Re-attached plugin session");
+      this.appendLog(pluginId, "stdout", "[hexu] Re-attached plugin session");
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      this.appendLog(pluginId, "stderr", `[paseo] Failed to re-attach plugin session: ${reason}`);
+      this.appendLog(pluginId, "stderr", `[hexu] Failed to re-attach plugin session: ${reason}`);
       this.logger.warn({ pluginId, err: error }, "Failed to re-attach a plugin session");
       this.notify(pluginId, `Plugin session could not be re-attached: ${pluginId}`);
     }
@@ -2759,7 +2759,7 @@ export class PluginRuntime {
     const connectionId = readConnectionId(rawMessage);
     const state = connectionId ? loaded.providerConnections.get(connectionId) : undefined;
     if (!connectionId || !state) {
-      this.appendLog(loaded.id, "stderr", `[paseo] ${error.message}`);
+      this.appendLog(loaded.id, "stderr", `[hexu] ${error.message}`);
       terminatePluginChild(loaded.child!);
       return;
     }
@@ -2926,7 +2926,7 @@ export class PluginRuntime {
   private async stopPlugin(loaded: LoadedPlugin): Promise<void> {
     await loaded.wasm?.close();
     loaded.authenticationBridge?.withdraw();
-    this.appendLog(loaded.id, "stdout", "[paseo] Stopping plugin");
+    this.appendLog(loaded.id, "stdout", "[hexu] Stopping plugin");
     for (const [connectionId, state] of loaded.providerConnections) {
       if (state.connected) continue;
       this.abandonProviderConnect(
@@ -2938,14 +2938,14 @@ export class PluginRuntime {
     }
     const { child, sessionSocket, sessionClosed } = loaded;
     if (!child || !sessionSocket || !sessionClosed) {
-      this.appendLog(loaded.id, "stdout", "[paseo] Plugin stopped");
+      this.appendLog(loaded.id, "stdout", "[hexu] Plugin stopped");
       return;
     }
     // A child that is already gone emits no further "close" to wait for.
     if (child.killed || loaded.processExited) {
       sessionSocket.peerClosed();
       await sessionClosed;
-      this.appendLog(loaded.id, "stdout", "[paseo] Plugin stopped");
+      this.appendLog(loaded.id, "stdout", "[hexu] Plugin stopped");
       return;
     }
     const closed = new Promise<void>((resolve) =>
@@ -2967,7 +2967,7 @@ export class PluginRuntime {
     });
     sessionSocket.peerClosed();
     await sessionClosed;
-    this.appendLog(loaded.id, "stdout", "[paseo] Plugin stopped");
+    this.appendLog(loaded.id, "stdout", "[hexu] Plugin stopped");
   }
 
   /** Rejects in-flight requests and closes open subscriptions with the reason. */

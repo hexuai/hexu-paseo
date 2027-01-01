@@ -316,7 +316,7 @@ paseo plugin logs workspace-plugin
 paseo plugin logs workspace-plugin --json
 ```
 
-The tail includes `[paseo]` loading, ready, stopping, and stopped entries, plus compilation and load
+The tail includes `[hexu]` loading, ready, stopping, and stopped entries, plus compilation and load
 failures, and it survives reloads and crashes. Client-side output stays in the app. See
 [Debug backend output](/docs/reference/plugins#debug-backend-output) for retention and what not to
 log.

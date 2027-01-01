@@ -4944,7 +4944,7 @@ console.log("Refreshing issues");
 console.error("Issue refresh failed", error);
 ```
 
-当插件开始加载、就绪、开始停止以及已经停止时，Paseo 会添加 `[paseo]` 条目。它把编译和加载失败记录为
+当插件开始加载、就绪、开始停止以及已经停止时，Hexu 会添加 `[hexu]` 条目。它把编译和加载失败记录为
 stderr 条目，包括在插件子进程启动之前发生的失败。Paseo 还会捕获初始化、RPC 处理函数、清理以及进程失败
 期间产生的输出。协议通信使用单独的通道，因此 `console.log()` 不会破坏插件 RPC。
 

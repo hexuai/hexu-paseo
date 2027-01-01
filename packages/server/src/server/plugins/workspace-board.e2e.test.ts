@@ -35,7 +35,7 @@ test("workspace boards share a live feed with agents and wake only mentioned tea
         async () => (await client.getPluginLogs("workspace-board")).map(({ message }) => message),
         { timeout: 10_000 },
       )
-      .toContain("[paseo] Plugin ready");
+      .toContain("[hexu] Plugin ready");
     const cwd = daemon.workDir;
     const created = await client.createWorkspace({ source: { kind: "directory", path: cwd } });
     const workspaceId = created.workspace!.id;
