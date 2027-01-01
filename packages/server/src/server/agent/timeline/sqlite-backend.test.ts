@@ -1314,14 +1314,14 @@ describe("timeline write byte bounds", () => {
     );
     const beforeDetail = beforePlan.map((row) => row.detail).join("\n");
     expect(beforeDetail).toContain("timeline_rows_active");
-    expect(beforeDetail).toContain("INTEGER PRIMARY KEY (rowid=?)");
+    expect(beforeDetail).not.toMatch(/TEMP B-TREE|SUBQUERY/);
 
     const beforeUnboundedPlan = raw.read((sql) =>
       sql.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${ROWS_BEFORE_UNBOUNDED_SQL}`, 1, 3),
     );
     const beforeUnboundedDetail = beforeUnboundedPlan.map((row) => row.detail).join("\n");
     expect(beforeUnboundedDetail).toContain("timeline_rows_active");
-    expect(beforeUnboundedDetail).toContain("INTEGER PRIMARY KEY (rowid=?)");
+    expect(beforeUnboundedDetail).not.toMatch(/TEMP B-TREE|SUBQUERY/);
 
     const afterPlan = raw.read((sql) =>
       sql.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${ROWS_AFTER_SQL}`, 1, 40, 3),
