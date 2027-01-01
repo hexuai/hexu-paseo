@@ -727,6 +727,11 @@ function areServerCapabilitiesEqual(
   return jsonStructurallyEqual(current ?? null, next ?? null);
 }
 
+function inboundJsonText(data: unknown): string | undefined {
+  // Preserve the UTF-8 round trip's replacement of unpaired surrogates.
+  return typeof data === "string" && data.startsWith("{") ? data.toWellFormed() : undefined;
+}
+
 function bufferFromWsData(data: Buffer | ArrayBuffer | Buffer[] | string): Buffer {
   if (typeof data === "string") return Buffer.from(data, "utf8");
   if (Array.isArray(data)) {
@@ -2601,8 +2606,14 @@ export class VoiceAssistantWebSocketServer {
             });
           if (!sendBoundedPhysicalFrame(params)) throw new Error("Source is closed");
         },
-        deliver: (frame) =>
-          this.handleRawMessage(ws, typeof frame === "string" ? frame : Buffer.from(frame)),
+        deliver: (frame) => {
+          // Decode JSON objects directly. Binary handlers may retain their copy.
+          if (Buffer.isBuffer(frame) && frame[0] === 0x7b) {
+            this.handleRawMessage(ws, frame.toString("utf8"));
+            return;
+          }
+          this.handleRawMessage(ws, typeof frame === "string" ? frame : Buffer.from(frame));
+        },
       });
       this.frameSockets.set(ws, transport);
     }
@@ -5853,6 +5864,11 @@ export class VoiceAssistantWebSocketServer {
       activeConnection?.connectionLogger ?? pendingConnection?.connectionLogger ?? this.logger;
 
     try {
+      const text = inboundJsonText(data);
+      if (text !== undefined) {
+        this.handleInboundJson(ws, data, text, pendingConnection, activeConnection, log);
+        return;
+      }
       const buffer = bufferFromWsData(data);
       const tpSession = typeof data !== "string" ? this.turbopaseoSessions.get(ws) : undefined;
       if (tpSession && buffer.byteLength >= 3 && buffer[0] === TP_MAGIC) {
@@ -5928,33 +5944,43 @@ export class VoiceAssistantWebSocketServer {
         return;
       }
 
-      const parsed = JSON.parse(buffer.toString());
-      const parsedMessage = safeParseSkippingUnknownVariants(WSInboundMessageSchema, parsed);
-      if (!parsedMessage.success) {
-        this.handleInvalidInboundMessage({
-          ws,
-          parsed,
-          parsedMessage,
-          pendingConnection,
-          activeConnection,
-          log,
-        });
-        return;
-      }
+      this.handleInboundJson(ws, data, buffer.toString(), pendingConnection, activeConnection, log);
+    } catch (error) {
+      this.handleRawMessageError({ ws, data, error, log });
+    }
+  }
 
-      const message = parsedMessage.data;
-      logSkippedInboundElements(log, message, parsedMessage.skipped);
-      this.dispatchValidatedInboundMessage({
+  private handleInboundJson(
+    ws: WebSocketLike,
+    data: Buffer | ArrayBuffer | Buffer[] | string,
+    text: string,
+    pendingConnection: PendingConnection | undefined,
+    activeConnection: SessionConnection | undefined,
+    log: pino.Logger,
+  ): void {
+    const parsed = JSON.parse(text);
+    const parsedMessage = safeParseSkippingUnknownVariants(WSInboundMessageSchema, parsed);
+    if (!parsedMessage.success) {
+      this.handleInvalidInboundMessage({
         ws,
-        data,
-        message,
+        parsed,
+        parsedMessage,
         pendingConnection,
         activeConnection,
         log,
       });
-    } catch (error) {
-      this.handleRawMessageError({ ws, data, error, log });
+      return;
     }
+    const message = parsedMessage.data;
+    logSkippedInboundElements(log, message, parsedMessage.skipped);
+    this.dispatchValidatedInboundMessage({
+      ws,
+      data,
+      message,
+      pendingConnection,
+      activeConnection,
+      log,
+    });
   }
 
   private dispatchValidatedInboundMessage(params: {
