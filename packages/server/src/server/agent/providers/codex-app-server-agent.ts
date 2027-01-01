@@ -1,3 +1,4 @@
+import { agentIdEnv } from "../../paseo-env.js";
 import { codexUpdateEnv } from "./codex-update-home.js";
 import { readCodexModelPages } from "./codex-model-pages.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
@@ -4780,10 +4781,11 @@ function toCodexTextInput(text: string): Extract<CodexAppServerUserInput, { type
 export function buildCodexAppServerEnv(
   runtimeSettings?: ProviderRuntimeSettings,
   launchEnv?: Record<string, string>,
+  agentId?: string,
 ) {
   return createProviderEnv({
     runtimeSettings,
-    overlays: [launchEnv],
+    overlays: [launchEnv, agentId ? agentIdEnv(agentId) : undefined],
   });
 }
 
@@ -10292,18 +10294,17 @@ export class CodexAppServerAgentClient implements AgentClient {
   private async prepareAppServerSpawn(options: {
     environment: Record<string, string>;
     goalsEnabled?: boolean;
-    agentId?: string;
     wrap?: AgentLaunchContext["wrap"];
   }): Promise<(prepared?: PreparedAgentProcess) => ChildProcessWithoutNullStreams> {
     const processPort = this.deps.appServerProcess ?? defaultCodexAppServerProcess;
     const launchPrefix = await processPort.resolvePrefix({ runtimeSettings: this.runtimeSettings });
     const args = [...launchPrefix.args, "app-server"];
-    if (options.agentId) {
+    const agentId = options.environment.PASEO_AGENT_ID;
+    if (agentId) {
       // Codex shell inheritance can filter the caller ID out of tool subprocesses.
-      args.push(
-        "-c",
-        `shell_environment_policy.set.PASEO_AGENT_ID=${JSON.stringify(options.agentId)}`,
-      );
+      for (const [key, value] of Object.entries(agentIdEnv(agentId))) {
+        args.push("-c", `shell_environment_policy.set.${key}=${JSON.stringify(value)}`);
+      }
     }
     if (options.goalsEnabled) {
       args.push("--enable", "goals");
@@ -10311,7 +10312,7 @@ export class CodexAppServerAgentClient implements AgentClient {
     return (prepared) => {
       this.logger.trace(
         {
-          agentId: options.agentId,
+          agentId,
           provider: CODEX_PROVIDER,
           launchPrefix,
           wrap: options.wrap,
@@ -10377,11 +10378,14 @@ export class CodexAppServerAgentClient implements AgentClient {
     // Codex stores goals against saved threads.
     const goalsEnabled = !ephemeral && (await this.resolveGoalsEnabled());
     const autoReviewEnabled = await this.resolveAutoReviewEnabled();
-    const environment = buildCodexAppServerEnv(this.runtimeSettings, launchContext?.env);
+    const environment = buildCodexAppServerEnv(
+      this.runtimeSettings,
+      launchContext?.env,
+      launchContext?.agentId,
+    );
     const spawn = await this.prepareAppServerSpawn({
       environment,
       goalsEnabled,
-      agentId: launchContext?.agentId,
       wrap: launchContext?.wrap,
     });
     const session = new CodexAppServerAgentSession(
@@ -10436,11 +10440,14 @@ export class CodexAppServerAgentClient implements AgentClient {
     });
     const goalsEnabled = await this.resolveGoalsEnabled();
     const autoReviewEnabled = await this.resolveAutoReviewEnabled();
-    const environment = buildCodexAppServerEnv(this.runtimeSettings, launchContext?.env);
+    const environment = buildCodexAppServerEnv(
+      this.runtimeSettings,
+      launchContext?.env,
+      launchContext?.agentId,
+    );
     const spawn = await this.prepareAppServerSpawn({
       environment,
       goalsEnabled,
-      agentId: launchContext?.agentId,
       wrap: launchContext?.wrap,
     });
     const session = new CodexAppServerAgentSession(

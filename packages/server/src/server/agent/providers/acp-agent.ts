@@ -1,3 +1,4 @@
+import { stripAgentIdentityEnv } from "../../paseo-env.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { parseMcpToolName } from "@getpaseo/protocol/mcp-tool-name";
 import { readFileStamp } from "../../../utils/file-stamp.js";
@@ -3809,8 +3810,8 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   async createTerminal(params: CreateTerminalRequest): Promise<{ terminalId: string }> {
-    const env = Object.fromEntries(
-      (params.env ?? []).map((entry: EnvVariable) => [entry.name, entry.value]),
+    const env = stripAgentIdentityEnv(
+      Object.fromEntries((params.env ?? []).map((entry: EnvVariable) => [entry.name, entry.value])),
     );
     const terminalCommand = resolveTerminalCommand(params.command, params.args);
     // The terminal is a sibling of the agent process, not a child, so it inherits
