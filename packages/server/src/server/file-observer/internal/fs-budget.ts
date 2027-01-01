@@ -40,12 +40,7 @@ function createLane(limit: number): FsLane {
   let held = 0;
 
   // Resolves true once a permit is held, false if the signal aborts while queued.
-  function acquire(signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) return Promise.resolve(false);
-    if (held < limit) {
-      held += 1;
-      return Promise.resolve(true);
-    }
+  function waitForPermit(signal: AbortSignal): Promise<boolean> {
     return new Promise((resolve) => {
       const grant = () => {
         signal.removeEventListener("abort", leave);
@@ -72,7 +67,12 @@ function createLane(limit: number): FsLane {
 
   return {
     async run(signal, call) {
-      if (!(await acquire(signal))) return FS_CALL_SKIPPED;
+      if (signal.aborted) return FS_CALL_SKIPPED;
+      if (held < limit) {
+        held += 1;
+      } else if (!(await waitForPermit(signal))) {
+        return FS_CALL_SKIPPED;
+      }
       try {
         return await call();
       } finally {
