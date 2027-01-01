@@ -223,16 +223,17 @@ test.each([
         initialTitle: "Worker",
       });
       await client.sendMessage(worker.id, "Initial work");
-      await expect.poll(() => manager.getAgent(worker.id)?.status).toBe("running");
+      expect(manager.hasInFlightRun(worker.id)).toBe(true);
 
       const text = "@worker Review the result";
-      const result = sender === "agent"
-        ? (await tools.executeTool("post_workspace_board", { text })).structuredContent
-        : await client.invokePluginRpc("workspace-board", "post", { workspaceId, text });
+      const result =
+        sender === "agent"
+          ? (await tools.executeTool("post_workspace_board", { text })).structuredContent
+          : await client.invokePluginRpc("workspace-board", "post", { workspaceId, text });
       expect(result).toMatchObject({ failed: [], post: { recipients: [worker.id] } });
       expect(prompts).toEqual([expect.stringContaining("Initial work")]);
       expect(interrupts).toBe(0);
-      expect(manager.getAgent(worker.id)?.status).toBe("running");
+      expect(manager.hasInFlightRun(worker.id)).toBe(true);
 
       if (steering) {
         expect(steers).toEqual([expect.stringContaining("Review the result")]);
