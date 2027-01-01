@@ -859,7 +859,7 @@ export interface AgentManagerOptions {
   agentProcesses?: AgentProcessStore;
   pluginSessions?: PluginSessionsRuntime;
   /** Per-workspace process containment. */
-  workspaceSandbox?: Pick<WorkspaceSandboxManager, "prepareLaunch">;
+  workspaceSandbox?: Pick<WorkspaceSandboxManager, "prepareLaunch" | "hasShadows">;
   paseoToolsEnabled?: boolean;
   paseoToolCatalogFactory?: PaseoToolCatalogFactory;
   hasActiveVoiceTools?: (agentId: string) => boolean;
@@ -1910,7 +1910,7 @@ export class AgentManager {
   private readonly unsavedPositions = new Map<string, () => void>();
   private readonly launchingAgents = new Set<string>();
   private readonly pluginSessions: PluginSessionsRuntime | undefined;
-  private readonly workspaceSandbox: Pick<WorkspaceSandboxManager, "prepareLaunch"> | undefined;
+  private readonly workspaceSandbox: AgentManagerOptions["workspaceSandbox"];
   private paseoToolsEnabled = true;
   private paseoToolCatalogFactory: PaseoToolCatalogFactory | null = null;
   private hasActiveVoiceTools: (agentId: string) => boolean = () => false;
@@ -11213,7 +11213,9 @@ export class AgentManager {
     workspaceId: string | null | undefined,
     launch: { wrap?: AgentLaunchContext["wrap"]; env: Record<string, string> | undefined },
   ): Promise<typeof launch> {
-    if (!this.workspaceSandbox || !workspaceId || client.supportsLaunchWrap !== true) return launch;
+    if (!this.workspaceSandbox || !workspaceId) return launch;
+    if (this.workspaceSandbox.hasShadows(workspaceId) && !launch.wrap) await requireLaunchWrap(client);
+    if (client.supportsLaunchWrap !== true) return launch;
     return this.workspaceSandbox.prepareLaunch(workspaceId, launch);
   }
 
