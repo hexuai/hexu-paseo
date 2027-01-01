@@ -26,4 +26,8 @@ export interface RelaySessionAttachment {
   connectionId?: string | null;
   turbopaseo?: boolean;
   createdAt: number;
+  /** Server data socket the relay replaced or closed after its last client left. */
+  retired?: boolean;
+  /** Client socket that was sent a frame from a server data socket. */
+  receivedServerFrame?: boolean;
 }

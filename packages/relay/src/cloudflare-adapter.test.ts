@@ -379,6 +379,170 @@ describe("RelayDurableObject frame buffering on send failure", () => {
   });
 });
 
+describe("RelayDurableObject stale socket events", () => {
+  const CONNECTION_ID = "clt_replaced";
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // Like the runtime, keeps a closed socket listed until its close event is delivered.
+  function createRelayHarness() {
+    const accepted: Array<{ ws: MockSocket; tags: string[] }> = [];
+    const state = {
+      acceptWebSocket: (ws: WebSocket, tags: string[] = []) => {
+        accepted.push({ ws: ws as MockSocket, tags });
+      },
+      getWebSockets: (tag?: string): WebSocket[] =>
+        accepted.filter(({ tags }) => !tag || tags.includes(tag)).map(({ ws }) => ws),
+    };
+    const relay = new RelayDurableObject(state as unknown as DurableObjectStateArg);
+
+    async function connect(role: "client" | "server", connectionId?: string): Promise<MockSocket> {
+      const url = new URL(`https://relay.test/ws?role=${role}&serverId=srv_test&v=2`);
+      if (connectionId) url.searchParams.set("connectionId", connectionId);
+      const count = accepted.length;
+      await withMockWebSocketPair(async () => {
+        // Node rejects a 101 Response after the adapter has accepted the socket.
+        await relay
+          .fetch(new Request(url, { headers: { Upgrade: "websocket" } }))
+          .catch((error: unknown) => {
+            if (!(error instanceof RangeError)) throw error;
+          });
+      });
+      expect(accepted).toHaveLength(count + 1);
+      return accepted[count]!.ws;
+    }
+
+    function deliverClose(ws: MockSocket, code = 1006): void {
+      const index = accepted.findIndex((entry) => entry.ws === ws);
+      expect(index).toBeGreaterThanOrEqual(0);
+      accepted.splice(index, 1);
+      relay.webSocketClose(ws, code, "late close", false);
+    }
+
+    return { relay, connect, deliverClose };
+  }
+
+  type RelayHarness = ReturnType<typeof createRelayHarness>;
+
+  function expectRelaying(relay: RelayHarness["relay"], client: MockSocket, server: MockSocket) {
+    expect(client.close).not.toHaveBeenCalled();
+    expect(server.close).not.toHaveBeenCalled();
+    relay.webSocketMessage(client, "from-client");
+    expect(server.send).toHaveBeenLastCalledWith("from-client");
+    relay.webSocketMessage(server, "from-server");
+    expect(client.send).toHaveBeenLastCalledWith("from-server");
+  }
+
+  it("keeps the replacement client relaying after the old client errors and closes late", async () => {
+    const { relay, connect, deliverClose } = createRelayHarness();
+    const control = await connect("server");
+    const oldClient = await connect("client", CONNECTION_ID);
+    const serverData = await connect("server", CONNECTION_ID);
+    const newClient = await connect("client", CONNECTION_ID);
+
+    relay.webSocketError(oldClient, new Error("connection reset"));
+    deliverClose(oldClient);
+
+    expect(control.send).not.toHaveBeenCalledWith(
+      JSON.stringify({ type: "disconnected", connectionId: CONNECTION_ID }),
+    );
+    expectRelaying(relay, newClient, serverData);
+  });
+
+  it("keeps a reconnected client when the previous client's data socket closes late", async () => {
+    const { relay, connect, deliverClose } = createRelayHarness();
+    const oldClient = await connect("client", CONNECTION_ID);
+    const oldServerData = await connect("server", CONNECTION_ID);
+    deliverClose(oldClient);
+    expect(oldServerData.close).toHaveBeenCalledWith(1001, "Client disconnected");
+
+    const newClient = await connect("client", CONNECTION_ID);
+    relay.webSocketMessage(newClient, "hello");
+    deliverClose(oldServerData, 1001);
+    expect(oldServerData.send).not.toHaveBeenCalled();
+
+    const newServerData = await connect("server", CONNECTION_ID);
+    expect(newServerData.send).toHaveBeenCalledWith("hello");
+    expectRelaying(relay, newClient, newServerData);
+  });
+
+  it("ignores late events from a replaced data socket", async () => {
+    const { relay, connect, deliverClose } = createRelayHarness();
+    const oldServerData = await connect("server", CONNECTION_ID);
+    const client = await connect("client", CONNECTION_ID);
+    const newServerData = await connect("server", CONNECTION_ID);
+    expect(oldServerData.close).toHaveBeenCalledWith(1008, "Replaced by new connection");
+
+    relay.webSocketMessage(oldServerData, "stale");
+    expect(client.send).not.toHaveBeenCalled();
+    relay.webSocketError(oldServerData, new Error("connection reset"));
+    deliverClose(oldServerData);
+
+    expectRelaying(relay, client, newServerData);
+  });
+
+  it("restarts only clients that used the replaced data socket", async () => {
+    const { relay, connect, deliverClose } = createRelayHarness();
+    const oldServerData = await connect("server", CONNECTION_ID);
+    const oldClient = await connect("client", CONNECTION_ID);
+    relay.webSocketMessage(oldServerData, "ready");
+    const newClient = await connect("client", CONNECTION_ID);
+    const newServerData = await connect("server", CONNECTION_ID);
+
+    expect(oldClient.close).toHaveBeenCalledWith(1012, "Server disconnected");
+    deliverClose(oldClient, 1012);
+    deliverClose(oldServerData);
+
+    expectRelaying(relay, newClient, newServerData);
+  });
+
+  it("closes waiting clients when the replacement closes before the replaced data socket", async () => {
+    const { connect, deliverClose } = createRelayHarness();
+    await connect("server", CONNECTION_ID);
+    const client = await connect("client", CONNECTION_ID);
+    const newServerData = await connect("server", CONNECTION_ID);
+
+    deliverClose(newServerData);
+
+    expect(client.close).toHaveBeenCalledWith(1012, "Server disconnected");
+  });
+
+  it("keeps the replacement control socket when the old one closes late", async () => {
+    const { relay, connect, deliverClose } = createRelayHarness();
+    const oldControl = await connect("server");
+    const client = await connect("client", CONNECTION_ID);
+    const serverData = await connect("server", CONNECTION_ID);
+    const newControl = await connect("server");
+    expect(oldControl.close).toHaveBeenCalledWith(1008, "Replaced by new connection");
+
+    relay.webSocketError(oldControl, new Error("connection reset"));
+    deliverClose(oldControl);
+
+    expect(newControl.close).not.toHaveBeenCalled();
+    expectRelaying(relay, client, serverData);
+    await connect("client", "clt_next");
+    expect(newControl.send).toHaveBeenLastCalledWith(
+      JSON.stringify({ type: "connected", connectionId: "clt_next" }),
+    );
+  });
+
+  it("does not reset a control socket that connected after the nudge", async () => {
+    vi.useFakeTimers();
+    const { connect, deliverClose } = createRelayHarness();
+    const oldControl = await connect("server");
+    await connect("client", CONNECTION_ID);
+    vi.advanceTimersByTime(10_000);
+    const newControl = await connect("server");
+    deliverClose(oldControl);
+
+    vi.advanceTimersByTime(5_000);
+
+    expect(newControl.close).not.toHaveBeenCalled();
+  });
+});
+
 describe("relay worker endpoint routing", () => {
   it("routes missing v to legacy v1 isolated DO ids", async () => {
     const fetch = vi.fn(
