@@ -15,29 +15,24 @@ export interface TimelinePromptIndex {
 }
 
 function promptPreview(text: string): string {
-  const collapsed = text.replace(/\s+/g, " ").trim();
-  if (collapsed.length <= PROMPT_PREVIEW_MAX_LENGTH) {
-    return collapsed;
+  // Collapse a prefix first. Only scan the rest if whitespace could bring it under the limit.
+  const prefixLength = PROMPT_PREVIEW_MAX_LENGTH * 2;
+  let collapsed = text.slice(0, prefixLength).replace(/\s+/g, " ").trim();
+  if (collapsed.length <= PROMPT_PREVIEW_MAX_LENGTH && text.length > prefixLength) {
+    collapsed = text.replace(/\s+/g, " ").trim();
   }
-  return `${collapsed.slice(0, PROMPT_PREVIEW_MAX_LENGTH - 1)}…`;
+  if (collapsed.length <= PROMPT_PREVIEW_MAX_LENGTH) return collapsed;
+  return collapsed.slice(0, PROMPT_PREVIEW_MAX_LENGTH - 1) + "…";
 }
 
 export function buildTimelinePromptIndex(
   epoch: string,
   rows: readonly AgentTimelineRow[],
 ): TimelinePromptIndex {
-  return {
-    epoch,
-    prompts: rows.flatMap((row) =>
-      row.item.type === "user_message"
-        ? [
-            {
-              seq: row.seq,
-              timestamp: row.timestamp,
-              preview: promptPreview(row.item.text),
-            },
-          ]
-        : [],
-    ),
-  };
+  const prompts: TimelinePromptIndexEntry[] = [];
+  for (const row of rows) {
+    if (row.item.type !== "user_message") continue;
+    prompts.push({ seq: row.seq, timestamp: row.timestamp, preview: promptPreview(row.item.text) });
+  }
+  return { epoch, prompts };
 }

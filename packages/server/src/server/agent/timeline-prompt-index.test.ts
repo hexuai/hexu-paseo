@@ -31,6 +31,20 @@ describe("buildTimelinePromptIndex", () => {
     });
   });
 
+  it("looks beyond long whitespace runs before deciding to truncate", () => {
+    const gap = "\n\t ".repeat(100);
+    const rows: AgentTimelineRow[] = ["done", "x".repeat(120), "x".repeat(121)].map(
+      (text, seq) => ({
+        seq,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        item: { type: "user_message", text: gap + text + gap },
+      }),
+    );
+    expect(buildTimelinePromptIndex("epoch", rows).prompts.map((prompt) => prompt.preview)).toEqual(
+      ["done", "x".repeat(120), "x".repeat(119) + "…"],
+    );
+  });
+
   it("bounds previews without indexing assistant rows", () => {
     const rows: AgentTimelineRow[] = [
       {
