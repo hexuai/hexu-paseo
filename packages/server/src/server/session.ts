@@ -66,6 +66,7 @@ import {
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
 import { ensureDirectory } from "./ensure-directory.js";
 import { SessionDelivery, type OwnedSubscription } from "./session/owned-subscriptions/index.js";
+import { handleSteerQueueRequest } from "./session/steer-queue.js";
 import {
   createAgentQueueBackend,
   toQueuedAgentMessagePayload,
@@ -4382,6 +4383,19 @@ export class Session {
         return this.handleArchivedWorkspaceHeadSyncRequest(msg, source);
       case "heartbeat.live.sync.request":
         return this.handleLiveHeartbeatsSyncRequest(msg, source);
+      case "queue.list.request":
+      case "queue.edit.request":
+      case "queue.delete.request":
+        return handleSteerQueueRequest(msg, {
+          resolveVisibleAgent: (agentId) => this.resolveVisibleAgent(agentId),
+          actor: {
+            accountId: this.getAccessCallerContext?.().accountId,
+            permissions: this.getPermissions(),
+          },
+          delivery: this.agentMessages,
+          flush: (agentId) => this.agentQueue.flush({ agentId }),
+          emit: (message) => this.emit(message),
+        });
       case "agent.queue.withdraw.request":
         return this.handleAgentQueueWithdrawRequest(msg);
       case "agent.queue.promote.request":
