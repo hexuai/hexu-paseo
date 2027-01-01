@@ -665,7 +665,13 @@ export type ImportablePersistedAgentQueryOptions = Omit<ListImportableSessionsOp
   providerFilter?: Set<string>;
 };
 
+export type BeforeImportPublish = (
+  agent: ManagedAgent,
+  history: readonly TimelineEntry[],
+) => Promise<void>;
+
 interface ImportAgentSessionInput {
+  beforePublish?: BeforeImportPublish;
   provider: AgentProvider;
   providerHandleId: string;
   cwd: string;
@@ -675,6 +681,7 @@ interface ImportAgentSessionInput {
 }
 
 interface ProviderImportRegistration {
+  beforePublish?: BeforeImportPublish;
   history: readonly TimelineEntry[];
   assertWorkspaceActive: ImportAgentSessionInput["assertWorkspaceActive"];
 }
@@ -3753,6 +3760,7 @@ export class AgentManager {
         workspaceId: input.workspaceId,
         providerImport: {
           history: importedEntries,
+          beforePublish: input.beforePublish,
           assertWorkspaceActive: input.assertWorkspaceActive,
         },
         sessionMetrics: imported.sessionMetrics,
@@ -8554,6 +8562,11 @@ export class AgentManager {
       // Check after history replay, immediately before the agent becomes visible.
       if (options.providerImport) {
         await options.providerImport.assertWorkspaceActive();
+        if (options.providerImport.beforePublish) {
+          // The runtime and imported timeline exist, but no client can send a turn yet.
+          await options.providerImport.beforePublish(managed, options.providerImport.history);
+          await options.providerImport.assertWorkspaceActive();
+        }
       }
       this.assertAcceptingAgentRegistrations();
       this.runtimeCleanupIdentities.set(session, Object.freeze({ openedAt: Date.now() }));

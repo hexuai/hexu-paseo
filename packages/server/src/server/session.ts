@@ -252,6 +252,8 @@ import {
   listImportableProviderSessions,
   normalizeImportAgentRequest,
 } from "./agent/import-sessions.js";
+import { LiveSessions } from "./live-cli/discovery.js";
+import { handoff } from "./live-cli/handoff.js";
 import { resolvePaseoWorktreesBaseRoot } from "../utils/worktree.js";
 import { listProjectSuggestions, ProjectSuggestionsRequestError } from "./project-suggestions.js";
 import { DaemonStateGuard } from "./daemon-state-guard.js";
@@ -4584,6 +4586,9 @@ export class Session {
         return this.daemonSession.handleHubRelationshipRequest(msg);
       case "diagnostics.request":
         return this.daemonSession.handleDiagnosticsRequest(msg);
+      case "sessions.live.discover.request":
+      case "sessions.live.handoff.request":
+        return this.handleLiveSessions(msg);
       case "resources.snapshot.request":
         return this.daemonSession.handleResourcesSnapshotRequest(msg);
       case "daemon.update.request":
@@ -6810,6 +6815,57 @@ export class Session {
           timestamp: new Date(),
           type: "error",
           content: `Failed to resume agent: ${message}`,
+        },
+      });
+    }
+  }
+
+  private readonly liveSessions = new LiveSessions();
+
+  private async handleLiveSessions(
+    msg: Extract<
+      SessionInboundMessage,
+      {
+        type: "sessions.live.discover.request" | "sessions.live.handoff.request";
+      }
+    >,
+  ): Promise<void> {
+    const { requestId } = msg;
+    const context = { agentManager: this.agentManager, agentStorage: this.agentStorage };
+    try {
+      if (msg.type === "sessions.live.discover.request") {
+        const result = await this.liveSessions.discover(context);
+        this.emit({ type: "sessions.live.discover.response", payload: { requestId, ...result } });
+        return;
+      }
+      const stop = msg.stopExternal ?? true;
+      const result = await handoff(this.liveSessions.take(msg.token), stop, requestId, {
+        ...context,
+        workspaceProvisioning: this.workspaceProvisioning,
+        logger: this.sessionLogger,
+        home: this.paseoHome,
+        signal: this.delivery.requestSignal,
+      });
+      if (result.createdWorkspace)
+        await this.registerWorkspaceForImportedAgent(result.createdWorkspace);
+      const agent = await this.buildAgentPayload(result.snapshot);
+      this.emit({
+        type: "sessions.live.handoff.response",
+        payload: {
+          requestId,
+          agent,
+          externalClosed: stop,
+          ...(!stop ? { warning: "Terminal still open. Concurrent changes may diverge." } : {}),
+        },
+      });
+    } catch (error) {
+      this.emit({
+        type: "rpc_error",
+        payload: {
+          requestId,
+          requestType: msg.type,
+          code: "live_session_failed",
+          error: toWireError(error).message,
         },
       });
     }

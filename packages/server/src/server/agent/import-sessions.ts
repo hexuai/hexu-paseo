@@ -93,7 +93,10 @@ export interface ListImportableProviderSessionsResult {
   providerErrors: Array<{ provider: string; message: string }>;
 }
 
+export class ReplayFlushedHistory extends Error {}
+
 export interface ImportProviderSessionInput {
+  beforePublish?: import("./agent-manager.js").BeforeImportPublish;
   request: NormalizedImportAgentRequest;
   workspaceProvisioning: Pick<WorkspaceProvisioningService, "runInImportWorkspace">;
   agentManager: ImportSessionAgentManager;
@@ -623,7 +626,12 @@ export async function importProviderSession(
         newWorkspace: input.request.newWorkspace,
       },
       (workspace, assertActive) =>
-        importProviderSessionNow(input, cwd, workspace.workspaceId, assertActive),
+        importProviderSessionNow(input, cwd, workspace.workspaceId, assertActive).catch((error) => {
+          if (!(error instanceof ReplayFlushedHistory) || !input.beforePublish) throw error;
+          // The first provisional runtime and timeline have been discarded. Reopen
+          // from disk under the same workspace and handle lock, including the flush.
+          return importProviderSessionNow(input, cwd, workspace.workspaceId, assertActive);
+        }),
       {
         resolveTitle: (imported) =>
           resolveImportedWorkspaceTitle(input.agentStorage, imported.snapshot),
@@ -663,6 +671,8 @@ async function importProviderSessionNow(
     throw new Error(`Provider session is already imported: ${providerHandleId}`);
   }
   const archivedRecord = currentRecords.find((record) => record.archivedAt);
+  if (input.beforePublish && archivedRecord)
+    throw new Error("Already in Hexu. Restore the archived agent instead.");
   if (archivedRecord?.persistence && archivedRecord.archivedAt) {
     if (!createRealpathAwarePathMatcher(cwd)(archivedRecord.cwd)) {
       throw new Error(`Provider session cwd does not match import cwd: ${providerHandleId}`);
@@ -709,6 +719,7 @@ async function importProviderSessionNow(
     workspaceId,
     labels,
     assertWorkspaceActive: assertActive,
+    ...(input.beforePublish ? { beforePublish: input.beforePublish } : {}),
   });
 
   return {

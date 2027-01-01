@@ -590,6 +590,8 @@ export const INBOUND_SCOPE_CHECKERS: {
   delete_agent_request: loc,
   // The report covers the whole host and ends with the daemon log, which names other workspaces.
   "diagnostics.request": "deny_scoped",
+  "sessions.live.discover.request": "deny_scoped",
+  "sessions.live.handoff.request": "deny_scoped",
   "resources.snapshot.request": "deny_scoped",
   dictation_stream_cancel: "unrestricted",
   dictation_stream_chunk: "unrestricted",
@@ -1058,6 +1060,8 @@ const OUTBOUND_FILTERS: {
   "daemon.update.progress": "unrestricted",
   "daemon.update.response": "unrestricted",
   "diagnostics.response": "unrestricted",
+  "sessions.live.discover.response": "unrestricted",
+  "sessions.live.handoff.response": "unrestricted",
   "resources.snapshot.response": "unrestricted",
   dictation_stream_ack: "unrestricted",
   dictation_stream_error: "unrestricted",
