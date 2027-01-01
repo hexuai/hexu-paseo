@@ -805,7 +805,7 @@ describe("AgentStorage", () => {
     const record = {
       ...storedRecord("a"),
       persistence: { provider: "codex", sessionId: "now", nativeHandle: "thread" },
-      previousSessions: [{ provider: "codex", sessionId: "past" }],
+      previousSessions: [{ provider: "codex", sessionId: "past", nativeHandle: "past" }],
     };
     await counted.upsert(record);
     const before = changes();

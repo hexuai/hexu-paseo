@@ -37,7 +37,7 @@ export function providerSessionHandles(persistence: {
 }): Pick<HeldProviderSession, "handle" | "isSessionId">[] {
   const { sessionId, nativeHandle } = persistence;
   const handles = [{ handle: sessionId, isSessionId: true }];
-  if (typeof nativeHandle === "string" && nativeHandle !== "") {
+  if (typeof nativeHandle === "string" && nativeHandle !== "" && nativeHandle !== sessionId) {
     handles.push({ handle: nativeHandle, isSessionId: false });
   }
   return handles;
