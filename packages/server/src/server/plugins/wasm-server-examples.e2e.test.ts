@@ -149,3 +149,65 @@ test.skipIf(!examples)("loads real Rust and C modules through PluginService", as
     await open();
   }
 });
+
+const alias = process.env.HEXU_WASM_ALIAS;
+test.skipIf(!alias)("alias shares versioned settings, releases watches and restarts", async () => {
+  const home = await createTempDir("alias-service-");
+  const changed: string[] = [];
+  const service = createPluginTestServiceForStore({
+    home,
+    store: createPluginTestStore(home),
+    daemonVersion: "0.23.2",
+    settingsDirectory: path.join(home, "plugin-settings"),
+  });
+  onTestFinished(async () => {
+    await service.stopAllPlugins();
+  });
+  await service.start();
+  service.subscribeSettings((id, key) => changed.push(id + "/" + key));
+  const { id } = await service.installDirectory({ path: alias! });
+  const call = async (name: string, input: unknown = {}) =>
+    (await service.invokePluginRpc(id, name, input, owner)).output;
+  const watch = () => service.subscribePluginRpc(id, "alias.watch", {}, owner);
+  const early = watch();
+  early.release();
+  await early.ready;
+  const events: unknown[] = [];
+  const live = watch();
+  await live.ready;
+  live.attach({ event: (event) => events.push(event), closed: () => {} });
+  expect(events).toEqual([{ revision: "missing", aliases: {} }]);
+  const values = { aliases: { gm: "good morning", a: "/gm {args}" } };
+  const write = { revision: "missing", values };
+  const [saved, conflict] = await Promise.all([
+    call("settings.aliases.write", write),
+    call("settings.aliases.write", write),
+  ]);
+  expect(saved).toMatchObject({ status: "saved", values });
+  expect(conflict).toMatchObject({ status: "conflict" });
+  expect(changed).toEqual([id + "/aliases"]);
+  expect(events).toEqual([
+    { revision: "missing", aliases: {} },
+    { revision: expect.any(String), ...values },
+  ]);
+  live.release();
+  await service.reloadPlugin(id);
+  expect(await call("settings.aliases.read")).toEqual({ ...(saved as object), status: "ready" });
+  const args = { ...values, name: "a", args: "all" };
+  expect(await call("alias.expand", args)).toEqual({ kind: "prompt", text: "good morning all" });
+  const timings: number[] = [];
+  if (process.env.HEXU_WASM_BENCH) {
+    for (let i = 0; i < 1020; i++) {
+      const start = performance.now();
+      await call("alias.expand", args);
+      if (i >= 20) timings.push((performance.now() - start) * 1000);
+    }
+    timings.sort((a, b) => a - b);
+    console.log("alias.expand us p50/p95/p99", timings[500], timings[950], timings[990]);
+  }
+  expect(await call("settings.aliases.reset", saved)).toMatchObject({
+    status: "saved",
+    values: { aliases: {} },
+  });
+  expect(events).toHaveLength(2);
+});

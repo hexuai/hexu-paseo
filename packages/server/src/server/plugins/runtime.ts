@@ -1,5 +1,6 @@
 import { readDaemonPluginManifest, type PluginManifest } from "./manifest.js";
 import { WasmServerHost } from "./wasm-server-host.js";
+import { PluginSettingsStore } from "./settings/index.js";
 import type { PluginServerContribution } from "@getpaseo/plugin/server";
 import type { WorkerInstanceRequest } from "../agent/provider-instances/worker.js";
 import { validateWorktreePath } from "../../utils/worktree-path.js";
@@ -1325,6 +1326,25 @@ export class PluginRuntime {
       method,
       caller,
     );
+    if (loaded.wasm?.settings) {
+      const subscriptionId = randomUUID();
+      const subscription = new BufferedPluginSubscription();
+      const listener = loaded.wasm.settings.subscribe(input, (event) => subscription.event(event));
+      loaded.subscriptions.set(subscriptionId, subscription);
+      return {
+        ready: listener.ready.catch((error: unknown) => {
+          this.removeSubscription(loaded, subscriptionId);
+          throw error;
+        }),
+        requiredPermissions,
+        attach: (sink) => subscription.attach(sink),
+        release: () => {
+          listener.release();
+          subscription.released();
+          this.removeSubscription(loaded, subscriptionId);
+        },
+      };
+    }
     const subscriptionId = randomUUID();
     const callScopeId = caller ? this.openCallScope(loaded, caller) : undefined;
     const subscription = new BufferedPluginSubscription(callScopeId);
@@ -2034,6 +2054,12 @@ export class PluginRuntime {
               manifest,
               path.join(this.dependencies.dataDirectory, pluginId),
               (level, text) => this.appendLog(pluginId, level >= 2 ? "stderr" : "stdout", text),
+              this.dependencies.settingsDirectory
+                ? new PluginSettingsStore(
+                    path.join(this.dependencies.settingsDirectory, pluginId),
+                    (id) => this.dependencies.onSettingsChanged?.(pluginId, id),
+                  )
+                : undefined,
             ),
           )
         : undefined;
@@ -2048,7 +2074,9 @@ export class PluginRuntime {
         methodPermissions: new Map(
           Array.from(wasm?.methods.keys() ?? [], (name) => [name, DEFAULT_PLUGIN_RPC_PERMISSIONS]),
         ),
-        subscriptionPermissions: new Map(),
+        subscriptionPermissions: new Map(
+          wasm?.settings ? [[wasm.settings.watch, DEFAULT_PLUGIN_RPC_PERMISSIONS]] : [],
+        ),
         callScopes: new Map(),
         subscriptions: new Map(),
         hooks: wasm?.tools.length ? ["agent.open.before"] : [],
