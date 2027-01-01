@@ -304,8 +304,19 @@ class LinuxBackend implements ObservationBackend {
     // Collapsed scopes are disjoint. A scan can only add watches under its own
     // scope, so this index stays valid for all remaining scopes in the batch.
     let watchedParents: Set<string> | undefined;
-    for (const scope of scopes) {
-      const snapshot = await this.scan(scope, mode);
+    // Probe independent paths together through the shared walk budget, then
+    // reconcile in order. Directory watches still recheck identity on attach.
+    const width = 8;
+    let probes: PromiseSettledResult<DirectoryIdentity | null>[] = [];
+    for (const [index, scope] of scopes.entries()) {
+      if (index % width === 0) {
+        probes = await Promise.allSettled(
+          scopes.slice(index, index + width).map((path) => this.statDirectoryIdentity(path)),
+        );
+      }
+      const probe = probes[index % width];
+      if (probe.status === "rejected") throw probe.reason;
+      const snapshot = probe.value ? await this.scan(scope, mode) : null;
       if (!this.host.isActive()) return;
       if (!snapshot && scopes.length >= 8 && process.platform === "linux") {
         // A rename burst mostly names ordinary files. Avoid walking every
@@ -446,8 +457,7 @@ class LinuxBackend implements ObservationBackend {
   }
 
   private async scan(scope: string, mode: ReconcileMode): Promise<DirectorySnapshot | null> {
-    const scopeIdentity = await this.statDirectoryIdentity(scope);
-    if (!scopeIdentity || !this.host.isActive() || this.host.isIgnored(scope)) {
+    if (!this.host.isActive() || this.host.isIgnored(scope)) {
       return null;
     }
     const directories = new Set<string>([scope]);
