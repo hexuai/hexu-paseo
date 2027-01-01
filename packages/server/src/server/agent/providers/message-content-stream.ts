@@ -51,7 +51,7 @@ export class MessageContentStream {
       if (!this.completedIndexes.has(contentIndex)) {
         this.ensureBlock(contentIndex);
       }
-      return this.flushReadyBlocks();
+      return [];
     }
     if (event.type === "text_end" || event.type === "thinking_end") {
       const existing = this.blocks.get(contentIndex);
@@ -92,11 +92,17 @@ export class MessageContentStream {
   private flushReadyBlocks(): AssistantMessageContentChunk[] {
     const chunks: AssistantMessageContentChunk[] = [];
     while (this.blocks.size > 0) {
-      const contentIndex = Math.min(...this.blocks.keys());
+      let contentIndex = Infinity;
+      for (const index of this.blocks.keys()) {
+        if (index < contentIndex) contentIndex = index;
+      }
       const block = this.blocks.get(contentIndex);
       if (!block) break;
-      chunks.push(...block.chunks.splice(0));
-      if (!block.complete) break;
+      for (const chunk of block.chunks) chunks.push(chunk);
+      if (!block.complete) {
+        block.chunks = [];
+        break;
+      }
       this.blocks.delete(contentIndex);
       this.completedIndexes.add(contentIndex);
     }
