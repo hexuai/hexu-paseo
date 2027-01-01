@@ -42,6 +42,15 @@ function createHarness() {
 }
 
 describe("TerminalOutputCoalescer", () => {
+  test("preserves UTF-8 chunk boundaries and counts when batching output", () => {
+    const { coalescer, flushes, runScheduled } = createHarness();
+    coalescer.markFlushed();
+    coalescer.handle("😀\uD83D");
+    coalescer.handle("\uDE00");
+    runScheduled();
+    expect(flushes).toEqual([{ payload: "😀\uFFFD\uFFFD", chars: 4, bytes: 10 }]);
+  });
+
   test("flushes the first chunk immediately on the leading edge", () => {
     const { coalescer, flushes, scheduled } = createHarness();
 

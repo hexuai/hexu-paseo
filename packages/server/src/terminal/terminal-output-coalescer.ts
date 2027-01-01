@@ -23,9 +23,7 @@ export class TerminalOutputCoalescer {
   private readonly flushDelayMs: number;
   private readonly now: () => number;
   private readonly onFlush: (payload: TerminalOutputCoalescerFlush) => void;
-  private chunks: Buffer[] = [];
-  private bytes = 0;
-  private chars = 0;
+  private chunks: string[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastFlushAt: number | null = null;
 
@@ -41,11 +39,6 @@ export class TerminalOutputCoalescer {
       return;
     }
 
-    const chunk = Buffer.from(data, "utf8");
-    this.chunks.push(chunk);
-    this.bytes += chunk.byteLength;
-    this.chars += data.length;
-
     // Leading edge: if nothing is pending and no flush happened within the last
     // flushDelayMs, flush immediately so interactive echo isn't delayed a full
     // window. Otherwise flush at the end of the current window.
@@ -53,7 +46,7 @@ export class TerminalOutputCoalescer {
       const elapsed =
         this.lastFlushAt === null ? Number.POSITIVE_INFINITY : this.now() - this.lastFlushAt;
       if (elapsed >= this.flushDelayMs) {
-        this.flush();
+        this.emit(data);
         return;
       }
       this.flushTimer = this.timers.setTimeout(
@@ -64,6 +57,10 @@ export class TerminalOutputCoalescer {
         Math.ceil(this.flushDelayMs - elapsed),
       );
     }
+
+    // Preserve per-chunk UTF-8 replacement if a surrogate pair straddles two writes.
+    const last = data.charCodeAt(data.length - 1);
+    this.chunks.push(last >= 0xd800 && last <= 0xdbff ? data.slice(0, -1) + "\uFFFD" : data);
   }
 
   flush(): void {
@@ -73,14 +70,16 @@ export class TerminalOutputCoalescer {
       return;
     }
 
-    const payload =
-      this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.bytes);
-    const bytes = this.bytes;
-    const chars = this.chars;
+    const text = this.chunks.length === 1 ? this.chunks[0] : this.chunks.join("");
     this.clearPending();
+    this.emit(text);
+  }
+
+  private emit(text: string): void {
+    const payload = Buffer.from(text, "utf8");
     this.lastFlushAt = this.now();
 
-    this.onFlush({ payload, bytes, chars });
+    this.onFlush({ payload, bytes: payload.length, chars: text.length });
   }
 
   // Record that a frame was emitted out-of-band on this stream (e.g. a snapshot
@@ -106,7 +105,5 @@ export class TerminalOutputCoalescer {
 
   private clearPending(): void {
     this.chunks = [];
-    this.bytes = 0;
-    this.chars = 0;
   }
 }
