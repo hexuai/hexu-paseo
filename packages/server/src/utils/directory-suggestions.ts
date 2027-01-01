@@ -1028,7 +1028,7 @@ async function* readChildren(directory: string, input: SearchInput): AsyncGenera
     );
     if (!listing) return;
     rawEntries = listing;
-    if (CAN_VALIDATE_DIRECTORY_CACHE_FROM_METADATA) {
+    if (CAN_VALIDATE_DIRECTORY_CACHE_FROM_METADATA && rawEntries.length > 0) {
       directoryListCache.set(directory, {
         modifiedAtMs: directoryInfo.mtimeMs,
         changedAtMs: directoryInfo.ctimeMs,

@@ -18,6 +18,8 @@ import {
 const READ_CHUNK_BYTES = 1024 * 1024;
 // Async iteration between reads uses microtasks, including work inside the consumer.
 const REPLAY_SLICE_MS = 10;
+// JSON permits Unicode escapes in keys. Parse ambiguous records before routing them.
+const UNICODE_ESCAPE = Buffer.from("\\u");
 const IS_SIDECHAIN_KEY = Buffer.from('"isSidechain"');
 
 interface TranscriptEntry extends ClaudeReplayEntry {
@@ -182,7 +184,10 @@ function handleSidechainPieces(
   parentLocations: RecordLocation[],
   locationsByAgentId: Map<string, RecordLocation[]>,
 ): boolean {
-  if (piecesMayHaveSidechainTrue(pieces)) {
+  if (
+    piecesMayHaveSidechainTrue(pieces) ||
+    pieces.some((piece) => piece.includes(UNICODE_ESCAPE) || piece.at(-1) === 0x5c)
+  ) {
     const entry = parseRecordBuffer({ pieces, length });
     recordSidechainEntry(
       entry,
@@ -248,7 +253,7 @@ function handleSingleChunkSidechainLine(
     return { didParse: false, nextKeyIdx };
   }
   const scan = scanRangeForSidechainTrue(buffer, start, end, count, nextKeyIdx);
-  if (scan.mayBeSidechain) {
+  if (scan.mayBeSidechain || buffer.subarray(start, end).includes(UNICODE_ESCAPE)) {
     const entry = parseRecord(buffer.toString("utf8", start, end));
     recordSidechainEntry(
       entry,

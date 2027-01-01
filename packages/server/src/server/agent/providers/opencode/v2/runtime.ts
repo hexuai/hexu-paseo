@@ -376,7 +376,7 @@ export class V2Runtime {
         done(error instanceof Error ? error : new Error(String(error)));
       });
       process.once("exit", (code) => {
-        done(new Error(`OpenCode helper server exited (${code})`));
+        done(new Error(`OpenCode v2 server exited during startup (${code})`));
       });
     });
     const recorded = managedProcesses

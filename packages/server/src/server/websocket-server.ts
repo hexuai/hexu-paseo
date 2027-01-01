@@ -2157,7 +2157,7 @@ export class VoiceAssistantWebSocketServer {
       this.enqueueTurbopaseoOutbound(ws, message);
       return;
     }
-    const serialized = this.serializeOutboundJson(message);
+    const serialized = this.serializeOutboundJson(message, [ws]);
     if (!serialized) return;
     this.sendFrameToClient(ws, serialized.payload, serialized.bytes, () => {
       this.runtimeMetrics.recordOutboundMessage(message, ws.bufferedAmount);
@@ -2829,7 +2829,7 @@ export class VoiceAssistantWebSocketServer {
       }
       return;
     }
-    const serialized = this.serializeOutboundJson(message);
+    const serialized = this.serializeOutboundJson(message, [ws]);
     if (!serialized) {
       throw new Error("Source message delivery unavailable");
     }

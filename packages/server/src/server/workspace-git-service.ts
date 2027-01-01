@@ -746,6 +746,9 @@ export function sameWorkspaceGitRuntimeSnapshot(
   if (a === b) return true;
   return (
     a.cwd === b.cwd &&
+    a.fetchState?.status === b.fetchState?.status &&
+    a.fetchState?.lastFetchedAt === b.fetchState?.lastFetchedAt &&
+    a.fetchState?.lastError === b.fetchState?.lastError &&
     sameWorkspaceGitState(a.git, b.git) &&
     sameWorkspaceForgeState(a.forge, b.forge) &&
     sameForgeWeb(a.forgeWeb, b.forgeWeb)
