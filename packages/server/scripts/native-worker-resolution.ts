@@ -3,7 +3,7 @@ import path from "node:path";
 
 /**
  * Resolves the native `paseo-worker` binary at spawn time so a worker hot-reload picks up a newly
- * activated release under `opt/turbopaseo/current` instead of respawning the old release directory.
+ * activated release under `opt/hexu/current` instead of respawning the old release directory.
  */
 export function resolveNativeWorkerBinary(
   options: {
@@ -29,7 +29,7 @@ export function resolveNativeWorkerBinary(
   const releaseDir = path.dirname(execPath);
   const optDir = path.dirname(releaseDir);
 
-  if (path.basename(optDir) === "turbopaseo") {
+  if (path.basename(optDir) === "hexu") {
     const current = path.join(optDir, "current");
     if (existsSync(current)) {
       let candidate: string | null = null;
