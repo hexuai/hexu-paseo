@@ -516,12 +516,7 @@ export class AgentStorageTable {
   writeIfChanged(record: StoredAgentRecord): boolean {
     const json = encodeAgentRecord(record);
     return this.database.write((sql) => {
-      const stored = sql.get<{ record_json: string }>(
-        "SELECT record_json FROM agents WHERE id = ?",
-        record.id,
-      );
-      if (stored?.record_json === json) return false;
-      upsertAgent(sql, record, json);
+      if (!upsertAgent(sql, record, json)) return false;
       replaceProviderSessions(sql, record);
       return true;
     });
@@ -619,7 +614,9 @@ function upsertAgent(
       "updated_at = excluded.updated_at, last_activity_at = excluded.last_activity_at, " +
       "last_user_message_at = excluded.last_user_message_at, " +
       "archived_at = excluded.archived_at, record_json = excluded.record_json" +
-      (options?.onlyNewer ? " WHERE excluded.updated_at > agents.updated_at" : ""),
+      (options?.onlyNewer
+        ? " WHERE excluded.updated_at > agents.updated_at"
+        : " WHERE excluded.record_json <> agents.record_json"),
     ...columns,
   );
   return changes > 0;
