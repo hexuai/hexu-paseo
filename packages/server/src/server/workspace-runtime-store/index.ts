@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { resolveWorkspacePath } from "../../utils/path.js";
 import type {
   WorkspaceGitRuntimeSnapshot,
   WorkspaceGitService,
@@ -49,23 +49,23 @@ export function createWorkspaceRuntimeStore(): WorkspaceRuntimeStore {
   const staleCwds = new Set<string>();
   return {
     get(cwd) {
-      return snapshots.get(resolve(cwd)) ?? null;
+      return snapshots.get(resolveWorkspacePath(cwd)) ?? null;
     },
     set(snapshot, options) {
-      const normalized = resolve(snapshot.cwd);
+      const normalized = resolveWorkspacePath(snapshot.cwd);
       snapshots.set(normalized, snapshot);
       if (options?.clearStale !== false) {
         staleCwds.delete(normalized);
       }
     },
     markStale(cwd) {
-      staleCwds.add(resolve(cwd));
+      staleCwds.add(resolveWorkspacePath(cwd));
     },
     isStale(cwd) {
-      return staleCwds.has(resolve(cwd));
+      return staleCwds.size > 0 && staleCwds.has(resolveWorkspacePath(cwd));
     },
     remove(cwd) {
-      const normalized = resolve(cwd);
+      const normalized = resolveWorkspacePath(cwd);
       snapshots.delete(normalized);
       staleCwds.delete(normalized);
     },
