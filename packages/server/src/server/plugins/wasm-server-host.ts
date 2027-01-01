@@ -209,14 +209,15 @@ export class WasmServerHost {
   async call(name: string, input: unknown, signal?: AbortSignal) {
     if (!this.methods.has(name)) throw new Error("Unknown WASM method");
     if (this.stopped || this.queued >= 32) throw new Error("WASM plugin stopped or busy");
-    const request = JSON.stringify({ method: name, input: input ?? {} });
+    const handler = this.settings?.handlers.get(name);
+    // Host settings validate the map itself, without a guest RPC envelope.
+    const request = handler ? "" : JSON.stringify({ method: name, input: input ?? {} });
     if (Buffer.byteLength(request) > 512 * 1024) throw new Error("WASM request too large");
     this.validators.get(name)?.parse(input ?? {});
     this.queued++;
     const task = this.tail.then(async () => {
       if (this.stopped) throw new Error("WASM plugin stopped");
       signal?.throwIfAborted();
-      const handler = this.settings?.handlers.get(name);
       if (handler) return handler(input ?? {});
       const reply = await this.exchange(request, signal);
       const result = parseReply(reply);

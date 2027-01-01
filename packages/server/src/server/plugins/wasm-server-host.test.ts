@@ -220,6 +220,21 @@ test("loads and writes a 60 KiB settings map and passes it to a guest", async ()
   expect(write).toMatchObject({ status: "saved" });
   expect(await host!.call("settings.aliases.read", {})).toMatchObject({ values: { aliases } });
   expect(await host!.call("read", { aliases })).toEqual({ value: 42 });
+
+  const revision = (write as { revision: string }).revision;
+  const limit = 512 * 1024;
+  const full = "x".repeat(limit - Buffer.byteLength('{"a":""}'));
+  for (const invalid of [
+    { a: full + "x" },
+    Object.fromEntries(Array.from({ length: 257 }, (_, i) => ["a" + i, "x"])),
+  ]) {
+    expect(
+      await host!.call("settings.aliases.write", { revision, values: { aliases: invalid } }),
+    ).toMatchObject({ status: "invalid", error: expect.stringContaining("512 KiB") });
+  }
+  expect(
+    await host!.call("settings.aliases.write", { revision, values: { aliases: { a: full } } }),
+  ).toMatchObject({ status: "saved" });
 });
 
 test("rejects malformed and oversized files", async () => {
