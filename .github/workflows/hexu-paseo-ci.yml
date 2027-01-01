@@ -69,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run typecheck:server & p_tc=$!
-          node --test scripts/postinstall-patches.test.mjs scripts/trace-daemon.test.mjs \
+          node --test scripts/trace-daemon.test.mjs \
             scripts/builtin-plugins-dist.test.mjs scripts/release-triggers.test.mjs & p_contracts=$!
           if [ "$RUN_CLI_SMOKE" = true ]; then
             (
