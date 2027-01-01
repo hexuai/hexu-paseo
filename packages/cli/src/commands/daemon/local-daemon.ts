@@ -125,6 +125,22 @@ export function resolveCliExecutablePath(options?: {
   return existsSync(cliEntrypoint) ? cliEntrypoint : null;
 }
 
+export function resolveNativeDaemonBinary(
+  execDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const ext = platform === "win32" ? ".exe" : "";
+  const preferred = path.join(execDir, `hexu-paseo-daemon${ext}`);
+  if (existsSync(preferred)) {
+    return preferred;
+  }
+  const legacy = path.join(execDir, `paseo-daemon${ext}`);
+  if (existsSync(legacy)) {
+    return legacy;
+  }
+  return preferred;
+}
+
 export async function launchLocalDaemon(options: {
   home: string;
   timeoutMs?: number;
