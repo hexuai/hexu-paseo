@@ -4152,14 +4152,14 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   }
 
   private resolveRepoFetchPlan(repoTarget: RepoGitTarget): RemoteFetchPlan | null {
-    const checkouts = Array.from(repoTarget.workspaceKeys, (key) => {
+    const checkouts: Extract<CheckoutSnapshotFacts, { isGit: true }>[] = [];
+    for (const key of repoTarget.workspaceKeys) {
       const target = this.workspaceTargets.get(key);
-      return target && this.isActiveObservedWorkspaceTarget(target) ? target.latestFacts : null;
-    });
-    return planRemoteFetch(
-      checkouts.flatMap((facts) => (facts?.isGit ? [facts] : [])),
-      repoTarget.sharedConfig,
-    );
+      if (target?.latestFacts?.isGit && this.isActiveObservedWorkspaceTarget(target)) {
+        checkouts.push(target.latestFacts);
+      }
+    }
+    return planRemoteFetch(checkouts, repoTarget.sharedConfig);
   }
 
   private async startRepoMetadataObservation(

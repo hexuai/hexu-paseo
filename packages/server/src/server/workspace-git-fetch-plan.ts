@@ -20,17 +20,18 @@ export function planRemoteFetch(
   checkouts: readonly { fetchRemotes: readonly string[]; remoteUrl: string | null }[],
   config: GitConfigSections | null,
 ): RemoteFetchPlan | null {
-  const originUrl = checkouts.find((checkout) => checkout.remoteUrl !== null)?.remoteUrl ?? null;
-  let remotes = [...new Set(checkouts.flatMap((checkout) => checkout.fetchRemotes))].sort();
-  if (remotes.length === 0 && originUrl !== null) {
-    remotes = ["origin"];
+  let originUrl: string | null = null;
+  const names = new Set<string>();
+  for (const checkout of checkouts) {
+    originUrl ??= checkout.remoteUrl;
+    for (const remote of checkout.fetchRemotes) names.add(remote);
   }
-  if (remotes.length === 0) {
-    return null;
-  }
+  if (names.size === 0 && originUrl !== null) names.add("origin");
+  if (names.size === 0) return null;
+  const remotes = [...names].sort();
   const remoteBlocks = config?.nonBranchBlocks.filter(
     (block) =>
-      block.section === "remote" && block.subsection !== null && remotes.includes(block.subsection),
+      block.section === "remote" && block.subsection !== null && names.has(block.subsection),
   );
   return { remotes, originUrl, remoteConfig: JSON.stringify(remoteBlocks ?? []) };
 }
