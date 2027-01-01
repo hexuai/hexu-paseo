@@ -24,6 +24,8 @@ import {
   ROWS_BEFORE_SQL,
   ROWS_BEFORE_UNBOUNDED_SQL,
   SqliteTimelineBackend,
+  TEXT_EXACT_SQL,
+  TEXT_FILTERED_SQL,
   timelineSchema,
 } from "./internal/sqlite-backend.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
@@ -1272,6 +1274,63 @@ describe("timeline write byte bounds", () => {
       text: "hello …[truncated] world",
     });
     database.close();
+  });
+
+  it("hydrates only requested text keys in a retired range and keeps chunk order", () => {
+    const raw = openTestTimelineDatabase();
+    const readTextSeqs: number[] = [];
+    const counting = new CountingDatabase(raw, (query, _params, rows) => {
+      if (query.includes("FROM timeline_text")) {
+        for (const row of rows as { seq_start?: number }[]) {
+          if (row.seq_start !== undefined) readTextSeqs.push(row.seq_start);
+        }
+      }
+    });
+    const backend = new SqliteTimelineBackend(counting);
+    backend.create(scope, { epoch: "e-retired-text" });
+    backend.append(scope, [
+      entry({ type: "assistant_message", text: "first", messageId: "first" }),
+    ]);
+    backend.append(scope, [entry({ type: "reasoning", text: "retired" })]);
+    backend.retire(scope, { retireFromSeq: 2, selectChildren: () => [] });
+    backend.append(scope, [entry({ type: "assistant_message", text: "last", messageId: "last" })]);
+    const sequence = backend.rowsBefore(scope, { limit: 1 })[0]!.seqStart;
+    raw.write((sql) => {
+      sql.run(
+        "INSERT INTO timeline_text (scope_id, seq_start, seq, text_json) VALUES (1, ?, ?, ?)",
+        sequence,
+        sequence + 1,
+        JSON.stringify(" chunk"),
+      );
+    });
+    readTextSeqs.length = 0;
+
+    const page = backend.rowsBefore(scope, { limit: 2 });
+    expect(page.map((row) => row.item)).toEqual([
+      { type: "assistant_message", text: "last chunk", messageId: "last" },
+      { type: "assistant_message", text: "first", messageId: "first" },
+    ]);
+    expect(readTextSeqs).toEqual([1, sequence, sequence]);
+
+    readTextSeqs.length = 0;
+    expect(backend.readRows(scope)).toEqual([...page].reverse());
+    expect(readTextSeqs).toEqual([1, sequence, sequence]);
+
+    const keys = JSON.stringify([sequence, 1, sequence]);
+    for (const [statement, bindings] of [
+      [TEXT_EXACT_SQL, [1, keys]],
+      [TEXT_FILTERED_SQL, [1, 1, sequence, keys]],
+    ] as const) {
+      const plan = raw.read((sql) =>
+        sql.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${statement}`, ...bindings),
+      );
+      const detail = plan.map((row) => row.detail).join("\n");
+      expect(detail).toContain("SEARCH timeline_text USING PRIMARY KEY");
+      expect(detail).not.toContain("TEMP B-TREE FOR ORDER BY");
+      const chunks = raw.read((sql) => sql.all<{ seq_start: number }>(statement, ...bindings));
+      expect(chunks.map((row) => row.seq_start)).toEqual([1, sequence, sequence]);
+    }
+    raw.close();
   });
 
   it("uses the timeline_rows_active index and reads bounded slices for rowsBefore and rowsAfter", async () => {
