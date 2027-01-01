@@ -6,11 +6,11 @@ Run from the root of a `hexu-paseo` checkout with Git, Bash, Node 22.16 or newer
 ./scripts/hexu/interop/run.sh
 ```
 
-The runner builds the Node daemon from the current checkout and the stock upstream web export and client from `getpaseo/paseo` at `v0.23.2`. The first run installs locked dependencies and Playwright Chromium. On Linux CI, install the Chromium system packages before running, or set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to a CI-provided Chromium. The suite returns a failing exit status if a check fails.
+The runner builds the Node daemon from the current checkout and the stock upstream web export and client from `getpaseo/paseo` at `v0.23.3`. The first run installs locked dependencies and Playwright Chromium. On Linux CI, install the Chromium system packages before running, or set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to a CI-provided Chromium. The suite returns a failing exit status if a check fails.
 
 | Environment variable             | Purpose                                                                                                                      |
 | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `UPSTREAM_PASEO_REF`             | Test an upstream tag, branch, or full commit SHA. The default tag resolves to `c5fe6c9d1b3555a069217630cb24a47bd1f29877`.    |
+| `UPSTREAM_PASEO_REF`             | Test an upstream tag, branch, or full commit SHA. The default tag resolves to `1fa35614e14b05f0b959873708618f52c7325dbe`.    |
 | `UPSTREAM_PASEO_CACHE`           | Override the external cache of upstream source and builds. Defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/hexu-paseo/interop`. |
 | `PLAYWRIGHT_CHROMIUM_EXECUTABLE` | Use an existing Chromium executable. Without this override, the runner installs the Playwright-pinned browser.               |
 | `HEXU_SERVER_BINARY`             | Also run both layers against a locally built, packaged `hexu-server` executable.                                             |

@@ -27,7 +27,7 @@ async function start() {
   const service = createPluginTestServiceForStore({
     home,
     store: createPluginTestStore(home),
-    daemonVersion: "0.23.2",
+    daemonVersion: "0.23.3",
   });
   onTestFinished(async () => {
     await service.stopAllPlugins();

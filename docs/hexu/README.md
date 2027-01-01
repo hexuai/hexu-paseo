@@ -1,6 +1,6 @@
 # hexu-paseo documentation
 
-`hexu-paseo` is the first backend for [hexu](https://github.com/maci0/hexu). Branch `0.23.2-tp` follows upstream [Paseo](https://github.com/getpaseo/paseo) `v0.23.2` and supplies agent orchestration, terminal sessions, voice, plugins, and the client protocol.
+`hexu-paseo` is the first backend for [hexu](https://github.com/maci0/hexu). Branch `0.23.3-hexu` follows upstream [Paseo](https://github.com/getpaseo/paseo) `v0.23.3` and supplies agent orchestration, terminal sessions, voice, plugins, and the client protocol.
 
 In Hexu 1.0, the `hexu-server` gateway runs the bundled `hexu-paseo-daemon` as a sibling process. Non-daemon subcommands use the bundled `hexu-paseo` CLI. The gateway bundle uses its own release tag, `hexu-server-v1.0.0`. See the [backend architecture](architecture.md) for the process and protocol boundaries.
 
@@ -34,7 +34,7 @@ See [development.md](development.md) for dev daemon startup, lint/format checks,
 | --- | --- |
 | [architecture.md](architecture.md) | Gateway connection, bundled helper names, Paseo interoperability, and fork capabilities |
 | [development.md](development.md) | Local build, test, lint, upstream sync discipline, and standalone CI/release pipelines |
-| [roadmap.md](roadmap.md) | Current `0.23.2-tp` baseline, active backend tracks, and non-goals |
+| [roadmap.md](roadmap.md) | Current `0.23.3-hexu` baseline, active backend tracks, and non-goals |
 | [AGENTS.md](AGENTS.md) | Repository rules, documentation standards, and release notes and changelog standards |
 
 ## Directory ownership

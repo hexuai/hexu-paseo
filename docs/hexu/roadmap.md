@@ -4,9 +4,9 @@ Engineering tracks for `maci0/hexu-paseo` as one supported backend for [hexu](ht
 
 Back to [docs/hexu/README.md](README.md).
 
-## Current baseline (`0.23.2-tp`)
+## Current baseline (`0.23.3-hexu`)
 
-- Tracks upstream [Paseo](https://github.com/getpaseo/paseo) `v0.23.2` with standalone CI ([hexu-paseo-ci.yml](../../.github/workflows/hexu-paseo-ci.yml)) and release automation ([hexu-paseo-release.yml](../../.github/workflows/hexu-paseo-release.yml)).
+- Tracks upstream [Paseo](https://github.com/getpaseo/paseo) `v0.23.3` with standalone CI ([hexu-paseo-ci.yml](../../.github/workflows/hexu-paseo-ci.yml)) and release automation ([hexu-paseo-release.yml](../../.github/workflows/hexu-paseo-release.yml)).
 - Ships server-scoped JavaScript packages (`hexu-paseo-js-<version>.tar.gz`) and feeds native Porffor compilation via `HEXU_PASEO_DIR`.
 - Provides hexu fork capabilities (workspace boards, `detach_agent` MCP tool, eager agent tools, live dictation, graceful handover, terminal byte-offset resume, reverse port forwarding, and atomicity hardening) listed in [architecture.md](architecture.md).
 

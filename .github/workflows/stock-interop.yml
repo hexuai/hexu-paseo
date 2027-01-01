@@ -1,8 +1,10 @@
 name: Stock Paseo interoperability
 
 on:
+  push:
+    branches: ['0.23.3-hexu']
   pull_request:
-    branches: ['0.23.2-tp']
+    branches: ['0.23.3-hexu']
     paths:
       - .github/workflows/stock-interop.yml
       - package-lock.json

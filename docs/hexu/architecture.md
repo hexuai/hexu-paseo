@@ -1,6 +1,6 @@
 # hexu-paseo architecture
 
-`hexu-paseo` is the first backend for [hexu](https://github.com/maci0/hexu). It follows upstream [Paseo](https://github.com/getpaseo/paseo) `v0.23.2` on branch `0.23.2-tp` and owns the daemon runtime, protocol schemas, provider adapters, MCP server, terminal workers, and relay client.
+`hexu-paseo` is the first backend for [hexu](https://github.com/maci0/hexu). It follows upstream [Paseo](https://github.com/getpaseo/paseo) `v0.23.3` on branch `0.23.3-hexu` and owns the daemon runtime, protocol schemas, provider adapters, MCP server, terminal workers, and relay client.
 
 Back to [docs/hexu/README.md](README.md).
 
@@ -35,7 +35,7 @@ hexu uses hexu names for hexu-owned executables and paths, while keeping upstrea
 | Data directory | `~/.hexu/paseo` (links to upstream home) | `~/.paseo`, `PASEO_HOME`, `PASEO_LISTEN` |
 | Wire protocol | Feature-gated extensions and TP3 binary transport | Upstream JSON WebSocket protocol, `server_info.features.*`, `COMPAT(name)` shims |
 
-## Capabilities on `0.23.2-tp` over upstream `0.23.2`
+## Capabilities on `0.23.3-hexu` over upstream `0.23.3`
 
 Fork additions stay localized to server, protocol, plugin, and skill seams so upstream merges stay clean:
 
