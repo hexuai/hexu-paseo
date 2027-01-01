@@ -1,12 +1,14 @@
 # hexu-paseo documentation
 
-`maci0/hexu-paseo` (branch `0.23.2-tp`) is the Paseo backend (`hexu-paseo`) for [hexu](https://github.com/maci0/hexu). hexu is the primary platform (`hexu`, `hexu-ui`, `hexu-server`, `hexu-installer`, `hexu-cloud`), and `hexu-paseo` is one supported backend built on upstream [Paseo](https://github.com/getpaseo/paseo) `v0.23.2`.
+`hexu-paseo` is the first backend for [hexu](https://github.com/maci0/hexu). Branch `0.23.2-tp` follows upstream [Paseo](https://github.com/getpaseo/paseo) `v0.23.2` and supplies agent orchestration, terminal sessions, voice, plugins, and the client protocol.
 
-All hexu-owned documentation in this repository lives under `docs/hexu/`. Upstream `README.md`, `CLAUDE.md`, `public-docs/`, and `docs/*.md` remain unmodified so daily syncs from `getpaseo/paseo` stay conflict-free.
+In Hexu 1.0, the `hexu-server` gateway runs the bundled `hexu-paseo-daemon` as a sibling process. Non-daemon subcommands use the bundled `hexu-paseo` CLI. The gateway bundle uses its own release tag, `hexu-server-v1.0.0`. See the [backend architecture](architecture.md) for the process and protocol boundaries.
+
+All hexu-owned documentation in this repository lives under `docs/hexu/` to keep upstream syncs conflict-free.
 
 ## Quickstart
 
-Requires Node.js 22+ and `npm`. Never stop or restart a running port `6767` daemon; local development uses `.dev/paseo-home` on `127.0.0.1:6768`.
+Requires Node.js 22.16 or newer and `npm`. Local development uses `.dev/paseo-home` on `127.0.0.1:6768`. Never stop or restart a running service on port `6767`.
 
 ```sh
 # install the server-stack workspaces
@@ -30,7 +32,7 @@ See [development.md](development.md) for dev daemon startup, lint/format checks,
 
 | Document | Scope |
 | --- | --- |
-| [architecture.md](architecture.md) | Role of `hexu-paseo` in hexu, approved naming vs Paseo interop boundaries, and fork capabilities over `0.23.2` |
+| [architecture.md](architecture.md) | Gateway connection, bundled helper names, Paseo interoperability, and fork capabilities |
 | [development.md](development.md) | Local build, test, lint, upstream sync discipline, and standalone CI/release pipelines |
 | [roadmap.md](roadmap.md) | Current `0.23.2-tp` baseline, active backend tracks, and non-goals |
 | [AGENTS.md](AGENTS.md) | Repository rules, documentation standards, and release notes and changelog standards |
@@ -41,7 +43,7 @@ See [development.md](development.md) for dev daemon startup, lint/format checks,
 | --- | --- | --- |
 | [docs/hexu/](README.md) | hexu-owned | All hexu backend docs live here to avoid upstream merge conflicts |
 | [.github/workflows/hexu-paseo-ci.yml](../../.github/workflows/hexu-paseo-ci.yml) | hexu-owned | Standalone CI for the server/CLI stack |
-| [.github/workflows/hexu-paseo-release.yml](../../.github/workflows/hexu-paseo-release.yml) | hexu-owned | `hexu-paseo-v*` JS package and native Porffor release workflow |
+| [.github/workflows/hexu-paseo-release.yml](../../.github/workflows/hexu-paseo-release.yml) | hexu-owned | Standalone backend releases tagged `hexu-paseo-v*` |
 | [packages/server/](../../packages/server/) | Upstream + fork delta | Daemon, WebSocket API, MCP server, providers, terminals, voice |
 | [packages/protocol/](../../packages/protocol/) | Upstream + fork delta | Wire schemas and feature flags (see [../protocol-compatibility.md](../protocol-compatibility.md)) |
 | [packages/client/](../../packages/client/) | Upstream + fork delta | TypeScript daemon client SDK (`@getpaseo/client`) |
