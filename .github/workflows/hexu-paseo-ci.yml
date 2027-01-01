@@ -1,0 +1,89 @@
+name: hexu-paseo CI
+
+on:
+  push:
+    branches:
+      - '0.23.2-tp'
+      - main
+  pull_request:
+    branches:
+      - '0.23.2-tp'
+      - main
+  workflow_dispatch:
+    inputs:
+      run_cli_smoke:
+        description: Run the Node CLI smoke check after building
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hexu-paseo-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+  NPM_CONFIG_AUDIT: 'false'
+  NPM_CONFIG_FUND: 'false'
+
+jobs:
+  build-and-typecheck:
+    name: Build, typecheck, and CLI smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+      - name: Build server, client, protocol, and CLI
+        run: npm run build:server
+      - name: Typecheck server stack
+        run: npm run typecheck:server
+      - name: Verify postinstall and release trigger contracts
+        run: |
+          node --test scripts/postinstall-patches.test.mjs scripts/trace-daemon.test.mjs \
+            scripts/builtin-plugins-dist.test.mjs scripts/release-triggers.test.mjs
+      - name: Node CLI smoke check
+        if: github.event_name != 'workflow_dispatch' || inputs.run_cli_smoke
+        run: |
+          node packages/cli/bin/paseo --help | grep -q '^Usage: paseo '
+          expected=$(node -p 'require("./packages/cli/package.json").version')
+          actual=$(node packages/cli/bin/paseo --version)
+          test "$actual" = "$expected"
+
+  unit-tests:
+    name: Workspace unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+      - name: Build server stack
+        run: npm run build:server
+      - name: Run protocol, relay, highlight, client, and plugin tests
+        run: |
+          npm run test --workspace=@getpaseo/protocol
+          npm run test --workspace=@getpaseo/relay
+          npm run test --workspace=@getpaseo/highlight
+          npm run test --workspace=@getpaseo/client
+          npm run test --workspace=@getpaseo/plugin
+          npm run test --workspace=@getpaseo/builtin-plugins
+      - name: Run CLI unit tests
+        run: npm run test:unit --workspace=@getpaseo/cli
+      - name: Run server unit tests
+        run: npm run test:unit --workspace=@getpaseo/server
