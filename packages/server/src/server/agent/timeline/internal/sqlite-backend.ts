@@ -255,9 +255,8 @@ const SHAPE_COLUMNS = "seq_start, turn_id, turn_trigger, item_type";
 const ACTIVE = "scope_id = ? AND retired_by IS NULL";
 
 export const ROWS_BEFORE_UNBOUNDED_SQL =
-  "SELECT seq_start, item_type, row FROM timeline_rows WHERE rowid IN (" +
-  `SELECT rowid FROM timeline_rows WHERE ${ACTIVE} ORDER BY seq_start DESC LIMIT ?` +
-  ") ORDER BY rowid ASC";
+  `SELECT seq_start, item_type, row FROM timeline_rows WHERE ${ACTIVE} ` +
+  "ORDER BY seq_start DESC LIMIT ?";
 export const ROWS_BEFORE_SQL =
   "SELECT seq_start, item_type, row FROM timeline_rows WHERE rowid IN (" +
   `SELECT rowid FROM timeline_rows WHERE ${ACTIVE} AND seq_start < ? ORDER BY seq_start DESC LIMIT ?` +
@@ -924,10 +923,11 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       const { id } = requireScope(sql, scope);
       const limit = Math.max(0, Math.floor(options.limit));
       if (limit === 0) return [];
-      const records =
-        options.beforeSeq === undefined
-          ? sql.all<RowRecord>(ROWS_BEFORE_UNBOUNDED_SQL, id, limit)
-          : sql.all<RowRecord>(ROWS_BEFORE_SQL, id, options.beforeSeq, limit);
+      if (options.beforeSeq === undefined) {
+        const records = sql.all<RowRecord>(ROWS_BEFORE_UNBOUNDED_SQL, id, limit);
+        return withTexts(sql, id, records.map(parseRow));
+      }
+      const records = sql.all<RowRecord>(ROWS_BEFORE_SQL, id, options.beforeSeq, limit);
       let monotonic = true;
       for (let i = 1; i < records.length; i += 1) {
         if (records[i]!.seq_start < records[i - 1]!.seq_start) {
