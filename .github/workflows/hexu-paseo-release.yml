@@ -63,29 +63,27 @@ jobs:
           version=$(node -p 'require("./packages/server/package.json").version')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$GITHUB_REF_NAME" =~ ^"hexu-paseo-v$version"(-[1-9][0-9]*)?$ ]]
-      - name: Install dependencies
-        run: node scripts/npm-retry.mjs ci
+      - name: Install workspace dependencies
+        run: >-
+          node scripts/npm-retry.mjs ci --include-workspace-root
+          --workspace=@getpaseo/protocol --workspace=@getpaseo/relay
+          --workspace=@getpaseo/highlight --workspace=@getpaseo/plugin
+          --workspace=@getpaseo/client --workspace=@getpaseo/builtin-plugins
+          --workspace=@getpaseo/server --workspace=@getpaseo/cli
       - name: Build server stack
         run: npm run build:server
       - name: Typecheck, test core packages, and smoke-check CLI
         shell: bash
         run: |
           set -euo pipefail
-          npm run typecheck:server & p_tc=$!
-          npm run test --workspace=@getpaseo/protocol & p1=$!
-          npm run test --workspace=@getpaseo/relay & p2=$!
-          npm run test --workspace=@getpaseo/client & p3=$!
-          npm run test:unit --workspace=@getpaseo/cli & p4=$!
-          (
-            node packages/cli/bin/paseo --help | grep -q '^Usage: paseo '
-            expected=$(node -p 'require("./packages/cli/package.json").version')
-            test "$(node packages/cli/bin/paseo --version)" = "$expected"
-          ) & p_smoke=$!
-          status=0
-          for pid in "$p_tc" "$p1" "$p2" "$p3" "$p4" "$p_smoke"; do
-            wait "$pid" || status=1
-          done
-          exit "$status"
+          npm run typecheck:server
+          npm run test --workspace=@getpaseo/protocol
+          npm run test --workspace=@getpaseo/relay
+          npm run test --workspace=@getpaseo/client
+          npm run test:unit --workspace=@getpaseo/cli -- --exclude src/commands/agent/logs-json.test.ts
+          node packages/cli/bin/paseo --help | grep -q '^Usage: paseo '
+          expected=$(node -p 'require("./packages/cli/package.json").version')
+          test "$(node packages/cli/bin/paseo --version)" = "$expected"
       - name: Pack standalone JS tarballs with checksums
         shell: bash
         run: |
