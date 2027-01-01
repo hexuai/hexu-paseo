@@ -432,21 +432,17 @@ export function sliceStreamedTextChunk(input: {
   usedContentBytes: number;
   budgetContentBytes: number;
 }): { text: string; truncated: boolean; marker: string; contentBytes: number } {
-  const chunkBytes = jsonStringContentBytes(input.chunk);
   const limitWithoutMarker = Math.max(
     0,
     input.budgetContentBytes - STREAMED_TEXT_MARKER_CONTENT_BYTES,
   );
-  if (input.usedContentBytes + chunkBytes <= limitWithoutMarker) {
-    return { text: input.chunk, truncated: false, marker: "", contentBytes: chunkBytes };
-  }
-  const remaining = Math.max(0, limitWithoutMarker - input.usedContentBytes);
-  const prefix =
-    remaining > 0 ? retainTextPrefixByJsonBytes(input.chunk, remaining) : { text: "", bytes: 0 };
+  const remaining = limitWithoutMarker - input.usedContentBytes;
+  const prefix = retainTextPrefixByJsonBytes(input.chunk, remaining);
+  const truncated = remaining < 0 || prefix.text.length < input.chunk.length;
   return {
     text: prefix.text,
-    truncated: true,
-    marker: STREAMED_TEXT_TRUNCATED_MARKER,
+    truncated,
+    marker: truncated ? STREAMED_TEXT_TRUNCATED_MARKER : "",
     contentBytes: prefix.bytes,
   };
 }
