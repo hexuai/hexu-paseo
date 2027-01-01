@@ -1,3 +1,4 @@
+import { folderKey, markMissingFolders } from "./session-review.js";
 import type { z } from "zod";
 import type { Logger } from "pino";
 import type { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
@@ -555,10 +556,14 @@ export async function listImportableProviderSessions(
   );
   const importedHandles = importedSessions.handles;
   const query = normalizeImportSessionQuery(request.query);
-  const listingLimit = query ? IMPORT_SESSION_SEARCH_SCAN_LIMIT : limit + importedSessions.count;
+  // A request beyond the legacy window opts into diagnostic rows. Never
+  // enumerate unscoped folders or report inaccessible paths to scoped clients.
+  const review = limit > 200 && providerFilter?.size === 1 && !input.allowsCwd && !request.cwd;
+  const listingLimit = review ? limit : query ? IMPORT_SESSION_SEARCH_SCAN_LIMIT : limit + importedSessions.count;
 
   const listing = await agentManager.listImportableSessions({
     limit: listingLimit,
+    ...(review ? { review: true } : {}),
     ...(query ? { query } : {}),
     ...(query ? { scanLimit: IMPORT_SESSION_SEARCH_SCAN_LIMIT } : {}),
     providerFilter,
@@ -567,20 +572,28 @@ export async function listImportableProviderSessions(
   const matchesRequestCwd = request.cwd ? createRealpathAwarePathMatcher(request.cwd) : null;
   // Alias-aware import keys need the agent manager, so filter before top-K selection.
   let filteredAlreadyImportedCount = 0;
+  const seen = new Set<string>();
   const candidates = listing.sessions.filter((session) => {
     if (input.allowsCwd && !input.allowsCwd(session.cwd)) return false;
     if (isMetadataGenerationSession(session)) return false;
+    if (review && session.skipped) return true;
+    if (!session.providerHandleId || !Number.isFinite(session.lastActivityAt.getTime())) return false;
+    const key = toProviderSessionHandleKey(
+      sessionStoreId(agentManager, session.provider),
+      session.providerHandleId,
+    );
+    if (review && seen.has(key)) return false;
+    if (review) seen.add(key);
     if (
       importedHandles.size > 0 &&
-      importedHandles.has(
-        toProviderSessionHandleKey(
-          sessionStoreId(agentManager, session.provider),
-          session.providerHandleId,
-        ),
-      ) &&
+      importedHandles.has(key) &&
       (!matchesRequestCwd || matchesRequestCwd(session.cwd)) &&
       (sinceTimestamp === null || session.lastActivityAt.getTime() >= sinceTimestamp)
     ) {
+      if (review && importedSessions.visible.has(key)) {
+        session.alreadyImported = true;
+        return true;
+      }
       filteredAlreadyImportedCount += 1;
       return false;
     }
@@ -592,6 +605,7 @@ export async function listImportableProviderSessions(
     matchesRequestCwd,
   });
 
+  if (review) await markMissingFolders(selectedSessions);
   const entries = selectedSessions.map((descriptor) =>
     toRecentProviderSessionDescriptorPayload(descriptor, {
       providerLabel: providerSnapshotManager.getProviderLabel(descriptor.provider),
@@ -808,7 +822,8 @@ async function collectImportedProviderSessions(
   agentManager: SessionStores & Pick<AgentManager, "listAgents">,
   agentStorage: Pick<AgentStorage, "readImportHoldings">,
   providerFilter: Set<string> | undefined,
-): Promise<{ handles: Set<string>; count: number }> {
+): Promise<{ handles: Set<string>; visible: Set<string>; count: number }> {
+  const visible = new Set<string>();
   const stores =
     providerFilter &&
     new Set(Array.from(providerFilter, (provider) => sessionStoreId(agentManager, provider)));
@@ -820,11 +835,12 @@ async function collectImportedProviderSessions(
   const liveAgents = agentManager.listAgents();
   const stored = await agentStorage.readImportHoldings(liveAgents.map((agent) => agent.id));
 
-  const collect = (provider: string, handle: string, isSessionId: boolean) => {
+  const collect = (provider: string, handle: string, isSessionId: boolean, show = false) => {
     const store = sessionStoreId(agentManager, provider);
     if (stores && !stores.has(store)) return;
     const key = toProviderSessionHandleKey(store, handle);
     handles.add(key);
+    if (show) visible.add(key);
     if (isSessionId) sessions.add(key);
   };
 
@@ -832,19 +848,22 @@ async function collectImportedProviderSessions(
     if (stored.restorableAgentIds.has(id) && !background && !internal) continue;
     if (!persistence) continue;
     for (const { handle, isSessionId } of providerSessionHandles(persistence)) {
-      collect(provider, handle, isSessionId);
+      collect(provider, handle, isSessionId, !background && !internal);
     }
   }
 
-  for (const { provider, handle, isSessionId } of stored.sessions) {
-    collect(provider, handle, isSessionId);
+  for (const { provider, handle, isSessionId, visible } of stored.sessions) {
+    collect(provider, handle, isSessionId, visible);
   }
 
-  return { handles, count: sessions.size };
+  return { handles, visible, count: sessions.size };
 }
 
 function toProviderSessionHandleKey(provider: string, providerHandleId: string): string {
-  return `${provider}\0${providerHandleId}`;
+  const handle = /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(providerHandleId)
+    ? folderKey(providerHandleId)
+    : providerHandleId;
+  return `${provider}\0${handle}`;
 }
 
 export function isMetadataGenerationSession(input: { firstPromptPreview: string | null }): boolean {

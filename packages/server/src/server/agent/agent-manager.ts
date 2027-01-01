@@ -2654,6 +2654,7 @@ export class AgentManager {
           const sessions = await withTimeout(
             client.listImportableSessions!({
               signal: cancellation.signal,
+              ...(options?.review ? { review: true } : {}),
               limit: options?.limit,
               query: options?.query,
               scanLimit: options?.scanLimit,
@@ -2664,7 +2665,13 @@ export class AgentManager {
           );
           return {
             sessions: sessions
-              .filter((session) => matchesImportableSessionQuery(session, options?.query))
+              .filter((session) =>
+                session && typeof session.cwd === "string" &&
+                typeof session.providerHandleId === "string" &&
+                session.lastActivityAt instanceof Date &&
+                Number.isFinite(session.lastActivityAt.getTime()) &&
+                matchesImportableSessionQuery(session, options?.query),
+              )
               .map((session) => Object.assign(session, { provider })),
             error: null,
           };
