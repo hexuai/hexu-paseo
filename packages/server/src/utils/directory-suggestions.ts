@@ -698,7 +698,12 @@ function rankSuggestion(
 }
 
 function rank(entry: TraversedEntry, input: SearchInput): RankedEntry {
-  const relativePath = normalizeRelativePath(input.root, entry.visiblePath);
+  // Traversal builds normalized paths with path.join under a realpath root.
+  const { root } = input;
+  const relativePath =
+    path.sep === "/" && entry.visiblePath.startsWith(root) && entry.visiblePath[root.length] === "/"
+      ? entry.visiblePath.slice(root.length + 1)
+      : normalizeRelativePath(root, entry.visiblePath);
   const lowerPath = relativePath.toLowerCase();
   const query = input.rankQuery;
   const segments = lowerPath === "." ? [] : lowerPath.split("/");
