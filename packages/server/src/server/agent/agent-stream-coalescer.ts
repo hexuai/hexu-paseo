@@ -78,14 +78,11 @@ function isTerminalToolCall(item: CoalescableTimelineItem): boolean {
   );
 }
 
-function isSameTextStream(previous: PendingTextEntry, next: PendingTextEntry): boolean {
-  if (previous.item.type !== next.item.type) {
-    return false;
+function isSameTextStream(previous: CoalescableTextItem, next: CoalescableTextItem): boolean {
+  if (previous.type === "assistant_message") {
+    return next.type === "assistant_message" && previous.messageId === next.messageId;
   }
-  if (previous.item.type === "assistant_message" && next.item.type === "assistant_message") {
-    return previous.item.messageId === next.item.messageId;
-  }
-  return true;
+  return next.type === "reasoning";
 }
 
 export class AgentStreamCoalescer {
@@ -181,6 +178,16 @@ export class AgentStreamCoalescer {
 
   private appendToBuffer(buffer: PendingAgentStreamBuffer, event: CoalescableTimelineEvent): void {
     if (isTextTimelineItem(event.item)) {
+      const previous = buffer.entries.at(-1);
+      if (
+        previous?.kind === "text" &&
+        previous.provider === event.provider &&
+        previous.turnId === event.turnId &&
+        isSameTextStream(previous.item, event.item)
+      ) {
+        previous.text += event.item.text;
+        return;
+      }
       buffer.entries.push({
         kind: "text",
         item: event.item,
@@ -255,7 +262,7 @@ export class AgentStreamCoalescer {
     buffer.lastFlushAt = this.now();
 
     try {
-      for (const entry of this.collapseEntries(entries)) {
+      for (const entry of entries) {
         this.onFlush({
           agentId,
           item:
@@ -273,28 +280,5 @@ export class AgentStreamCoalescer {
       buffer.flushing = false;
     }
     this.onFlushed?.(agentId);
-  }
-
-  private collapseEntries(entries: PendingAgentStreamEntry[]): PendingAgentStreamEntry[] {
-    const collapsed: PendingAgentStreamEntry[] = [];
-
-    for (const entry of entries) {
-      const previous = collapsed.at(-1);
-      if (
-        previous &&
-        previous.kind === "text" &&
-        entry.kind === "text" &&
-        isSameTextStream(previous, entry) &&
-        previous.provider === entry.provider &&
-        previous.turnId === entry.turnId
-      ) {
-        previous.text += entry.text;
-        continue;
-      }
-
-      collapsed.push({ ...entry });
-    }
-
-    return collapsed;
   }
 }
