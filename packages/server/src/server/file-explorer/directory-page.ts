@@ -32,20 +32,21 @@ export class DirectoryPage {
     if (this.after && this.compare(entry, this.after) <= 0) return;
     const heap = this.entries;
     if (heap.length <= this.limit) {
-      let index = heap.length;
       heap.push(entry);
-      while (index > 0) {
-        const parent = Math.floor((index - 1) / 2);
-        if (this.compare(heap[parent]!, entry) >= 0) break;
-        heap[index] = heap[parent]!;
-        index = parent;
+      // Only a full page needs a heap. Build it bottom-up in linear time.
+      if (heap.length > this.limit) {
+        for (let index = Math.floor(heap.length / 2) - 1; index >= 0; index--) {
+          this.siftDown(index, heap[index]!);
+        }
       }
-      heap[index] = entry;
       return;
     }
 
-    if (this.compare(entry, heap[0]!) >= 0) return;
-    let index = 0;
+    if (this.compare(entry, heap[0]!) < 0) this.siftDown(0, entry);
+  }
+
+  private siftDown(index: number, entry: FileExplorerEntry): void {
+    const heap = this.entries;
     while (index * 2 + 1 < heap.length) {
       const left = index * 2 + 1;
       const right = left + 1;
