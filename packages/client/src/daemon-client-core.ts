@@ -176,6 +176,9 @@ import type {
   ProviderDiagnosticResponseMessage,
   ProviderUsageListResponseMessage,
   ProviderInstallationInspectResponseMessage,
+  McpClientPreviewResponse,
+  McpClientProbeResponse,
+  McpImportSource,
   ProviderInstanceSecretsSetResponseMessage,
   ProviderInstallationCheckUpdatesResponseMessage,
   UsageReportEntry,
@@ -8691,6 +8694,30 @@ export class DaemonClientCore {
       },
       responseType: "provider_diagnostic_response",
       timeout: 180000,
+    });
+  }
+
+  async previewMcpImport(
+    source: McpImportSource,
+  ): Promise<McpClientPreviewResponse["payload"]> {
+    if (this.hostFeatures()?.mcpLifecycle !== true) {
+      throw new Error("Host does not support MCP import previews");
+    }
+    return this.sendNamespacedCorrelatedSessionRequest<"mcp.client.preview.response">({
+      message: { type: "mcp.client.preview.request", source },
+    });
+  }
+
+  async probeMcpImport(
+    previewId: string,
+    index: number,
+  ): Promise<McpClientProbeResponse["payload"]> {
+    if (this.hostFeatures()?.mcpLifecycle !== true) {
+      throw new Error("Host does not support MCP connection tests");
+    }
+    return this.sendNamespacedCorrelatedSessionRequest<"mcp.client.probe.response">({
+      message: { type: "mcp.client.probe.request", previewId, index },
+      timeout: 15_000,
     });
   }
 
