@@ -742,6 +742,7 @@ export const INBOUND_SCOPE_CHECKERS: {
   subscribe_checkout_diff_request: loc,
   subscribe_terminal_request: loc,
   subscribe_terminals_request: loc,
+  "terminal.handoff.apply.request": loc,
   "terminal.rename.request": loc,
   terminal_input: loc,
   unsubscribe_checkout_diff_request: "unrestricted",
@@ -1296,6 +1297,7 @@ const OUTBOUND_FILTERS: {
   subscribe_checkout_diff_response: "unrestricted",
   subscribe_terminal_response: "unrestricted",
   "subscription.release.response": "unrestricted",
+  "terminal.handoff.apply.response": "unrestricted",
   "terminal.rename.response": "unrestricted",
   terminal_attention_required: (msg, ctx) =>
     ctx.allowsLocationSync({ workspaceId: msg.payload.workspaceId, cwd: msg.payload.cwd })

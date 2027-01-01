@@ -9656,6 +9656,24 @@ export class DaemonClientCore {
     });
   }
 
+  async applyTerminalHandoff(
+    terminalId: string,
+    action: "agent" | "user" | "promote",
+  ): Promise<void> {
+    // COMPAT(terminalHandoff): keep legacy terminal operations available on older hosts.
+    if (this.hostFeatures()?.terminalHandoff !== true) {
+      throw new HostFeatureUnsupportedError(
+        "terminalHandoff",
+        "Update the host to transfer terminal control",
+      );
+    }
+    const response = await this.sendCorrelatedSessionRequest({
+      message: { type: "terminal.handoff.apply.request", terminalId, action },
+      responseType: "terminal.handoff.apply.response",
+    });
+    if (response.error) throw new Error(response.error);
+  }
+
   async renameTerminal(input: RenameTerminalInput): Promise<RenameTerminalResult> {
     return this.sendCorrelatedSessionRequest({
       requestId: input.requestId,
