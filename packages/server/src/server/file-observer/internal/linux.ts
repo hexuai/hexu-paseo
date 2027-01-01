@@ -214,13 +214,21 @@ class LinuxBackend implements ObservationBackend {
         `Recursive file observation exceeded ${this.maxWatchedDirectories} directories under ${this.host.root}`,
       );
     }
+    // Linux inotify normally supplies a basename under an already resolved directory.
+    const prefix = directory === "/" ? directory : directory + "/";
     const watcher = this.observe(directory, (eventType, filename) => {
       if (!this.host.isActive()) return;
-      const path = filename ? resolve(directory, filename.toString()) : directory;
-      if (!this.host.isIgnored(path)) {
-        if (eventType === "change") this.host.queueEvent("update", path);
-        else this.classify({ path, directory });
+      let path = directory;
+      if (filename) {
+        const name = filename.toString();
+        path =
+          process.platform === "linux" && name !== "." && name !== ".." && !name.includes("/")
+            ? prefix + name
+            : resolve(directory, name);
       }
+      // queueEvent checks exclusions itself. Filter renames before starting I/O.
+      if (eventType === "change") this.host.queueEvent("update", path);
+      else if (!this.host.isIgnored(path)) this.classify({ path, directory });
       if (eventType === "rename" || !filename) this.requestReconcile(path);
     });
     this.attachWatcher(directory, watcher, identity);
