@@ -39,11 +39,6 @@
       "source": "./src/server/daemon-instance.ts",
       "default": "./dist/server/server/daemon-instance.js"
     },
-    "./native-helper-path": {
-      "types": "./dist/server/server/native-helper-path.d.ts",
-      "source": "./src/server/native-helper-path.ts",
-      "default": "./dist/server/server/native-helper-path.js"
-    },
     "./source-loader": {
       "types": "./dist/server/server/source-loader.d.ts",
       "source": "./src/server/source-loader.ts",

@@ -1,5 +1,6 @@
-import { resolveNativeHelper } from "../../../native-helper-path.js";
 import { fork, spawn } from "node:child_process";
+// oxlint-disable-next-line paseo/no-sync-io -- a stat or two before each helper process starts
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -136,11 +137,26 @@ function resolveWorkerExecArgv(): string[] {
   ];
 }
 
+export function resolveNativeSpeechWorkerBinary(
+  execDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const ext = platform === "win32" ? ".exe" : "";
+  const preferred = path.join(execDir, `hexu-paseo-speech-worker${ext}`);
+  if (existsSync(preferred)) {
+    return preferred;
+  }
+  const legacy = path.join(execDir, `paseo-speech-worker${ext}`);
+  if (existsSync(legacy)) {
+    return legacy;
+  }
+  return preferred;
+}
+
 export function forkLocalSpeechWorker(forkChild: typeof fork = fork): LocalSpeechWorkerProcess {
   const env = { ...process.env };
   if (process.versions.v8 === "0.0.0") {
-    const worker = resolveNativeHelper(path.dirname(process.execPath), "speech-worker");
-    return spawn(worker, [], {
+    return spawn(resolveNativeSpeechWorkerBinary(path.dirname(process.execPath)), [], {
       env,
       serialization: "advanced",
       stdio: ["ignore", "ignore", "pipe", "ipc"],

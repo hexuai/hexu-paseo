@@ -74,8 +74,10 @@ function restoreWriteAccess(directory: string): void {
 // Inside the 3 s delete retry window, and well past one delete attempt on a small copy.
 const DELETABLE_AGAIN_AFTER_MS = 300;
 
-const extensions: Partial<Record<NodeJS.Platform, string>> = { darwin: "dylib", win32: "dll" };
-const ptyExtension = extensions[process.platform] ?? "so";
+function nativeLibraryExtension(): string {
+  if (process.platform === "darwin") return "dylib";
+  return process.platform === "win32" ? "dll" : "so";
+}
 
 describe("terminal worker runtime copy", () => {
   it("copies the bundle, its shell integration and this platform's node-pty into the home", () => {
@@ -111,7 +113,7 @@ describe("terminal worker runtime copy", () => {
     const { bundleDirectory } = makeSources();
     const bundleName =
       process.platform === "win32" ? "paseo-terminal-worker.exe" : "paseo-terminal-worker";
-    const library = `libpaseo-pty.${ptyExtension}`;
+    const library = `libpaseo-pty.${nativeLibraryExtension()}`;
     writeFileSync(path.join(bundleDirectory, bundleName), "native worker", {
       mode: 0o755,
     });
@@ -137,24 +139,35 @@ describe("terminal worker runtime copy", () => {
     ).toBe(true);
   });
 
-  it("stages the worker and PTY library from a Hexu package", () => {
-    const paseoHome = makeDir("tw-hexu-home-");
+  it("prefers hexu-paseo-terminal-worker and libhexu-paseo-pty over legacy paseo names", () => {
+    const paseoHome = makeDir("tw-porffor-hexu-home-");
     const { bundleDirectory } = makeSources();
-    const worker =
-      process.platform === "win32"
-        ? "hexu-paseo-terminal-worker.exe"
-        : "hexu-paseo-terminal-worker";
-    const library = `libhexu-paseo-pty.${ptyExtension}`;
-    writeFileSync(path.join(bundleDirectory, worker), "hexu worker", { mode: 0o755 });
-    writeFileSync(path.join(bundleDirectory, library), "hexu pty");
-    const { scriptPath } = preparePorfforTerminalWorkerRuntime({
+    const exeExt = process.platform === "win32" ? ".exe" : "";
+    const libExt = nativeLibraryExtension();
+    const preferredBundle = `hexu-paseo-terminal-worker${exeExt}`;
+    const legacyBundle = `paseo-terminal-worker${exeExt}`;
+    const preferredLib = `libhexu-paseo-pty.${libExt}`;
+    const legacyLib = `libpaseo-pty.${libExt}`;
+
+    writeFileSync(path.join(bundleDirectory, legacyBundle), "legacy worker", { mode: 0o755 });
+    writeFileSync(path.join(bundleDirectory, legacyLib), "legacy pty");
+    writeFileSync(path.join(bundleDirectory, preferredBundle), "hexu worker", { mode: 0o755 });
+    writeFileSync(path.join(bundleDirectory, preferredLib), "hexu pty");
+
+    const staged = preparePorfforTerminalWorkerRuntime({
       paseoHome,
       paseoVersion: "1.0.0",
       bundleDirectory,
     });
-    expect(path.basename(scriptPath)).toBe(worker);
-    expect(readFileSync(scriptPath, "utf8")).toBe("hexu worker");
-    expect(readFileSync(path.join(path.dirname(scriptPath), library), "utf8")).toBe("hexu pty");
+    expect(path.basename(staged.scriptPath)).toBe(preferredBundle);
+    expect(readFileSync(staged.scriptPath, "utf8")).toBe("hexu worker");
+    expect(readFileSync(path.join(path.dirname(staged.scriptPath), preferredLib), "utf8")).toBe(
+      "hexu pty",
+    );
+    expect(existsSync(path.join(path.dirname(staged.scriptPath), legacyBundle))).toBe(false);
+    expect(
+      existsSync(path.join(path.dirname(staged.scriptPath), "paseo-terminal-worker-runtime.json")),
+    ).toBe(true);
   });
 
   it("reuses a finished copy of the same content and makes a new one for a different build", () => {

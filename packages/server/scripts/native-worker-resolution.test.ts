@@ -2,7 +2,6 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import { resolveNativeHelper } from "../src/server/native-helper-path.js";
 import { resolveNativeWorkerBinary } from "./native-worker-resolution.js";
 
 const dirs: string[] = [];
@@ -16,22 +15,6 @@ function makeTempRoot(): string {
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-
-test.each(["daemon", "worker", "terminal-worker", "speech-worker", "plugin-compiler"] as const)(
-  "resolves hexu-paseo-%s and supports older bundle names",
-  (helper) => {
-    const root = makeTempRoot();
-    for (const platform of ["linux", "win32"] as const) {
-      const name = `paseo-${helper}${platform === "win32" ? ".exe" : ""}`;
-      const legacy = path.join(root, name);
-      const branded = path.join(root, `hexu-${name}`);
-      writeFileSync(legacy, "");
-      expect(resolveNativeHelper(root, helper, platform)).toBe(legacy);
-      writeFileSync(branded, "");
-      expect(resolveNativeHelper(root, helper, platform)).toBe(branded);
-    }
-  },
-);
 
 describe("resolveNativeWorkerBinary", () => {
   test.skipIf(process.platform === "win32")(
@@ -90,11 +73,6 @@ describe("resolveNativeWorkerBinary", () => {
     expect(resolveNativeWorkerBinary({ execPath: daemon1, env: {}, platform: "win32" })).toBe(
       realpathSync(worker2),
     );
-    const branded = path.join(rel2, "hexu-paseo-worker.exe");
-    writeFileSync(branded, "");
-    expect(resolveNativeWorkerBinary({ execPath: daemon1, env: {}, platform: "win32" })).toBe(
-      realpathSync(branded),
-    );
   });
 
   test("prefers PASEO_WORKER_BIN when set and existing", () => {
@@ -108,6 +86,43 @@ describe("resolveNativeWorkerBinary", () => {
         platform: "linux",
       }),
     ).toBe(realpathSync(override));
+  });
+
+  test.each(["linux", "darwin", "win32"] as const)(
+    "prefers hexu-paseo-worker over paseo-worker on %s",
+    (platform) => {
+      const root = makeTempRoot();
+      const ext = platform === "win32" ? ".exe" : "";
+      const execPath = path.join(root, `hexu-paseo-daemon${ext}`);
+      const preferred = path.join(root, `hexu-paseo-worker${ext}`);
+      const resolve = () => resolveNativeWorkerBinary({ execPath, env: {}, platform });
+
+      expect(resolve()).toBe(preferred);
+      writeFileSync(path.join(root, `paseo-worker${ext}`), "");
+      expect(resolve()).toBe(path.join(root, `paseo-worker${ext}`));
+      writeFileSync(preferred, "");
+      expect(resolve()).toBe(preferred);
+    },
+  );
+
+  test("finds hexu-paseo-worker in the active release when the running release has the old name", () => {
+    const root = makeTempRoot();
+    const opt = path.join(root, "opt", "hexu");
+    const oldRelease = path.join(opt, "old");
+    const newRelease = path.join(opt, "new");
+    mkdirSync(oldRelease, { recursive: true });
+    mkdirSync(newRelease);
+    writeFileSync(path.join(oldRelease, "paseo-worker"), "");
+    writeFileSync(path.join(newRelease, "hexu-paseo-worker"), "");
+    writeFileSync(path.join(opt, "current"), "new\n");
+
+    expect(
+      resolveNativeWorkerBinary({
+        execPath: path.join(oldRelease, "paseo-daemon"),
+        env: {},
+        platform: "linux",
+      }),
+    ).toBe(realpathSync(path.join(newRelease, "hexu-paseo-worker")));
   });
 
   test("falls back to sibling paseo-worker outside opt/hexu", () => {

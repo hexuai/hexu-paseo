@@ -1,31 +1,18 @@
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { resolveNativeHelper } from "../src/server/native-helper-path.js";
 
-function resolveActiveReleaseDirectory(optDir: string): string | null {
-  if (path.basename(optDir) !== "hexu") return null;
-  const current = path.join(optDir, "current");
-  try {
-    const stat = lstatSync(current);
-    if (stat.isSymbolicLink() || stat.isDirectory()) return current;
-    if (!stat.isFile()) return null;
-    const release = readFileSync(current, "utf8").trim();
-    if (!release || release === "." || release === ".." || /[\\/]/.test(release)) return null;
-    return path.join(optDir, release);
-  } catch {
-    return null;
-  }
+function nativeWorkerIn(directory: string, platform: NodeJS.Platform): string {
+  const ext = platform === "win32" ? ".exe" : "";
+  const preferred = path.join(directory, `hexu-paseo-worker${ext}`);
+  const legacy = path.join(directory, `paseo-worker${ext}`);
+  return !existsSync(preferred) && existsSync(legacy) ? legacy : preferred;
 }
 
-function realPathIfAvailable(file: string): string {
-  try {
-    return realpathSync(file);
-  } catch {
-    return file;
-  }
-}
-
-/** Resolve the worker again on every spawn so an activated release can take over. */
+/**
+ * Resolves the native `hexu-paseo-worker` binary (`paseo-worker` in older releases) at spawn time so
+ * a worker hot-reload picks up a newly activated release under `opt/hexu/current` instead of
+ * respawning the old release directory.
+ */
 export function resolveNativeWorkerBinary(
   options: {
     execPath?: string;
@@ -34,15 +21,52 @@ export function resolveNativeWorkerBinary(
   } = {},
 ): string {
   const platform = options.platform ?? process.platform;
-  const explicitWorker = (options.env ?? process.env).PASEO_WORKER_BIN?.trim();
-  if (explicitWorker && existsSync(explicitWorker)) return realPathIfAvailable(explicitWorker);
+  const env = options.env ?? process.env;
+
+  const envWorker = env.PASEO_WORKER_BIN?.trim();
+  if (envWorker && existsSync(envWorker)) {
+    try {
+      return realpathSync(envWorker);
+    } catch {
+      return envWorker;
+    }
+  }
 
   const execPath = (options.execPath ?? process.execPath).replace(/ \(deleted\)$/, "");
   const releaseDir = path.dirname(execPath);
-  const active = resolveActiveReleaseDirectory(path.dirname(releaseDir));
-  if (active) {
-    const worker = resolveNativeHelper(active, "worker", platform);
-    if (existsSync(worker)) return realPathIfAvailable(worker);
+  const optDir = path.dirname(releaseDir);
+
+  if (path.basename(optDir) === "hexu") {
+    const current = path.join(optDir, "current");
+    if (existsSync(current)) {
+      let candidate: string | null = null;
+      try {
+        const stat = lstatSync(current);
+        if (stat.isSymbolicLink() || stat.isDirectory()) {
+          candidate = nativeWorkerIn(current, platform);
+        } else if (stat.isFile()) {
+          const releaseName = readFileSync(current, "utf8").trim();
+          if (
+            releaseName.length > 0 &&
+            releaseName !== "." &&
+            releaseName !== ".." &&
+            !/[\\/]/.test(releaseName)
+          ) {
+            candidate = nativeWorkerIn(path.join(optDir, releaseName), platform);
+          }
+        }
+      } catch {
+        candidate = null;
+      }
+      if (candidate && existsSync(candidate)) {
+        try {
+          return realpathSync(candidate);
+        } catch {
+          return candidate;
+        }
+      }
+    }
   }
-  return resolveNativeHelper(releaseDir, "worker", platform);
+
+  return nativeWorkerIn(releaseDir, platform);
 }
