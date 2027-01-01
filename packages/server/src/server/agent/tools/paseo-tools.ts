@@ -808,21 +808,18 @@ function createToolCatalog(
       throw new PaseoToolInputError("Agent ID cannot be empty");
     }
 
-    const liveAgents = agentManager.listAgents().filter((agent) => !agent.internal);
-    const liveExact = liveAgents.find((agent) => agent.id === trimmed);
-    if (liveExact) {
-      return liveExact.id;
-    }
+    const exact = agentManager.getAgent(trimmed);
+    if (exact && !exact.internal && exact.id === trimmed) return exact.id;
 
     const normalized = trimmed.toLowerCase();
-    const prefixMatches = Array.from(
-      new Set([
-        ...liveAgents
-          .map((agent) => agent.id)
-          .filter((id) => id.toLowerCase().startsWith(normalized)),
-        ...(await agentStorage.listIdsByPrefix(trimmed, { ignoreCase: true })),
-      ]),
-    );
+    const matches = new Set<string>();
+    for (const agent of agentManager.listAgentsReadonly?.() ?? agentManager.listAgents()) {
+      if (!agent.internal && agent.id.toLowerCase().startsWith(normalized)) matches.add(agent.id);
+    }
+    for (const id of await agentStorage.listIdsByPrefix(trimmed, { ignoreCase: true })) {
+      matches.add(id);
+    }
+    const prefixMatches = Array.from(matches);
 
     if (prefixMatches.includes(trimmed)) {
       return trimmed;
