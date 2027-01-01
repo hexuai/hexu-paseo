@@ -487,15 +487,14 @@ async function searchChildren(input: SearchInput): Promise<RankedEntry[]> {
     ? { ...input, excludedDiscoveryPaths: new Set<string>() }
     : input;
   const ranked = input.found;
-  for await (const entry of readChildren(parent, input)) {
+  for await (const entry of readChildren(
+    { resolvedPath: parent, visiblePath: visibleParent },
+    1,
+    input,
+  )) {
     if (input.signal.aborted) break;
     if (!staysInsideRoot(entry, input.root) || !shouldDiscover(entry, discoveryInput)) continue;
-    const candidate: TraversedEntry = {
-      ...entry,
-      visiblePath: path.join(visibleParent, entry.name),
-      depth: 1,
-    };
-    const scored = rankSuggestion(candidate, input);
+    const scored = rankSuggestion(entry, input);
     if (scored) insertRankedEntry(ranked, scored, input.limit, compareBrowseRank);
   }
   return ranked;
@@ -598,13 +597,8 @@ async function* walkChildren({
 }: WalkChildrenOptions): AsyncGenerator<TraversedEntry> {
   // Visit siblings first. Only directories can contribute another turn.
   let active: AsyncGenerator<TraversedEntry>[] = [];
-  for await (const child of readChildren(parent.resolvedPath, input)) {
-    if (!staysInsideRoot(child, input.root) || !shouldDiscover(child, input)) continue;
-    const entry = {
-      ...child,
-      visiblePath: path.join(parent.visiblePath, child.name),
-      depth,
-    };
+  for await (const entry of readChildren(parent, depth, input)) {
+    if (!staysInsideRoot(entry, input.root) || !shouldDiscover(entry, input)) continue;
     yield entry;
     if (entry.kind === "directory" && depth < input.maxDepth) {
       active.push(walkBranch(entry, input, visited));
@@ -997,7 +991,12 @@ function sortSharedListing(listing: Promise<FilesystemEntry[]>): Promise<RawChil
   return sorted;
 }
 
-async function* readChildren(directory: string, input: SearchInput): AsyncGenerator<ChildEntry> {
+async function* readChildren(
+  parent: WalkStart,
+  depth: number,
+  input: SearchInput,
+): AsyncGenerator<TraversedEntry> {
+  const directory = parent.resolvedPath;
   if (input.signal.aborted) return;
   const directoryInfo = await stat(directory).catch(() => null);
   if (directoryInfo?.kind !== "directory") return;
@@ -1033,8 +1032,16 @@ async function* readChildren(directory: string, input: SearchInput): AsyncGenera
   }
 
   for (const rawEntry of rawEntries) {
-    const entry = await resolveChild(directory, rawEntry);
-    if (entry) yield entry;
+    const { name, kind } = rawEntry;
+    const resolvedPath = path.join(directory, name);
+    const visiblePath =
+      directory === parent.visiblePath ? resolvedPath : path.join(parent.visiblePath, name);
+    if (kind !== "symlink") {
+      yield { name, kind, resolvedPath, visiblePath, depth, viaSymlink: false };
+      continue;
+    }
+    const entry = await resolveSymlink(resolvedPath, name);
+    if (entry) yield { ...entry, visiblePath, depth };
   }
 }
 
@@ -1079,17 +1086,12 @@ function pruneGitIgnoredPathsCache(now: number): void {
   }
 }
 
-async function resolveChild(directory: string, entry: RawChildEntry): Promise<ChildEntry | null> {
-  const visiblePath = path.join(directory, entry.name);
-  if (entry.kind !== "symlink") {
-    return { name: entry.name, resolvedPath: visiblePath, kind: entry.kind, viaSymlink: false };
-  }
-
+async function resolveSymlink(visiblePath: string, name: string): Promise<ChildEntry | null> {
   const resolvedPath = await realpath(visiblePath).catch(() => null);
   if (!resolvedPath) return null;
   const info = await stat(resolvedPath).catch(() => null);
   const kind = getEntryKind(info);
-  return kind ? { name: entry.name, resolvedPath, kind, viaSymlink: true } : null;
+  return kind ? { name, resolvedPath, kind, viaSymlink: true } : null;
 }
 
 function getEntryKind(info: FilesystemInfo | null): DirectorySuggestionKind | null {
