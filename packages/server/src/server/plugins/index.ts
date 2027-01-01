@@ -30,6 +30,7 @@ import {
   PluginRuntime,
   type AccessAuthenticators,
   type PluginRpcCaller,
+  type PluginRpcCallerSource,
   type PluginWorktreeManagerRuntime,
 } from "./runtime.js";
 export type { PluginRpcCaller };
@@ -78,7 +79,7 @@ interface PluginRuntimePort {
   restoreWorktree?: PluginWorktreeManagerRuntime["restoreWorktree"];
   catalog: PluginRuntime["catalog"];
   invokeWithPermissions: PluginRuntime["invokeWithPermissions"];
-  startSubscription: PluginRuntime["startSubscription"];
+  observe: PluginRuntime["observe"];
   getLogs(pluginId: string): PluginLogEntry[];
   clearLogs(pluginId: string): void;
   getProviderRegistrations?(pluginId: string): readonly PluginProviderMetadata[];
@@ -956,18 +957,20 @@ export class PluginService {
     pluginId: string,
     method: string,
     input: unknown,
-    caller: PluginRpcCaller,
+    caller: PluginRpcCallerSource,
+    signal?: AbortSignal,
   ): ReturnType<PluginRuntime["invokeWithPermissions"]> {
-    return this.runtime.invokeWithPermissions(pluginId, method, input, caller);
+    return this.runtime.invokeWithPermissions(pluginId, method, input, caller, signal);
   }
 
   subscribePluginRpc(
     pluginId: string,
     method: string,
     input: unknown,
-    caller: PluginRpcCaller,
-  ): PluginRuntimeSubscription {
-    return this.runtime.startSubscription(pluginId, method, input, caller);
+    caller: PluginRpcCallerSource,
+    signal?: AbortSignal,
+  ): Promise<PluginRuntimeSubscription> {
+    return this.runtime.observe(pluginId, method, input, caller, signal);
   }
 
   async stopAllPlugins(): Promise<void> {
