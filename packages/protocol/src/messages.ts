@@ -3914,6 +3914,12 @@ export const FileExplorerRequestSchema = z.object({
   path: z.string().optional(),
   mode: z.enum(["list", "file"]),
   requestId: z.string(),
+  binaryTransfer: z
+    .object({
+      offset: z.number().int().nonnegative(),
+      revision: z.string().max(256).optional(),
+    })
+    .optional(),
   acceptBinary: z.boolean().optional(),
   maxBytes: z.number().int().positive().optional(),
   ifRevision: z.string().optional(),
@@ -5225,6 +5231,7 @@ export const ServerInfoStatusPayloadSchema = z
         archiveHeads: z.boolean().optional(),
         // COMPAT(workspaceFileEditing): added in v0.2.0, remove after 2027-01-18 once daemon floor >= v0.2.0.
         workspaceFileEditing: z.boolean().optional(),
+        binaryFileTransfer: z.boolean().optional(),
         // COMPAT(fileByteWrites): added in v0.13.0, remove gate after 2027-04-20.
         fileByteWrites: z.boolean().optional(),
         // COMPAT(providerUsageList): added in v0.1.98, drop the gate when daemon floor >= v0.1.98.
@@ -8374,6 +8381,16 @@ export const FileExplorerResponseSchema = z.object({
     file: FileExplorerFileSchema.nullable(),
     error: z.string().nullable(),
     requestId: z.string(),
+    binaryTransfer: z
+      .object({
+        offset: z.number().int().nonnegative(),
+        size: z.number().int().nonnegative(),
+        revision: z.string(),
+        data: z.string(),
+        sha256: z.string().optional(),
+      })
+      .nullable()
+      .optional(),
     notModified: z.boolean().optional(),
     revision: z.string().optional(),
     modifiedAt: z.string().optional(),
