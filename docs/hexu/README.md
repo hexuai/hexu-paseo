@@ -26,7 +26,7 @@ npm run typecheck:server
 npx vitest run packages/server/scripts/native-worker-resolution.test.ts --bail=1
 ```
 
-See [development.md](development.md) for dev daemon startup, lint/format checks, CI workflows, and release tags.
+See [development.md](development.md) for dev daemon startup, lint/format checks, CI workflows, and release tags. Run the stock UI and client checks from [testing.md](testing.md).
 
 ## hexu backend docs
 
