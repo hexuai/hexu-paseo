@@ -2,6 +2,10 @@
 
 This repository is the `hexu-paseo` backend fork, synced daily from upstream `getpaseo/paseo`. Keep hexu-owned documentation isolated under `docs/hexu/` so upstream syncs stay conflict-free.
 
+## Shipped LLM Prompts
+
+Every prompt, skill, system instruction, and tool/schema description shipped to an LLM MUST use the absolute fewest words possible without degrading meaning, accuracy, constraints, or edge-case safety.
+
 ## Toolchain and guardrails
 
 - Use `npm` (not `bun`) in this repository.
