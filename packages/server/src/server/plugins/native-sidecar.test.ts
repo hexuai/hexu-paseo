@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTempDirSync, removeTempDirSync } from "../../test-utils/temp-dir.js";
-import { resolveNativeCompilerBinary } from "./native-sidecar.js";
+import { resolveNativeCompilerBinary, withNativeRuntimePath } from "./native-sidecar.js";
 
 const tempDirs: string[] = [];
 
@@ -40,6 +40,22 @@ describe("resolveNativeCompilerBinary", () => {
     const dir = makeTempDir();
     expect(resolveNativeCompilerBinary(dir, "linux")).toBe(
       path.join(dir, "hexu-paseo-plugin-compiler"),
+    );
+  });
+});
+
+describe("withNativeRuntimePath", () => {
+  it("prepends release and plugin-runtime directories to PATH on Windows only", () => {
+    const env = { Path: "C:\\Windows\\System32" };
+    expect(withNativeRuntimePath(env, "/opt/hexu/hexu-paseo-worker", "linux")).toBe(env);
+
+    const winEnv = withNativeRuntimePath(
+      env,
+      "C:\\Users\\demo\\.local\\opt\\hexu\\rel\\hexu-paseo-worker.exe",
+      "win32",
+    );
+    expect(winEnv.Path).toBe(
+      "C:\\Users\\demo\\.local\\opt\\hexu\\rel;C:\\Users\\demo\\.local\\opt\\hexu\\rel\\plugin-runtime;C:\\Windows\\System32",
     );
   });
 });
