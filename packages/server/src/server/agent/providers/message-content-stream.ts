@@ -34,8 +34,14 @@ export class MessageContentStream {
       if (contentIndex === null || this.completedIndexes.has(contentIndex)) {
         return [chunk];
       }
-      this.ensureBlock(contentIndex).chunks.push(chunk);
-      return this.flushReadyBlocks();
+      const block = this.ensureBlock(contentIndex);
+      for (const index of this.blocks.keys()) {
+        if (index < contentIndex) {
+          block.chunks.push(chunk);
+          return [];
+        }
+      }
+      return [chunk];
     }
 
     if (contentIndex === null) {
