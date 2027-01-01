@@ -1281,7 +1281,7 @@ export default function contribute(server) {
       );
       try {
         await service.start();
-        expect(service.catalog()).toEqual([expect.objectContaining({ id })]);
+        expect(await service.listPlugins()).toMatchObject([{ id, status: "running" }]);
         for (const file of [currentSettings, currentData, legacySettings, legacyData]) {
           expect(await readFile(file, "utf8")).toBe("legacy");
         }

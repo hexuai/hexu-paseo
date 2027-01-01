@@ -706,10 +706,7 @@ export class PluginRuntime {
   ): Promise<void> {
     if (this.plugins.has(pluginId)) throw new Error(`Plugin is already running: ${pluginId}`);
     this.appendLog(pluginId, "stdout", "[hexu] Loading plugin");
-    const loaded = await (async () => {
-      await this.restoreLegacyStorage(pluginId);
-      return this.loadDirectoryPlugin(pluginId, configuredPath, canPublish);
-    })().catch(
+    const loaded = await this.loadDirectoryPlugin(pluginId, configuredPath, canPublish).catch(
       (error) => {
         this.appendLog(
           pluginId,
@@ -2056,6 +2053,8 @@ export class PluginRuntime {
       ? { manifest: declared, serverBundle: undefined, clientBundle: undefined }
       : await compileDirectoryPlugin(directory, this.daemonVersion);
     const { manifest } = bundles;
+    if (!canPublish()) throw new Error(`Plugin start cancelled: ${pluginId}`);
+    await this.restoreLegacyStorage(pluginId);
     if (!canPublish()) throw new Error(`Plugin start cancelled: ${pluginId}`);
     const serverBundle = bundles.serverBundle;
     if (!serverBundle) {

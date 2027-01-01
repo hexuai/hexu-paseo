@@ -18,8 +18,9 @@ export async function restoreLegacyPluginStorage(root: string, pluginId: string)
 
   await mkdir(root, { recursive: true });
   const staging = await mkdtemp(path.join(root, ".migrate-stage."));
+  const copy = path.join(staging, "storage");
   try {
-    await cp(source, staging, {
+    await cp(source, copy, {
       recursive: true,
       force: false,
       errorOnExist: true,
@@ -31,7 +32,7 @@ export async function restoreLegacyPluginStorage(root: string, pluginId: string)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    await rename(staging, target);
+    await rename(copy, target);
   } catch (error) {
     // A concurrently populated destination takes precedence.
     if ((await directoryEntries(target))?.length === 0) throw error;
