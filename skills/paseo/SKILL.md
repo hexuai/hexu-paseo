@@ -117,7 +117,7 @@ Initial runtime settings live under `settings`: `modeId`, `thinkingOptionId`, an
 
 Agent-scoped creation creates your subagent by default (`detached: false`). Pass `detached: true` to create an independent agent with no parent link, UI nesting, or archive cascade. On your own host, omit `workspaceId` to use your current workspace. On another host, first list or create a workspace with that `serverId`, then pass its `workspaceId` and the same `serverId` to `create_agent`. Placement never changes parentage.
 
-Detach on an existing subagent is an explicit user action in the subagents track, not an agent tool; detaching also clears parent-bound subscriptions. A cross-workspace child remains your subagent even though it also appears as a normal tab in its workspace.
+To detach an existing subagent into its own top-level workspace tab without stopping it, call `detach_agent`. Detaching removes the parent link, archive cascade, and parent-bound subscriptions while preserving explicit subscriptions. A cross-workspace child remains your subagent even though it also appears as a normal tab in its workspace.
 
 Agent-scoped `create_agent` defaults `subscribe` to `true` when attached (`detached: false`) and `false` when `detached: true`. Pass `subscribe` explicitly to override either default. Subscriptions are durable across turns and restarts.
 
@@ -134,6 +134,8 @@ Agent-scoped `create_agent` defaults `subscribe` to `true` when attached (`detac
 **`list_agents`** — list compact agent rows across the host (up to `limit`, default `20`, max `100`, with `totalCount` and `hasMore`). Filter by `query`, `workspaceId`, `cwd` (expands `~`), `statuses`, `labels`, `includeArchived`, or `includeBackground`. Omitting `cwd` searches the whole host, and `sinceHours` is removed.
 
 **`archive_agent`** — `{ agentId }`. Interrupts if running, removes from active list.
+
+**`detach_agent`**: `{ agentId, serverId? }`. Detach a subagent into its own top-level workspace tab without stopping it. Removes parent linkage, archive cascade, and parent-bound subscriptions while preserving explicit subscriptions. Idempotent when already detached.
 
 ### Agent delegation
 

@@ -14,12 +14,18 @@ import {
   TOP_LEVEL_QUEUED_PROMPT_GUIDANCE,
 } from "../agent-messages/guidance.js";
 import {
+  ALREADY_DETACHED_AGENT_GUIDANCE,
   createHostResolver,
+  DETACHED_AGENT_GUIDANCE,
   isRemoteSnapshotActive,
   type HostOperation,
   type HostOperations,
   type ToolHosts,
 } from "../host-operations/index.js";
+import {
+  getParentAgentIdFromLabels,
+  PARENT_SERVER_ID_LABEL,
+} from "@getpaseo/protocol/agent-labels";
 import { AgentDirectory } from "../directory.js";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -128,6 +134,7 @@ import {
   archiveAgentCommand,
   cancelAgentRunCommand,
   closeAgentCommand,
+  detachAgentCommand,
   updateAgentCommand,
 } from "../lifecycle-command.js";
 import type { ForgeService } from "../../../services/forge-service.js";
@@ -899,6 +906,27 @@ function createToolCatalog(
       guidance: createAgentGuidance(shouldSubscribe),
     };
   }
+  async function cleanupRemoteDetachSubscriptions(
+    name: string,
+    destination: string | undefined,
+    response: PaseoToolResult,
+  ): Promise<void> {
+    if (
+      name !== "detach_agent" ||
+      !destination ||
+      destination === options.serverId ||
+      response.isError
+    ) {
+      return;
+    }
+    const detachedPayload = response.structuredContent as {
+      agentId?: string;
+      alreadyDetached?: boolean;
+    };
+    if (detachedPayload.agentId && detachedPayload.alreadyDetached === false) {
+      await options.agentSubscriptions?.().onAgentDetached?.(detachedPayload.agentId, destination);
+    }
+  }
   const localHostOperations = new Map<string, HostOperation>();
   const tools = new Map<string, PaseoToolDefinition>();
   const builtinNames = new Set<string>();
@@ -912,6 +940,7 @@ function createToolCatalog(
     ["get_agent_status", "getStatus"],
     ["get_agent_activity", "getActivity"],
     ["list_agents", "listAgents"],
+    ["detach_agent", "detachAgent"],
   ] as const satisfies ReadonlyArray<readonly [string, keyof HostOperations]>);
   const hostResolver = createHostResolver({
     serverId: options.serverId ?? "self",
@@ -936,6 +965,7 @@ function createToolCatalog(
       getStatus: (args, context) => localHostOperations.get("get_agent_status")!(args, context),
       getActivity: (args, context) => localHostOperations.get("get_agent_activity")!(args, context),
       listAgents: (args, context) => localHostOperations.get("list_agents")!(args, context),
+      detachAgent: (args, context) => localHostOperations.get("detach_agent")!(args, context),
     },
   });
   const toolsConfig: ResolvedDaemonToolsConfig = options.toolsConfig ?? {
@@ -1009,6 +1039,7 @@ function createToolCatalog(
             host[operation](input, operationContext),
           );
           const remoteCreateMeta = await registerRemoteCreation(name, destination, input, response);
+          await cleanupRemoteDetachSubscriptions(name, destination, response);
           return {
             ...response,
             structuredContent: {
@@ -3020,6 +3051,33 @@ function createToolCatalog(
     },
   );
 
+  async function resolveDelegationRootWorkspaceId(agentId: string): Promise<string | null> {
+    const seen = new Set<string>();
+    let currentAgentId = agentId;
+
+    while (true) {
+      if (seen.has(currentAgentId)) {
+        return null;
+      }
+      seen.add(currentAgentId);
+
+      const live = agentManager.getAgent(currentAgentId);
+      const source = live ?? (await agentStorage.get(currentAgentId));
+      if (!source) {
+        return null;
+      }
+      if ("archivedAt" in source && source.archivedAt) {
+        return null;
+      }
+
+      const parentAgentId = getParentAgentIdFromLabels(source.labels);
+      if (!parentAgentId) {
+        return source.workspaceId ?? null;
+      }
+      currentAgentId = parentAgentId;
+    }
+  }
+
   registerTool(
     "archive_agent",
     {
@@ -3050,6 +3108,131 @@ function createToolCatalog(
       return {
         content: [],
         structuredContent: ensureValidJson({ success: true }),
+      };
+    },
+  );
+
+  async function emitDetachWorkspaceUpdates(
+    workspaceId: string | undefined,
+    previousParentAgentId: string | null,
+  ): Promise<void> {
+    if (!options.emitWorkspaceUpdatesForWorkspaceIds) {
+      return;
+    }
+    const affectedWorkspaceIds = new Set<string>();
+    if (workspaceId) {
+      affectedWorkspaceIds.add(workspaceId);
+    }
+    if (previousParentAgentId) {
+      const rootWorkspaceId = await resolveDelegationRootWorkspaceId(previousParentAgentId);
+      if (rootWorkspaceId) {
+        affectedWorkspaceIds.add(rootWorkspaceId);
+      }
+    }
+    if (affectedWorkspaceIds.size > 0) {
+      await options.emitWorkspaceUpdatesForWorkspaceIds(affectedWorkspaceIds);
+    }
+  }
+
+  function assertTargetWithinLockedCwd(agentId: string, targetCwd: string | undefined): void {
+    const lockedCwd = callerContext?.lockedCwd?.trim();
+    if (!lockedCwd) {
+      return;
+    }
+    if (!targetCwd || !isSameOrDescendantPath(expandUserPath(lockedCwd), targetCwd)) {
+      throw new PaseoToolInputError(
+        `Agent ${agentId} is outside the allowed working directory scope`,
+      );
+    }
+  }
+
+  async function resolveLocalDetachTarget(requestedAgentId: string): Promise<{
+    agentId: string;
+    labels: Record<string, string>;
+    workspaceId: string | null;
+    wasAttached: boolean;
+  }> {
+    const agentId = await resolveToolAgentId(requestedAgentId);
+    const live = agentManager.getAgent(agentId);
+    const stored = await agentStorage.get(agentId);
+    const source = live ?? stored;
+    if (!source || source.internal || stored?.internal) {
+      throw new PaseoToolInputError(`Agent ${requestedAgentId} not found`);
+    }
+    if (stored?.archivedAt) {
+      throw new PaseoToolInputError(`Agent ${agentId} is archived`);
+    }
+    assertTargetWithinLockedCwd(agentId, source.cwd);
+    if (callerAgentId && agentId === callerAgentId) {
+      throw new PaseoToolInputError(`Agent ${callerAgentId} cannot detach itself`);
+    }
+    const labels = source.labels ?? {};
+    const wasAttached = Boolean(
+      getParentAgentIdFromLabels(labels) || labels[PARENT_SERVER_ID_LABEL],
+    );
+    return {
+      agentId,
+      labels,
+      workspaceId: source.workspaceId ?? null,
+      wasAttached,
+    };
+  }
+
+  registerTool(
+    "detach_agent",
+    {
+      title: "Detach agent",
+      description:
+        "Detach a subagent into its own top-level workspace tab without stopping it. Removes parent linkage, archive cascade, and parent-bound subscriptions while preserving explicit subscriptions. Idempotent when already detached.",
+      inputSchema: {
+        agentId: AGENT_ID_INPUT_SCHEMA,
+      },
+      outputSchema: {
+        success: z.boolean(),
+        agentId: z.string(),
+        detached: z.boolean(),
+        alreadyDetached: z.boolean(),
+        previousParentAgentId: z.string().nullable(),
+        workspaceId: z.string().nullable(),
+        guidance: z.string(),
+      },
+    },
+    async ({ agentId: requestedAgentId }) => {
+      const target = await resolveLocalDetachTarget(requestedAgentId);
+      if (!target.wasAttached) {
+        return {
+          content: [],
+          structuredContent: ensureValidJson({
+            success: true,
+            agentId: target.agentId,
+            detached: true,
+            alreadyDetached: true,
+            previousParentAgentId: null,
+            workspaceId: target.workspaceId,
+            guidance: ALREADY_DETACHED_AGENT_GUIDANCE,
+          }),
+        };
+      }
+
+      await callerPolicy.assertDescendant(
+        { agentId: target.agentId, labels: target.labels },
+        "detach",
+      );
+
+      const result = await detachAgentCommand({ agentManager }, target.agentId);
+      await emitDetachWorkspaceUpdates(result.record.workspaceId, result.previousParentAgentId);
+
+      return {
+        content: [],
+        structuredContent: ensureValidJson({
+          success: true,
+          agentId: target.agentId,
+          detached: true,
+          alreadyDetached: false,
+          previousParentAgentId: result.previousParentAgentId,
+          workspaceId: result.record.workspaceId ?? null,
+          guidance: DETACHED_AGENT_GUIDANCE,
+        }),
       };
     },
   );
@@ -4286,9 +4469,7 @@ function createToolCatalog(
     },
     async ({ agentId: requestedAgentId, percent, status }) => {
       const targetId =
-        requestedAgentId !== undefined
-          ? await resolveToolAgentId(requestedAgentId)
-          : callerAgentId;
+        requestedAgentId !== undefined ? await resolveToolAgentId(requestedAgentId) : callerAgentId;
       if (!targetId) {
         throw new PaseoToolInputError("agentId is required");
       }
