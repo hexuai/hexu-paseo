@@ -125,9 +125,26 @@ export function createPathContainmentMatcher({
       matchesExact: () => false,
     };
   }
+  // Absolute POSIX paths can only match at a separator or the end.
+  // Skip hashing ancestors whose lengths don't occur in the root set.
+  const maxLengths = 8;
+  const lengths = new Set<number>();
+  if (!compareAsWindows) {
+    for (const root of indexed) {
+      lengths.add(root.length);
+      if (lengths.size > maxLengths) break;
+    }
+  }
   return {
     matches(candidate) {
       let current = toComparableContainmentPath(candidate, compareAsWindows);
+      if (!compareAsWindows && lengths.size <= maxLengths && current.startsWith("/")) {
+        for (const end of lengths) {
+          if (end !== current.length && current[end] !== "/") continue;
+          if (indexed.has(current.slice(0, end))) return true;
+        }
+        return indexed.has("/");
+      }
       for (;;) {
         if (indexed.has(current)) return true;
         const parent = pathApi.dirname(current);

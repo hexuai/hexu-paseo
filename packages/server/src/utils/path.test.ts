@@ -209,6 +209,17 @@ describe("indexed path containment", () => {
     expect(matcher.matchesExact(String.raw`\\?\C:\REPO\build\file`)).toBe(false);
   });
 
+  test.each([2, 20])("checks normalized boundaries with %i distinct root lengths", (count) => {
+    const roots = Array.from({ length: count }, (_, i) => "/repo/" + "a".repeat(i + 1));
+    const matcher = createPathContainmentMatcher({ roots, compareAsWindows: false });
+    const longest = roots[count - 1];
+    expect(matcher.matches(longest)).toBe(true);
+    expect(matcher.matches(longest + "/nested/file")).toBe(true);
+    expect(matcher.matches(longest + "b/nested/file")).toBe(false);
+    expect(matcher.matches("/repo/other/../a/file")).toBe(true);
+    expect(matcher.matches("/repo/a/../other/file")).toBe(false);
+  });
+
   test("handles filesystem roots and empty sets", () => {
     const posixRoot = createPathContainmentMatcher({ roots: ["/"], compareAsWindows: false });
     expect(posixRoot.matches("/repo/file")).toBe(true);
