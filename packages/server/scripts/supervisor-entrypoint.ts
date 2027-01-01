@@ -101,14 +101,27 @@ function resolvePackagedNodeEntrypointRunnerPath(currentScriptPath: string): str
   return existsSync(runnerPath) ? runnerPath : null;
 }
 
+function resolveNativeWorkerBinary(
+  execDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const ext = platform === "win32" ? ".exe" : "";
+  const preferred = path.join(execDir, `hexu-paseo-worker${ext}`);
+  if (existsSync(preferred)) {
+    return preferred;
+  }
+  const legacy = path.join(execDir, `paseo-worker${ext}`);
+  if (existsSync(legacy)) {
+    return legacy;
+  }
+  return preferred;
+}
+
 async function main(): Promise<void> {
   const config = parseConfig(process.argv.slice(2));
   const nativeWorker =
     process.versions.v8 === "0.0.0"
-      ? path.join(
-          path.dirname(process.execPath),
-          process.platform === "win32" ? "paseo-worker.exe" : "paseo-worker",
-        )
+      ? resolveNativeWorkerBinary(path.dirname(process.execPath))
       : null;
   if (nativeWorker && !existsSync(nativeWorker)) {
     throw new Error(`Paseo daemon worker is missing: ${nativeWorker}`);
