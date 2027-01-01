@@ -185,7 +185,7 @@ export function buildAgentSearchEntries(
       continue;
     }
 
-    const designation = "TurboPaseo Manager";
+    const designation = "hexu Manager";
     const hostLabel = showHost ? agent.serverLabel : undefined;
     managers.push({
       id: `manager:${agent.serverId}:${agent.id}`,
