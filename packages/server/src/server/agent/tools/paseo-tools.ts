@@ -3183,7 +3183,7 @@ function createToolCatalog(
     {
       title: "Detach agent",
       description:
-        "Detach a subagent into its own top-level workspace tab without stopping it. Removes parent linkage, archive cascade, and parent-bound subscriptions while preserving explicit subscriptions. Idempotent when already detached.",
+        "Detach a subagent into its own top-level workspace tab without stopping it. Removes parent link, archive cascade, and parent-bound subscriptions; keeps explicit subscriptions. Idempotent.",
       inputSchema: {
         agentId: AGENT_ID_INPUT_SCHEMA,
       },
@@ -4424,7 +4424,7 @@ function createToolCatalog(
     ...(scope === "agent"
       ? {
           agentId: AGENT_ID_INPUT_SCHEMA.optional().describe(
-            "Target agent UUID or unique ID prefix. Omit to update your own progress.",
+            "Agent UUID or unique ID prefix. Omit for yourself.",
           ),
         }
       : { agentId: AGENT_ID_INPUT_SCHEMA }),
@@ -4433,17 +4433,13 @@ function createToolCatalog(
       .min(0)
       .max(100)
       .nullable()
-      .describe(
-        "Completion percentage from 0 to 100 for the current work, or null to clear the progress indicator.",
-      ),
+      .describe("Completion of the current work; null clears the progress indicator."),
     status: z
       .string()
       .max(MAX_AGENT_PROGRESS_STATUS_LENGTH)
       .nullable()
       .optional()
-      .describe(
-        "Short label describing what you are currently working on. Omit to keep the current label; pass null to clear it.",
-      ),
+      .describe("Short label for the current work. Omit to keep the last label; null clears it."),
   };
 
   registerTool(
@@ -4452,8 +4448,8 @@ function createToolCatalog(
       title: "Set agent progress",
       description:
         scope === "agent"
-          ? "Update your current work progress percentage (0-100) and optional short status label shown in Paseo's Overview card and sidebar. Omit agentId to update your own progress. Call this as you make progress through multi-step work; pass percent: null to clear it."
-          : "Update an agent's current work progress percentage (0-100) and optional short status label shown in Paseo's Overview card and sidebar. Pass percent: null to clear it.",
+          ? "Report your progress percentage (0-100) and optional status label, shown in Paseo's Overview card and sidebar. Call this as multi-step work advances."
+          : "Set an agent's progress percentage (0-100) and optional status label, shown in Paseo's Overview card and sidebar.",
       inputSchema: setAgentProgressInputSchema,
       outputSchema: {
         success: z.boolean(),
