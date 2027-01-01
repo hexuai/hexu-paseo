@@ -682,6 +682,7 @@ test("discardIgnoredClassifications preserves FIFO order and skips consumed head
       notifications.emit("change", "rename", `generated/ignored-${i}.js`);
       notifications.emit("change", "rename", `kept-${i}.js`);
     }
+    await new Promise<void>((resolve) => setImmediate(resolve));
     // Drain 40 items so classificationQueueHead advances to 40 (< 64 compaction threshold).
     await flushNext(40);
     expect(startedPaths).toHaveLength(72);
@@ -763,6 +764,7 @@ test("linux classification queue enforces exact MAX_QUEUED_CLASSIFICATIONS bound
     for (let i = 0; i < 82; i += 1) {
       notifications.emit("change", "rename", `warmup-${i}.js`);
     }
+    await new Promise<void>((resolve) => setImmediate(resolve));
     // Drain 40 (32 + 8) so head = 40 (< 64 compaction threshold), leaving 32 in-flight and 10 queued.
     for (let i = 0; i < 32; i += 1) {
       pendingResolvers.shift()?.();

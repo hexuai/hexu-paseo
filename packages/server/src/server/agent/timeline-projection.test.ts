@@ -9,6 +9,7 @@ import {
   type TimelineProjectionEntry,
   type TimelineSeqRange,
 } from "./timeline-projection.js";
+import { selectTimelinePage } from "./timeline/internal/page-selector.js";
 import { TIMELINE_CONTRACT_BACKENDS, type InspectableTimelineBackend } from "./timeline/testing.js";
 
 describe("projectTimelineRows", () => {
@@ -1048,7 +1049,7 @@ describe("TimelineProjection constructor sourceRanges ordering", () => {
     }));
 
     const orderedProjection = new TimelineProjection(orderedRows);
-    const orderedPage = orderedProjection.selectPage({
+    const orderedPage = selectTimelinePage(orderedProjection.pageSource(), {
       bounds: { minSeq: 1, maxSeq: 100 },
       direction: "after",
       cursorSeq: 10,
@@ -1098,7 +1099,7 @@ describe("TimelineProjection constructor sourceRanges ordering", () => {
     ];
 
     const interleavedProjection = new TimelineProjection(interleavedRows);
-    const afterMiddle = interleavedProjection.selectPage({
+    const afterMiddle = selectTimelinePage(interleavedProjection.pageSource(), {
       bounds: { minSeq: 1, maxSeq: 4 },
       direction: "after",
       cursorSeq: 2,
