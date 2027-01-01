@@ -696,13 +696,13 @@ export class PluginRuntime {
     publishTurn: Promise<unknown> = Promise.resolve(),
   ): Promise<void> {
     if (this.plugins.has(pluginId)) throw new Error(`Plugin is already running: ${pluginId}`);
-    this.appendLog(pluginId, "stdout", "[paseo] Loading plugin");
+    this.appendLog(pluginId, "stdout", "[hexu] Loading plugin");
     const loaded = await this.loadDirectoryPlugin(pluginId, configuredPath, canPublish).catch(
       (error) => {
         this.appendLog(
           pluginId,
           "stderr",
-          `[paseo] Plugin failed to load: ${describeError(error)}`,
+          `[hexu] Plugin failed to load: ${describeError(error)}`,
         );
         throw error;
       },
@@ -715,7 +715,7 @@ export class PluginRuntime {
     publishTurn: Promise<unknown> = Promise.resolve(),
   ): Promise<void> {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
-    this.appendLog(input.id, "stdout", "[paseo] Loading plugin");
+    this.appendLog(input.id, "stdout", "[hexu] Loading plugin");
     const directory = path.resolve(input.directory);
     const native = isNativeBuild();
     let manifest: PluginManifest;
@@ -778,7 +778,7 @@ export class PluginRuntime {
       throw error;
     }
     this.registerPlugin(loaded);
-    this.appendLog(loaded.id, "stdout", "[paseo] Plugin ready");
+    this.appendLog(loaded.id, "stdout", "[hexu] Plugin ready");
   }
 
   async validatePlugin(configuredPath: string): Promise<void> {

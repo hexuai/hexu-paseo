@@ -1233,8 +1233,8 @@ export default function contribute(server: any) { server.registerProvider(provid
     expect(
       runtime.getLogs("lifecycle").map(({ stream, message }) => ({ stream, message })),
     ).toEqual([
-      { stream: "stdout", message: "[paseo] Loading plugin" },
-      { stream: "stdout", message: "[paseo] Plugin ready" },
+      { stream: "stdout", message: "[hexu] Loading plugin" },
+      { stream: "stdout", message: "[hexu] Plugin ready" },
       { stream: "stdout", message: "[paseo] Stopping plugin" },
       { stream: "stdout", message: "[paseo] Plugin stopped" },
     ]);
@@ -1411,7 +1411,7 @@ export default function contribute(server: any) { server.registerProvider(provid
     expect(wrapped).toHaveLength(500);
     expect(wrapped[0]?.message).toBe("msg-750");
     expect(wrapped[499]?.message).toBe("msg-1249");
-    // 2 lifecycle messages ("[paseo] Loading plugin", "[paseo] Plugin ready") preceded msg-0
+    // 2 lifecycle messages ("[hexu] Loading plugin", "[hexu] Plugin ready") preceded msg-0
     expect(wrapped[0]?.sequence).toBe(753);
     expect(wrapped[499]?.sequence).toBe(1252);
 
@@ -1499,11 +1499,11 @@ export default function contribute(server: any) { server.registerProvider(provid
     ).toEqual([
       {
         stream: "stdout",
-        message: "[paseo] Loading plugin",
+        message: "[hexu] Loading plugin",
       },
       {
         stream: "stderr",
-        message: expect.stringContaining("Plugin failed to load:"),
+        message: expect.stringContaining("[hexu] Plugin failed to load:"),
       },
     ]);
     await runtime.stopAll();
@@ -2726,7 +2726,7 @@ async function buildsAndLoadsExample(example: string): Promise<void> {
   try {
     await runtime.startPlugin(example, path.join(examplesDirectory, example));
     expect(runtime.catalog()).toMatchObject([{ id: example }]);
-    expect(pluginMessages(runtime, example)).toContain("[paseo] Plugin ready");
+    expect(pluginMessages(runtime, example)).toContain("[hexu] Plugin ready");
   } finally {
     await runtime.stopAll();
   }
