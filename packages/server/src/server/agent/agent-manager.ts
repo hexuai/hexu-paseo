@@ -11143,12 +11143,50 @@ function sortAllImportableProviderSessions(
   return result;
 }
 
+function isNewestFirst(sessions: readonly ManagedImportableProviderSession[]): boolean {
+  let previous = Infinity;
+  for (const session of sessions) {
+    const time = session.lastActivityAt.getTime();
+    if (time > previous || Number.isNaN(time)) return false;
+    previous = time;
+  }
+  return true;
+}
+
+// For a few sorted providers, comparing their heads avoids building a heap
+// of sessions. Earlier providers win ties, preserving the original order.
+function mergeNewestFirst(
+  lists: readonly (readonly ManagedImportableProviderSession[])[],
+  limit: number,
+): ManagedImportableProviderSession[] {
+  if (lists.length === 1) return lists[0]!.slice(0, limit);
+  const positions = lists.map(() => 0);
+  const result: ManagedImportableProviderSession[] = [];
+  while (result.length < limit) {
+    let newest = -Infinity;
+    let selected = 0;
+    for (let i = 0; i < lists.length; i++) {
+      const candidate = lists[i]![positions[i]!];
+      if (!candidate) continue;
+      const time = candidate.lastActivityAt.getTime();
+      if (time > newest) {
+        newest = time;
+        selected = i;
+      }
+    }
+    const position = positions[selected]!;
+    result.push(lists[selected]![position]!);
+    positions[selected] = position + 1;
+  }
+  return result;
+}
+
 /**
  * Merges importable sessions across provider result arrays and returns the top `limit`
  * ordered by descending `lastActivityAt` (with stable input-order tie-breaking and
  * invalid/`NaN` dates deterministically placed after valid dates).
  *
- * Uses O(K) bounded min-heap selection when `1 < limit < totalCount` and `limit <= 1024`,
+ * Merges up to four newest-first lists directly. Otherwise uses a bounded heap when `1 < limit < totalCount` and `limit <= 1024`,
  * avoiding `flatMap` array materialization and O(N log N) full sorting.
  */
 export function mergeTopImportableProviderSessions(
@@ -11179,6 +11217,10 @@ export function mergeTopImportableProviderSessions(
 
   if (maxItems === 1) {
     return selectSingleBestImportableProviderSession(providerResults);
+  }
+
+  if (providerResults.length <= 4 && providerResults.every(isNewestFirst)) {
+    return mergeNewestFirst(providerResults, maxItems);
   }
 
   if (maxItems < totalCount && maxItems <= IMPORTABLE_SESSION_TOP_K_HEAP_THRESHOLD) {
