@@ -1314,7 +1314,7 @@ describe("timeline write byte bounds", () => {
     );
     const beforeDetail = beforePlan.map((row) => row.detail).join("\n");
     expect(beforeDetail).toContain("timeline_rows_active");
-    expect(beforeDetail).not.toMatch(/TEMP B-TREE|SUBQUERY/);
+    expect(beforeDetail).toContain("INTEGER PRIMARY KEY (rowid=?)");
 
     const beforeUnboundedPlan = raw.read((sql) =>
       sql.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${ROWS_BEFORE_UNBOUNDED_SQL}`, 1, 3),
