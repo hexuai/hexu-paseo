@@ -148,7 +148,11 @@ function advanceZeroLengthIndex(pattern: RegExp, text: string, totalLength: numb
   return true;
 }
 
-function collectGroupMatches(texts: (Text | HTMLBRElement)[], pattern: RegExp, ranges: Range[]): void {
+function collectGroupMatches(
+  texts: (Text | HTMLBRElement)[],
+  pattern: RegExp,
+  ranges: Range[],
+): void {
   const nodes: (Text | HTMLBRElement)[] = [];
   const ends: number[] = [];
   const parts: string[] = [];
