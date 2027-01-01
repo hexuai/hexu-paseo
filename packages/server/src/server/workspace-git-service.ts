@@ -4026,8 +4026,14 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     workspaceTarget.repoGitRoot = repoTarget.repoGitRoot;
     repoTarget.workspaceKeys.add(workspaceTarget.cwd);
     // This checkout was read before it joined, so its remotes may be new to the repository.
+    const previousPlan = repoTarget.fetchState.plan;
     this.syncRepoFetchPlan(workspaceTarget);
-    this.publishRepoFetchState(repoTarget);
+    // A matching plan leaves the other checkouts' fetch state unchanged.
+    if (repoTarget.fetchState.plan === previousPlan) {
+      this.publishWorkspaceFetchState(workspaceTarget);
+    } else {
+      this.publishRepoFetchState(repoTarget);
+    }
   }
 
   private async ensureRepoTarget(workspaceTarget: WorkspaceGitTarget): Promise<void> {
@@ -6293,17 +6299,19 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   private publishRepoFetchState(repoTarget: RepoGitTarget): void {
     for (const key of repoTarget.workspaceKeys) {
       const target = this.workspaceTargets.get(key);
-      if (!target?.latestSnapshot?.git.isGit) {
-        continue;
-      }
-      const { fetchState: _previous, ...snapshot } = target.latestSnapshot;
-      const fetchState = this.describeFetchState(target);
-      this.rememberSnapshot(
-        target,
-        { ...snapshot, ...(fetchState ? { fetchState } : {}) },
-        { partial: true },
-      );
+      if (target) this.publishWorkspaceFetchState(target);
     }
+  }
+
+  private publishWorkspaceFetchState(target: WorkspaceGitTarget): void {
+    if (!target.latestSnapshot?.git.isGit) return;
+    const { fetchState: _previous, ...snapshot } = target.latestSnapshot;
+    const fetchState = this.describeFetchState(target);
+    this.rememberSnapshot(
+      target,
+      { ...snapshot, ...(fetchState ? { fetchState } : {}) },
+      { partial: true },
+    );
   }
 
   fetchRemotes(cwd: string): Promise<GitOperationSummary> {
