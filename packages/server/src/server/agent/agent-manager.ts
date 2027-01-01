@@ -5274,10 +5274,7 @@ export class AgentManager {
               return;
             }
             if (shouldDetachFromArchivedParent(parent, currentChild)) {
-              const detached = await this.detachAgentUnlocked(currentChild.id);
-              if (!detached.live) {
-                this.dispatchStoredAgentUpdated(detached.record);
-              }
+              await this.detachAgentUnlocked(currentChild.id);
             } else if (this.agents.has(currentChild.id)) {
               await this.archiveAgentUnlocked(currentChild.id, parent.archivedAt, childOptions);
             } else {
@@ -5975,6 +5972,9 @@ export class AgentManager {
     const result = await this.writeLabels(agentId, detachedAgentLabelPatch(record.labels));
     if (!result.record) {
       throw new Error(`Agent not found in storage after detach: ${agentId}`);
+    }
+    if (!result.record.internal) {
+      this.dispatchStoredAgentUpdated(result.record);
     }
     await this.fireAgentDetached(agentId);
     return { record: result.record, live: false, previousParentAgentId };
