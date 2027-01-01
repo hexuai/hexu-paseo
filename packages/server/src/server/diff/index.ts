@@ -380,10 +380,10 @@ export class DiffSubscriptions {
       void this.refresh(target);
     }, 150);
   }
-  private async emit(target: Target, frame: DiffFrame): Promise<void> {
+  private async emit(target: Target, frame: DiffFrame, encoded?: Uint8Array): Promise<void> {
     const encodeBodies =
-      frame.opcode === DiffOpcode.Bodies && target.listeners.size > 1
-        ? sharedBodyEncoder(frame)
+      frame.opcode === DiffOpcode.Bodies && (encoded || target.listeners.size > 1)
+        ? sharedBodyEncoder(frame, encoded)
         : undefined;
     // Delivery failure is per-listener: a dead socket must not abort the revision for
     // healthy listeners, nor drive run()'s catch into re-emitting to the same dead
@@ -419,13 +419,14 @@ export class DiffSubscriptions {
       const cached = target.cache.get(entry.path);
       if (entry.body && cached) bodies.push(cached.body);
     }
-    for await (const files of packBodies(bodies, target.committed)) {
-      await listener.emit({
+    for await (const { files, encoded } of packBodies(bodies, target.committed)) {
+      const frame = {
         opcode: DiffOpcode.Bodies,
         slot: 0,
         revision: target.committed,
         files,
-      });
+      } as const;
+      await listener.emit(frame, encoded ? sharedBodyEncoder(frame, encoded) : undefined);
       await setImmediate();
     }
     await listener.emit({
@@ -481,9 +482,9 @@ export class DiffSubscriptions {
         const omitted: string[] = [];
         const state = { cache, omitted, total: 0 };
         const records = this.readBodies(target, comparison, entries, state);
-        for await (const files of packBodies(records, revision)) {
+        for await (const { files, encoded } of packBodies(records, revision)) {
           if (isInterrupted(target)) break;
-          await this.emit(target, { opcode: DiffOpcode.Bodies, slot: 0, revision, files });
+          await this.emit(target, { opcode: DiffOpcode.Bodies, slot: 0, revision, files }, encoded);
         }
         if (isInterrupted(target)) continue;
         await this.emit(target, {
