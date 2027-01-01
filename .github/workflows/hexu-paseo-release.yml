@@ -34,7 +34,7 @@ env:
 jobs:
   package-js:
     name: Build and package standalone JS artifacts
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.HEXU_SORTIE_RUNNER == '1' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","sortie"]') || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
@@ -43,7 +43,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+      - name: Configure persistent local caches (self-hosted sortie)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          cache_root="$HOME/.cache/hexu-paseo"
+          mkdir -p "$cache_root/npm" "$HOME/.cache/gust"
+          {
+            printf 'XDG_CACHE_HOME=%s\n' "$HOME/.cache"
+            printf 'GUST_CACHE_DIR=%s\n' "$HOME/.cache/gust"
+            printf 'NPM_CONFIG_CACHE=%s\n' "$cache_root/npm"
+            printf 'NPM_CONFIG_PREFER_OFFLINE=true\n'
+          } >> "$GITHUB_ENV"
       - name: Check release tag version
         if: github.ref_type == 'tag'
         shell: bash
@@ -53,21 +65,27 @@ jobs:
           [[ "$GITHUB_REF_NAME" =~ ^"hexu-paseo-v$version"(-[1-9][0-9]*)?$ ]]
       - name: Install dependencies
         run: node scripts/npm-retry.mjs ci
-      - name: Build and typecheck server stack
+      - name: Build server stack
+        run: npm run build:server
+      - name: Typecheck, test core packages, and smoke-check CLI
+        shell: bash
         run: |
-          npm run build:server
-          npm run typecheck:server
-      - name: Run core package unit tests
-        run: |
-          npm run test --workspace=@getpaseo/protocol
-          npm run test --workspace=@getpaseo/relay
-          npm run test --workspace=@getpaseo/client
-          npm run test:unit --workspace=@getpaseo/cli
-      - name: Node CLI smoke check
-        run: |
-          node packages/cli/bin/paseo --help | grep -q '^Usage: paseo '
-          expected=$(node -p 'require("./packages/cli/package.json").version')
-          test "$(node packages/cli/bin/paseo --version)" = "$expected"
+          set -euo pipefail
+          npm run typecheck:server & p_tc=$!
+          npm run test --workspace=@getpaseo/protocol & p1=$!
+          npm run test --workspace=@getpaseo/relay & p2=$!
+          npm run test --workspace=@getpaseo/client & p3=$!
+          npm run test:unit --workspace=@getpaseo/cli & p4=$!
+          (
+            node packages/cli/bin/paseo --help | grep -q '^Usage: paseo '
+            expected=$(node -p 'require("./packages/cli/package.json").version')
+            test "$(node packages/cli/bin/paseo --version)" = "$expected"
+          ) & p_smoke=$!
+          status=0
+          for pid in "$p_tc" "$p1" "$p2" "$p3" "$p4" "$p_smoke"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
       - name: Pack standalone JS tarballs with checksums
         shell: bash
         run: |
@@ -88,7 +106,7 @@ jobs:
   build-hexud:
     name: Build native hexud (${{ matrix.label }})
     if: github.ref_type == 'tag' || inputs.build_native
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.host == 'linux-x64' && vars.HEXU_SORTIE_RUNNER == '1' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","sortie"]') || matrix.runner }}
     timeout-minutes: 150
     strategy:
       fail-fast: false
@@ -118,12 +136,43 @@ jobs:
           path: hexu
           submodules: true
           persist-credentials: false
-      - name: Set HEXU_PASEO_DIR
+      - name: Set HEXU_PASEO_DIR and build parallelism
         shell: bash
         run: |
           paseo_dir="$(pwd)/hexu-paseo"
           if [ "$RUNNER_OS" = Windows ]; then paseo_dir=$(cygpath -m "$paseo_dir"); fi
-          printf 'HEXU_PASEO_DIR=%s\n' "$paseo_dir" >> "$GITHUB_ENV"
+          jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+          {
+            printf 'HEXU_PASEO_DIR=%s\n' "$paseo_dir"
+            printf 'PORFFOR_JOBS=%s\n' "$jobs"
+          } >> "$GITHUB_ENV"
+      - name: Configure persistent local caches and fast linker (self-hosted sortie)
+        if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          cache_root="$HOME/.cache/hexu-paseo"
+          mkdir -p "$cache_root/npm" "$cache_root/static" "$cache_root/porffor" \
+            "$cache_root/hexu-target" "$cache_root/launcher-target" "$cache_root/zig" \
+            "$HOME/.cache/gust" "$HOME/.cache/zig" "$HOME/.cache/porffor" \
+            hexu/builds hexu/.scratch
+          rm -rf hexu/builds/static hexu/builds/launcher-target hexu/src/hexu/target hexu/.scratch/porffor
+          ln -s "$cache_root/static" hexu/builds/static
+          ln -s "$cache_root/launcher-target" hexu/builds/launcher-target
+          ln -s "$cache_root/hexu-target" hexu/src/hexu/target
+          ln -s "$cache_root/porffor" hexu/.scratch/porffor
+          {
+            printf 'XDG_CACHE_HOME=%s\n' "$HOME/.cache"
+            printf 'GUST_CACHE_DIR=%s\n' "$HOME/.cache/gust"
+            printf 'ZIG_GLOBAL_CACHE_DIR=%s\n' "$HOME/.cache/zig"
+            printf 'NPM_CONFIG_CACHE=%s\n' "$cache_root/npm"
+            printf 'NPM_CONFIG_PREFER_OFFLINE=true\n'
+          } >> "$GITHUB_ENV"
+          if command -v mold >/dev/null 2>&1; then
+            printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold\n' >> "$GITHUB_ENV"
+          elif command -v ld.lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+            printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+            printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld\n' >> "$GITHUB_ENV"
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24.22.3'
@@ -142,13 +191,24 @@ jobs:
           case "$RUNNER_OS" in
             Linux)
               rustup target add x86_64-unknown-linux-musl
-              sudo apt-get update
-              sudo apt-get install -y musl-tools
+              if ! command -v musl-gcc >/dev/null 2>&1; then
+                sudo apt-get update
+                sudo apt-get install -y musl-tools
+              fi
               echo HEXU_RUST_TARGET=x86_64-unknown-linux-musl >> "$GITHUB_ENV"
               ;;
             Windows) rustup target add x86_64-pc-windows-msvc ;;
           esac
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.environment != 'self-hosted'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: hexu-paseo-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('hexu/src/hexu/Cargo.lock', 'hexu/native/single/Cargo.lock') }}
+          restore-keys: hexu-paseo-cargo-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.environment != 'self-hosted'
         with:
           path: ${{ runner.temp }}/zig-archive
           key: zig-0.17.1-${{ matrix.zig_sha256 }}
@@ -157,7 +217,28 @@ jobs:
         env:
           ZIG_ARCHIVE: zig-${{ matrix.zig }}
           ZIG_SHA256: ${{ matrix.zig_sha256 }}
+          SELF_HOSTED: ${{ runner.environment == 'self-hosted' }}
         run: |
+          folder=${ZIG_ARCHIVE%.zip}
+          folder=${folder%.tar.xz}
+          if [ "$SELF_HOSTED" = true ] && [ "$RUNNER_OS" = Linux ]; then
+            zig_root="$HOME/.cache/hexu-paseo/zig"
+            zig_dir="$zig_root/$folder"
+            stamp="$zig_dir/.verified-$ZIG_SHA256"
+            if [ ! -f "$stamp" ] || [ ! -x "$zig_dir/zig" ]; then
+              mkdir -p "$zig_root"
+              tmp=$(mktemp -d "$zig_root/.tmp.XXXXXX")
+              trap 'rm -rf "$tmp"' EXIT
+              curl -fsSL "https://ziglang.org/download/0.17.1/$ZIG_ARCHIVE" -o "$tmp/$ZIG_ARCHIVE"
+              printf '%s  %s\n' "$ZIG_SHA256" "$tmp/$ZIG_ARCHIVE" | sha256sum -c -
+              tar -xf "$tmp/$ZIG_ARCHIVE" -C "$tmp"
+              touch "$tmp/$folder/.verified-$ZIG_SHA256"
+              rm -rf "$zig_dir"
+              mv "$tmp/$folder" "$zig_dir"
+            fi
+            printf '%s\n' "$zig_dir" >> "$GITHUB_PATH"
+            exit 0
+          fi
           mkdir -p "$RUNNER_TEMP/zig-archive"
           cd "$RUNNER_TEMP/zig-archive"
           [ -f "$ZIG_ARCHIVE" ] || curl -fsSL "https://ziglang.org/download/0.17.1/$ZIG_ARCHIVE" -o "$ZIG_ARCHIVE"
@@ -167,17 +248,26 @@ jobs:
             *.zip) "$SYSTEMROOT/System32/tar.exe" -xf "$ZIG_ARCHIVE" -C .. ;;
             *) tar -xf "$ZIG_ARCHIVE" -C .. ;;
           esac
-          folder=${ZIG_ARCHIVE%.zip}
-          printf '%s\n' "$RUNNER_TEMP/${folder%.tar.xz}" >> "$GITHUB_PATH"
+          printf '%s\n' "$RUNNER_TEMP/$folder" >> "$GITHUB_PATH"
       - name: Install native build dependencies (Linux)
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          SELF_HOSTED: ${{ runner.environment == 'self-hosted' }}
         run: |
           missing=
           for tool in gcc g++ make clang cmake pkg-config zstd; do command -v "$tool" || missing+=" $tool"; done
           if [ -n "$missing" ] || ! dpkg -s libsqlite3-0 > /dev/null; then
             sudo apt-get update
             sudo apt-get install -y build-essential clang cmake pkg-config zstd libsqlite3-0
+          fi
+          if [ "$SELF_HOSTED" != true ]; then
+            if command -v mold >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold\n' >> "$GITHUB_ENV"
+            elif command -v ld.lld >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld\n' >> "$GITHUB_ENV"
+            fi
           fi
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Install native build dependencies (macOS)
@@ -235,10 +325,18 @@ jobs:
           printf 'PKG_CONFIG_PATH=%s/lib/pkgconfig\n' "$clang64" >> "$GITHUB_ENV"
           printf 'PYTHON=python\n' >> "$GITHUB_ENV"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment != 'self-hosted'
         with:
           path: hexu/builds/static
           key: hexu-paseo-static-${{ matrix.host }}-${{ hashFiles('hexu/native/static/sources.sha256', 'hexu/native/static/*.patch', 'hexu/scripts/static-libs.sh', 'hexu/scripts/zig-cc.sh') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os != 'Windows' && runner.environment != 'self-hosted'
+        with:
+          path: ~/.cache/porffor
+          key: hexu-paseo-porffor-${{ matrix.host }}-${{ hashFiles('hexu/porffor-revision', 'hexu/patches/**', 'hexu/Makefile') }}-${{ github.sha }}
+          restore-keys: |
+            hexu-paseo-porffor-${{ matrix.host }}-${{ hashFiles('hexu/porffor-revision', 'hexu/patches/**', 'hexu/Makefile') }}-
+            hexu-paseo-porffor-${{ matrix.host }}-
       - name: Build and verify native hexud
         working-directory: hexu
         shell: bash
@@ -248,10 +346,11 @@ jobs:
           PACKAGE_LEVEL: ${{ inputs.quick && '3' || '19' }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          make porffor-compiler
-          make porffor-deps
+          side_by_side=(-j3 -O)
+          if [ "$RUNNER_OS" = macOS ]; then side_by_side=(); fi
+          make "${side_by_side[@]}" porffor-compiler porffor-deps
           make porffor-build
-          make dist UI= PASEO_IS_BUILT=1
+          make "${side_by_side[@]}" dist UI= PASEO_IS_BUILT=1
           exe=""
           if [[ "$HOST_NAME" == windows-* ]]; then exe=".exe"; fi
           archive="hexud-$HOST_NAME$exe"

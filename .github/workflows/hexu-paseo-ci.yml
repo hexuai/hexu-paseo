@@ -31,7 +31,7 @@ env:
 jobs:
   build-and-typecheck:
     name: Build, typecheck, and CLI smoke
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.HEXU_SORTIE_RUNNER == '1' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","sortie"]') || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
@@ -40,28 +40,51 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+      - name: Configure persistent local caches (self-hosted sortie)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          cache_root="$HOME/.cache/hexu-paseo"
+          mkdir -p "$cache_root/npm" "$HOME/.cache/gust"
+          {
+            printf 'XDG_CACHE_HOME=%s\n' "$HOME/.cache"
+            printf 'GUST_CACHE_DIR=%s\n' "$HOME/.cache/gust"
+            printf 'NPM_CONFIG_CACHE=%s\n' "$cache_root/npm"
+            printf 'NPM_CONFIG_PREFER_OFFLINE=true\n'
+          } >> "$GITHUB_ENV"
       - name: Install dependencies
         run: node scripts/npm-retry.mjs ci
       - name: Build server, client, protocol, and CLI
         run: npm run build:server
-      - name: Typecheck server stack
-        run: npm run typecheck:server
-      - name: Verify postinstall and release trigger contracts
+      - name: Typecheck, contracts, and CLI smoke check
+        shell: bash
+        env:
+          RUN_CLI_SMOKE: ${{ github.event_name != 'workflow_dispatch' || inputs.run_cli_smoke }}
         run: |
+          set -euo pipefail
+          npm run typecheck:server & p_tc=$!
           node --test scripts/postinstall-patches.test.mjs scripts/trace-daemon.test.mjs \
-            scripts/builtin-plugins-dist.test.mjs scripts/release-triggers.test.mjs
-      - name: Node CLI smoke check
-        if: github.event_name != 'workflow_dispatch' || inputs.run_cli_smoke
-        run: |
-          node packages/cli/bin/paseo --help | grep -q '^Usage: paseo '
-          expected=$(node -p 'require("./packages/cli/package.json").version')
-          actual=$(node packages/cli/bin/paseo --version)
-          test "$actual" = "$expected"
+            scripts/builtin-plugins-dist.test.mjs scripts/release-triggers.test.mjs & p_contracts=$!
+          if [ "$RUN_CLI_SMOKE" = true ]; then
+            (
+              node packages/cli/bin/paseo --help | grep -q '^Usage: paseo '
+              expected=$(node -p 'require("./packages/cli/package.json").version')
+              actual=$(node packages/cli/bin/paseo --version)
+              test "$actual" = "$expected"
+            ) & p_smoke=$!
+          fi
+          status=0
+          wait "$p_tc" || status=1
+          wait "$p_contracts" || status=1
+          if [ "${p_smoke:-}" != "" ]; then
+            wait "$p_smoke" || status=1
+          fi
+          exit "$status"
 
   unit-tests:
     name: Workspace unit tests
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.HEXU_SORTIE_RUNNER == '1' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","sortie"]') || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
@@ -70,20 +93,38 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+      - name: Configure persistent local caches (self-hosted sortie)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          cache_root="$HOME/.cache/hexu-paseo"
+          mkdir -p "$cache_root/npm" "$HOME/.cache/gust"
+          {
+            printf 'XDG_CACHE_HOME=%s\n' "$HOME/.cache"
+            printf 'GUST_CACHE_DIR=%s\n' "$HOME/.cache/gust"
+            printf 'NPM_CONFIG_CACHE=%s\n' "$cache_root/npm"
+            printf 'NPM_CONFIG_PREFER_OFFLINE=true\n'
+          } >> "$GITHUB_ENV"
       - name: Install dependencies
         run: node scripts/npm-retry.mjs ci
       - name: Build server stack
         run: npm run build:server
-      - name: Run protocol, relay, highlight, client, and plugin tests
+      - name: Run core package and CLI unit tests in parallel
+        shell: bash
         run: |
-          npm run test --workspace=@getpaseo/protocol
-          npm run test --workspace=@getpaseo/relay
-          npm run test --workspace=@getpaseo/highlight
-          npm run test --workspace=@getpaseo/client
-          npm run test --workspace=@getpaseo/plugin
-          npm run test --workspace=@getpaseo/builtin-plugins
-      - name: Run CLI unit tests
-        run: npm run test:unit --workspace=@getpaseo/cli
+          set -euo pipefail
+          npm run test --workspace=@getpaseo/protocol & p1=$!
+          npm run test --workspace=@getpaseo/relay & p2=$!
+          npm run test --workspace=@getpaseo/highlight & p3=$!
+          npm run test --workspace=@getpaseo/client & p4=$!
+          npm run test --workspace=@getpaseo/plugin & p5=$!
+          npm run test --workspace=@getpaseo/builtin-plugins & p6=$!
+          npm run test:unit --workspace=@getpaseo/cli & p7=$!
+          status=0
+          for pid in "$p1" "$p2" "$p3" "$p4" "$p5" "$p6" "$p7"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
       - name: Run server unit tests
         run: npm run test:unit --workspace=@getpaseo/server
