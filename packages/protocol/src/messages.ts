@@ -4176,6 +4176,13 @@ export const RenameTerminalRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const TerminalHandoffRequestSchema = z.object({
+  type: z.literal("terminal.handoff.apply.request"),
+  terminalId: z.string(),
+  action: z.enum(["agent", "user", "promote"]),
+  requestId: z.string(),
+});
+
 export const StartWorkspaceScriptRequestSchema = z.object({
   type: z.literal("start_workspace_script_request"),
   workspaceId: z.string(),
@@ -4782,6 +4789,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   UnsubscribeTerminalsRequestSchema,
   CreateTerminalRequestSchema,
   RenameTerminalRequestSchema,
+  TerminalHandoffRequestSchema,
   StartWorkspaceScriptRequestSchema,
   WorkspaceScriptListRequestSchema,
   WorkspaceScriptStartRequestSchema,
@@ -5012,6 +5020,7 @@ export const ServerInfoStatusPayloadSchema = z
         creationLifecycle: z.boolean().optional(),
         // COMPAT(terminalCreateWithId): added in v0.23.0, remove gate after 2027-06-26.
         terminalCreateWithId: z.boolean().optional(),
+        terminalHandoff: z.boolean().optional(),
         // COMPAT(hubAgentRpc): added in v0.8.0; remove gate after 2027-03-05.
         hubAgentRpc: z.boolean().optional(),
         // COMPAT(toolPolicyEvaluation): added in v0.21.0; remove gate after 2027-06-08.
@@ -8943,9 +8952,16 @@ export const ListCommandsResponseSchema = z.object({
 // Terminal Outbound Messages
 // ============================================================================
 
+export const TerminalHandoffInfoSchema = z.object({
+  owner: z.enum(["agent", "user"]),
+  canPromote: z.boolean(),
+  promoted: z.boolean(),
+});
+
 const TerminalInfoSchema = z.object({
   createdAt: z.string().nullable().optional(),
   isScript: z.boolean().optional(),
+  handoff: TerminalHandoffInfoSchema.optional(),
   id: z.string(),
   name: z.string(),
   cwd: z.string(),
@@ -9028,6 +9044,14 @@ export const RenameTerminalResponseSchema = z.object({
   payload: z.object({
     requestId: z.string(),
     success: z.boolean(),
+    error: z.string().nullable(),
+  }),
+});
+
+export const TerminalHandoffResponseSchema = z.object({
+  type: z.literal("terminal.handoff.apply.response"),
+  payload: z.object({
+    requestId: z.string(),
     error: z.string().nullable(),
   }),
 });
@@ -9808,6 +9832,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   TerminalsChangedSchema,
   CreateTerminalResponseSchema,
   RenameTerminalResponseSchema,
+  TerminalHandoffResponseSchema,
   SubscribeTerminalResponseSchema,
   KillTerminalResponseSchema,
   CaptureTerminalResponseSchema,
@@ -10378,6 +10403,7 @@ export type UnsubscribeTerminalsRequest = z.infer<typeof UnsubscribeTerminalsReq
 export type TerminalsChanged = z.infer<typeof TerminalsChangedSchema>;
 export type CreateTerminalRequest = z.infer<typeof CreateTerminalRequestSchema>;
 export type CreateTerminalResponse = z.infer<typeof CreateTerminalResponseSchema>;
+export type TerminalHandoffRequest = z.infer<typeof TerminalHandoffRequestSchema>;
 export type RenameTerminalRequest = z.infer<typeof RenameTerminalRequestSchema>;
 export type RenameTerminalResponse = z.infer<typeof RenameTerminalResponseSchema>;
 export type StartWorkspaceScriptRequest = z.infer<typeof StartWorkspaceScriptRequestSchema>;

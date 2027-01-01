@@ -1816,6 +1816,72 @@ describe("queued send_agent_prompt closure notifications", () => {
     };
   }
 
+  test("hands back a live terminal and wakes its agent after a promoted command", async () => {
+    const env = await openQueuedDaemon({});
+    try {
+      const cwd = env.workDir;
+      const { workspace } = await env.wsClient.createWorkspace({
+        source: { kind: "directory", path: cwd },
+      });
+      const agent = await env.daemon.agentManager.createAgent(
+        { provider: Object.keys(createTestAgentClients())[0]!, cwd },
+        undefined,
+        { workspaceId: workspace!.id },
+      );
+      const mcp = await env.connectAgentMcp(agent.id);
+      const created = await mcp.callTool({
+        name: "create_terminal",
+        args: {
+          command: [
+            process.execPath,
+            "-e",
+            `
+              process.stdin.setRawMode(true);
+              process.stdin.on("data", (data) => {
+                for (const key of data.toString()) {
+                  if (key === "x") console.log("user-input");
+                  else process.exit(key === "q" ? 7 : 9);
+                }
+              });
+              console.log("ready");
+            `,
+          ],
+        },
+      });
+      expect(created.isError).not.toBe(true);
+      const terminalId = String(getStructuredContent(created)?.id);
+      const capture = async () => mcp.callTool({ name: "capture_terminal", args: { terminalId } });
+
+      await expect
+        .poll(async () => getStructuredContent(await capture())?.lines)
+        .toContain("ready");
+      env.wsClient.sendTerminalInput(terminalId, { type: "input", data: "!" });
+      await env.wsClient.applyTerminalHandoff(terminalId, "user");
+      expect((await capture()).isError).toBe(true);
+      env.wsClient.sendTerminalInput(terminalId, { type: "input", data: "x" });
+      await env.wsClient.applyTerminalHandoff(terminalId, "agent");
+      await expect
+        .poll(async () => getStructuredContent(await capture())?.lines)
+        .toContain("user-input");
+
+      await env.wsClient.applyTerminalHandoff(terminalId, "promote");
+      await env.wsClient.applyTerminalHandoff(terminalId, "promote");
+      expect(env.daemon.agentManager.listAgentBackgroundWork(agent.id)).toHaveLength(1);
+      const send = await mcp.callTool({
+        name: "send_terminal_keys",
+        args: { terminalId, keys: "q", literal: true },
+      });
+      expect(send.isError).not.toBe(true);
+      const wake = `Background terminal ${terminalId} finished (exit code 7).`;
+      await expect
+        .poll(() => env.prompts.filter((prompt) => prompt.includes(wake)))
+        .toHaveLength(1);
+      expect(env.daemon.agentManager.listAgentBackgroundWork(agent.id)).toHaveLength(0);
+    } finally {
+      await env.stop();
+    }
+  }, 30000);
+
   test("queued messages identify the renamed sender", async () => {
     const env = await openQueuedDaemon({});
     try {
