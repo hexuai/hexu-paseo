@@ -1,3 +1,4 @@
+import { TranscriptSearchRequestSchema, TranscriptSearchResponseSchema } from "./search.js";
 import { AgentMessageSchema } from "./agent-message.js";
 import {
   AgentQueueCollection,
@@ -4681,6 +4682,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   DaemonUpdateRequestMessageSchema,
   FetchAgentTimelineRequestMessageSchema,
   AgentTimelineSearchRequestMessageSchema,
+  TranscriptSearchRequestSchema,
   AgentTimelineListPromptsRequestMessageSchema,
   ProviderSubagentListRequestMessageSchema,
   ProviderSubagentsArchiveRequestMessageSchema,
@@ -5009,6 +5011,7 @@ export const ServerInfoStatusPayloadSchema = z
         agentRequestReceipts: z.boolean().optional(),
         // COMPAT(workspaceRequestReceipts): added in v0.8.0; remove gate after 2027-03-07.
         workspaceRequestReceipts: z.boolean().optional(),
+        search: z.object({ transcripts: z.boolean().optional() }).optional(),
         creationLifecycle: z.boolean().optional(),
         // COMPAT(terminalCreateWithId): added in v0.23.0, remove gate after 2027-06-26.
         terminalCreateWithId: z.boolean().optional(),
@@ -9646,6 +9649,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   AgentTimelineReplacementMessageSchema,
   AgentTimelineRewindMessageSchema,
   AgentTimelineSearchResponseMessageSchema,
+  TranscriptSearchResponseSchema,
   AgentTimelineListPromptsResponseMessageSchema,
   ProviderSubagentListResponseMessageSchema,
   ProviderSubagentsArchiveResponseMessageSchema,
