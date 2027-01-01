@@ -1745,7 +1745,7 @@ export class Session {
       listProviderAvailability: (availabilityOptions) =>
         this.agentManager.listProviderAvailability(availabilityOptions),
       getTerminalsUnavailable: () => terminalManager?.getUnavailableError?.()?.message ?? null,
-      listAgents: () => this.agentManager.listAgents(),
+      listAgents: () => this.agentManager.listAgentsReadonly(),
       listProjects: () => this.projectRegistry.list(),
       countWorkspaces: () => this.workspaceRegistry.countAll(),
       listActiveWorkspaces: () => this.workspaceRegistry.listActive(),
@@ -7568,7 +7568,7 @@ export class Session {
 
     // Explicit identifier resolution admits archived agents by ID prefix.
     const knownIds = new Set(await this.agentStorage.listIdsByPrefix(trimmed));
-    for (const agent of this.agentManager.listAgents()) {
+    for (const agent of this.agentManager.listAgentsReadonly()) {
       if (agent.id.startsWith(trimmed)) knownIds.add(agent.id);
     }
 

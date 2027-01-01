@@ -79,7 +79,7 @@ export function createDaemonScopeResolver(deps: {
           (handle.nativeHandle !== undefined &&
             candidate.persistence?.nativeHandle === handle.nativeHandle));
       const results: Array<{ workspaceId?: string | null; cwd: string }> = [];
-      for (const live of agentManager.listAgents()) {
+      for (const live of agentManager.listAgentsReadonly()) {
         if (matches(live)) results.push({ workspaceId: live.workspaceId, cwd: live.cwd });
       }
       // Match the exact storage lookup used by unarchiveAgentByHandle (including native aliases).
