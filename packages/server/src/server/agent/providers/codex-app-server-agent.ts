@@ -1,3 +1,4 @@
+import { withHistory } from "../session-review.js";
 import { codexUpdateEnv } from "./codex-update-home.js";
 import { readCodexModelPages } from "./codex-model-pages.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
@@ -10548,6 +10549,11 @@ export class CodexAppServerAgentClient implements AgentClient {
     options?: ListImportableSessionsOptions,
   ): Promise<ImportableProviderSession[]> {
     const environment = buildCodexAppServerEnv(this.runtimeSettings);
+    if (options?.review && !this.customProviderConfig()) {
+      return withHistory("codex", environment, options.signal, () =>
+        this.listImportableSessions({ ...options, review: false }),
+      );
+    }
     const spawn = await this.prepareAppServerSpawn({ environment });
     const { client } = await codexAppServerStartup.start({
       stateDirKey: codexStartupStateDirKey(environment),
@@ -10584,7 +10590,7 @@ export class CodexAppServerAgentClient implements AgentClient {
       );
       return threads.slice(0, limit).map((thread) => {
         const threadId = typeof thread.id === "string" ? thread.id : "";
-        const cwd = typeof thread.cwd === "string" ? thread.cwd : process.cwd();
+        const cwd = typeof thread.cwd === "string" ? thread.cwd : "";
         const preview = typeof thread.preview === "string" ? thread.preview : null;
         const title = typeof thread.name === "string" && thread.name.trim() ? thread.name : preview;
 

@@ -8532,6 +8532,9 @@ export class Session {
         payload: {
           requestId: request.requestId,
           entries: result.entries,
+          // An older client keeps requesting up to 200 ordinary rows. Only a host
+          // without a workspace scope may offer a machine-wide history review.
+          ...(!this.authorization.hasScope() ? { reviewLimit: 5000 } : {}),
           ...(result.filteredAlreadyImportedCount > 0
             ? { filteredAlreadyImportedCount: result.filteredAlreadyImportedCount }
             : {}),
