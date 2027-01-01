@@ -61,6 +61,18 @@ interface ForEachRefParseState {
 }
 
 function recordForEachRefLine(line: string, state: ForEachRefParseState): void {
+  // Most remote branches have empty symref, upstream and upstream source fields.
+  if (line.startsWith("refs/remotes/")) {
+    const end = line.indexOf("\0");
+    if (end !== -1 && line.startsWith("\0\0\0\0", end)) {
+      const ref = ownRetainedString(line.slice(0, end));
+      state.refs.add(ref);
+      const oidEnd = line.indexOf("\0", end + 4);
+      const oid = line.slice(end + 4, oidEnd === -1 ? line.length : oidEnd);
+      if (oid) state.refOids.set(ref, ownRetainedString(oid));
+      return;
+    }
+  }
   const parts = line.split("\0");
   const rawRef = parts[0] ?? "";
   if (!rawRef) {

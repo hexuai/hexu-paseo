@@ -7,6 +7,7 @@ import { parseGitdirMarkerPayload } from "./git-dir-layout.js";
 import { ownRetainedString } from "./own-retained-string.js";
 import { bufferHasPackedRefWithPrefix, scanPackedRefsBufferForRef } from "./packed-refs.js";
 import { isSafeRefName, trimGitSpace } from "./ref-name.js";
+import { parseForEachRefOutput } from "./refs-snapshot.js";
 
 function makeFixedNow(value: number): () => number {
   return () => value;
@@ -191,4 +192,22 @@ describe("git-metadata internal primitives", () => {
     expect(bufferHasPackedRefWithPrefix(buf, "refs/heads/commented")).toBe(false);
     expect(bufferHasPackedRefWithPrefix(buf, "refs/heads/no-eol")).toBe(true);
   });
+});
+
+it("reads ordinary remote refs alongside symbolic HEAD and tracked branches", () => {
+  const remote = "refs/remotes/origin/日本語";
+  const local = "refs/heads/日本語";
+  const oid = "a".repeat(40);
+  const rows = [
+    ["refs/remotes/origin/HEAD", remote, "", "", oid, ""],
+    [remote, "", "", "", oid, ""],
+    [local, "", remote, local, oid, "ahead 1"],
+  ];
+  const snapshot = parseForEachRefOutput(rows.map((row) => row.join("\0")).join("\r\n"), [
+    "origin",
+  ]);
+  expect(snapshot.refOids.get(remote)).toBe(oid);
+  expect(snapshot.remoteHeads.get("origin")).toBe(remote);
+  expect(snapshot.upstreams.get(local)).toBe(remote);
+  expect(snapshot.branchUpstreams.get(local)).toEqual({ ref: remote, track: "ahead 1" });
 });
