@@ -11234,6 +11234,11 @@ export class Session {
     }
   }
 
+  private isPluginSteer(requested: AgentActiveTurnBehavior | undefined): boolean {
+    // Caller-scoped plugin sessions may preserve a human account and transport.
+    return requested === "steer" && this.pluginId !== undefined;
+  }
+
   /** An agent sender's message steers by default (or queues if its provider cannot steer). */
   private agentSenderBehavior(
     requested: AgentActiveTurnBehavior | undefined,
@@ -11558,8 +11563,7 @@ export class Session {
       // An agent's message never reads as a person's, and no client names its own author.
       const author = msg.sourceAgentId ? undefined : this.accessSession?.promptAuthor();
       const identity = this.promptIdentity(author, msg.sourceAgentId);
-      // Caller-scoped plugin sessions may preserve a human account and transport.
-      const pluginSteer = requested === "steer" && this.pluginId !== undefined;
+      const pluginSteer = this.isPluginSteer(requested);
       let messageReceipt: AgentMessageReceipt | undefined;
       const directBehavior = requested === "steer" ? "steer" : "interrupt";
       const enqueue = async (direct?: { messageId: string }) => {
