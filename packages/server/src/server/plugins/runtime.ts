@@ -1,3 +1,5 @@
+import { PluginIdSchema } from "@getpaseo/protocol/plugin-config";
+import { restoreLegacyPluginStorage } from "./legacy-storage.js";
 import { readDaemonPluginManifest, type PluginManifest } from "./manifest.js";
 import { WasmServerHost } from "./wasm-server-host.js";
 import { PluginSettingsStore } from "./settings/index.js";
@@ -689,6 +691,13 @@ export class PluginRuntime {
     return () => this.unexpectedExitListeners.delete(listener);
   }
 
+  private async restoreLegacyStorage(pluginId: string): Promise<void> {
+    if (pluginId.startsWith("paseo-") || !PluginIdSchema.safeParse(pluginId).success) return;
+    if (this.dependencies.settingsDirectory)
+      await restoreLegacyPluginStorage(this.dependencies.settingsDirectory, pluginId);
+    await restoreLegacyPluginStorage(this.dependencies.dataDirectory, pluginId);
+  }
+
   async startPlugin(
     pluginId: string,
     configuredPath: string,
@@ -697,7 +706,10 @@ export class PluginRuntime {
   ): Promise<void> {
     if (this.plugins.has(pluginId)) throw new Error(`Plugin is already running: ${pluginId}`);
     this.appendLog(pluginId, "stdout", "[hexu] Loading plugin");
-    const loaded = await this.loadDirectoryPlugin(pluginId, configuredPath, canPublish).catch(
+    const loaded = await (async () => {
+      await this.restoreLegacyStorage(pluginId);
+      return this.loadDirectoryPlugin(pluginId, configuredPath, canPublish);
+    })().catch(
       (error) => {
         this.appendLog(
           pluginId,
@@ -716,6 +728,7 @@ export class PluginRuntime {
   ): Promise<void> {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
     this.appendLog(input.id, "stdout", "[hexu] Loading plugin");
+    await this.restoreLegacyStorage(input.id);
     const directory = path.resolve(input.directory);
     const native = isNativeBuild();
     let manifest: PluginManifest;

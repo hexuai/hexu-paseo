@@ -1255,6 +1255,47 @@ export default function contribute(server) {
     await service.stopAllPlugins();
   }, 20_000);
 
+  it.each(["alias", "community-helper"])(
+    "restores legacy settings and data at startup for %s without overwriting current files",
+    async (id) => {
+      const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-home-"));
+      roots.push(home);
+      const directory = await createPlugin(
+        id,
+        "export default function contribute() { return () => undefined; }",
+      );
+      const settingsDirectory = path.join(home, "plugin-settings");
+      const legacySettings = path.join(settingsDirectory, `paseo-${id}`, "preferences.json");
+      const legacyData = path.join(home, "plugin-data", `paseo-${id}`, "nested", "saved.json");
+      const currentSettings = path.join(settingsDirectory, id, "preferences.json");
+      const currentData = path.join(home, "plugin-data", id, "nested", "saved.json");
+      for (const file of [legacySettings, legacyData]) {
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, "legacy");
+      }
+      await mkdir(path.dirname(currentSettings), { recursive: true });
+      const service = createService(
+        home,
+        { [id]: { source: "directory", path: directory, enabled: true } },
+        { settingsDirectory },
+      );
+      try {
+        await service.start();
+        expect(service.catalog()).toEqual([expect.objectContaining({ id })]);
+        for (const file of [currentSettings, currentData, legacySettings, legacyData]) {
+          expect(await readFile(file, "utf8")).toBe("legacy");
+        }
+        await writeFile(currentSettings, "current");
+        await writeFile(currentData, "current");
+        await service.reloadPlugin(id);
+        expect(await readFile(currentSettings, "utf8")).toBe("current");
+        expect(await readFile(currentData, "utf8")).toBe("current");
+      } finally {
+        await service.stopAllPlugins();
+      }
+    },
+  );
+
   describe("legacy Git migration", () => {
     const id = "legacy-review";
     const pluginPath = "plugins/review";
@@ -1409,7 +1450,12 @@ export default function contribute(server: PluginServerContext) {
             status: "ready",
             values: { message: "keep my settings" },
           });
+          const dataFile = path.join(home, "plugin-data", id, "saved.json");
+          await mkdir(path.dirname(dataFile), { recursive: true });
+          await writeFile(dataFile, "saved data");
           await service.removePlugin(id);
+          expect(await readFile(settingsFile, "utf8")).toBe(savedSettings);
+          expect(await readFile(dataFile, "utf8")).toBe("saved data");
           await expect(stat(path.join(home, "plugins", id))).rejects.toMatchObject({
             code: "ENOENT",
           });
