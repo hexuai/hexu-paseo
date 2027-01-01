@@ -140,9 +140,15 @@ class Observation implements ManagedObservation, ObservationHost {
   }
 
   queueEvent(type: FileChangeType, path: string): void {
-    if (!this.isActive() || this.isIgnored(path)) return;
+    if (!this.isActive()) return;
     const previous = this.pendingEvents.get(path);
-    this.pendingEvents.set(path, mergeChange(previous, { path, type }));
+    if (previous) {
+      // updateIgnore prunes excluded paths before any new events can arrive.
+      previous.type = mergeChange(previous.type, type);
+      return;
+    }
+    if (this.isIgnored(path)) return;
+    this.pendingEvents.set(path, { path, type });
     if (this.flushTimer) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
@@ -177,10 +183,9 @@ function samePaths(left: string[], right: string[]): boolean {
   return left.length === right.length && left.every((path, index) => path === right[index]);
 }
 
-function mergeChange(previous: FileChange | undefined, next: FileChange): FileChange {
-  if (!previous) return next;
-  if (previous.type === "create" && next.type === "delete") return { ...next, type: "update" };
-  if (previous.type === "delete" && next.type === "create") return { ...next, type: "update" };
-  if (previous.type === "create") return previous;
+function mergeChange(previous: FileChangeType, next: FileChangeType): FileChangeType {
+  if (previous === "create" && next === "delete") return "update";
+  if (previous === "delete" && next === "create") return "update";
+  if (previous === "create") return previous;
   return next;
 }
