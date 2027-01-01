@@ -1,3 +1,4 @@
+import { McpImportSession } from "../mcp/session.js";
 // New session subsystems live under `session/<domain>/`, not in this file.
 import { SourceTransportClosedError } from "./websocket/source-transport-closed.js";
 import { managePluginStorage } from "./plugins/storage.js";
@@ -1082,6 +1083,7 @@ const pendingAgentRefreshes = new WeakMap<
 >();
 
 export class Session {
+  private readonly mcpImport = new McpImportSession();
   private readonly connectedHostSession: ConnectedHostSession | null;
   private readonly lanPairingSession: LanPairingSession;
   private readonly tunnelSession: TunnelSession | null;
@@ -4893,6 +4895,20 @@ export class Session {
         return this.providerCatalogSession.handleGetProvidersSnapshotRequest(msg);
       case "refresh_providers_snapshot_request":
         return this.providerCatalogSession.handleRefreshProvidersSnapshotRequest(msg);
+      case "mcp.client.preview.request":
+        return this.mcpImport.preview(msg.source).then((result) => {
+          this.emit({
+            type: "mcp.client.preview.response",
+            payload: { requestId: msg.requestId, ...result },
+          });
+        });
+      case "mcp.client.probe.request":
+        return this.mcpImport.probe(msg.previewId, msg.index).then((result) => {
+          this.emit({
+            type: "mcp.client.probe.response",
+            payload: { requestId: msg.requestId, ...result },
+          });
+        });
       case "provider_diagnostic_request":
         return this.providerCatalogSession.handleProviderDiagnosticRequest(msg);
       case "provider.installation.inspect.request":

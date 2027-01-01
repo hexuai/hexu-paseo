@@ -4441,6 +4441,7 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(daemonToolsConfig): added in v0.18.2, remove gate after 2027-06-01.
         daemonToolsConfig: true,
         providerInstallation: true,
+        mcpLifecycle: true,
         pluginAuthentication: true,
         // COMPAT(providerInstances): added in v0.23.0, remove gate after 2027-06-22.
         providerInstances: true,
