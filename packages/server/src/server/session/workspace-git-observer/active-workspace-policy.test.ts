@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import type { WorkspaceGitRuntimeSnapshot } from "../../workspace-git-service.js";
 import {
+  compareOneShotRefreshPriority,
   hasOpenPullRequest,
   isSnapshotHydrated,
   planWorkspaceObservation,
@@ -93,6 +94,20 @@ function makeSnapshot(overrides?: TestSnapshotOverrides): WorkspaceGitRuntimeSna
 }
 
 describe("planWorkspaceObservation", () => {
+  test("large refresh queues preserve priority and ID order even without valid timestamps", () => {
+    const candidates = Array.from({ length: 512 }, (_, index) =>
+      makeCandidate(String(512 - index), {
+        createdAt: null,
+        updatedAt: index % 3 ? isoAt(NOW_MS - (index % 7) * MINUTE_MS) : "invalid",
+        needsForcedRefresh: index % 13 === 0,
+        status: index % 5 === 0 ? "waiting" : "done",
+        pinnedAt: index % 11 === 0 ? isoAt(NOW_MS) : null,
+      }),
+    );
+    const plan = planWorkspaceObservation({ candidates, demandedWorkspaceIds: new Set() });
+    expect(plan.oneShotRefresh).toEqual([...candidates].sort(compareOneShotRefreshPriority));
+  });
+
   test("never lets pinned workspaces starve running workspaces and orders one-shot refresh as attention -> pinned -> recent -> rest", () => {
     const candidates: ActiveWorkspaceCandidate[] = [];
 
@@ -451,7 +466,7 @@ describe("snapshot policy predicates", () => {
               headRefName: "feature",
               isMerged: false,
               checksStatus: "success",
-              checks: [{ name: "ci", status: "success" }],
+              checks: [{ name: "ci", status: "success", url: null }],
             },
           },
         }),
@@ -469,7 +484,7 @@ describe("snapshot policy predicates", () => {
               headRefName: "feature",
               isMerged: true,
               checksStatus: "pending",
-              checks: [{ name: "ci", status: "pending" }],
+              checks: [{ name: "ci", status: "pending", url: null }],
             },
           },
         }),
@@ -487,7 +502,7 @@ describe("snapshot policy predicates", () => {
               headRefName: "feature",
               isMerged: false,
               checksStatus: "pending",
-              checks: [{ name: "ci", status: "pending" }],
+              checks: [{ name: "ci", status: "pending", url: null }],
             },
           },
         }),

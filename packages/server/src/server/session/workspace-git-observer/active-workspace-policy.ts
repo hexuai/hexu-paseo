@@ -147,18 +147,6 @@ function compareCodeUnits(left: string, right: string): number {
   return 0;
 }
 
-function compareRecencyDescending(
-  left: ActiveWorkspaceCandidate,
-  right: ActiveWorkspaceCandidate,
-): number {
-  const leftActivity = latestWorkspaceActivityMs(left);
-  const rightActivity = latestWorkspaceActivityMs(right);
-  if (leftActivity !== rightActivity) {
-    return rightActivity - leftActivity;
-  }
-  return compareCodeUnits(left.id, right.id);
-}
-
 function compareLiveWatchOrder(
   left: ActiveWorkspaceCandidate,
   right: ActiveWorkspaceCandidate,
@@ -177,7 +165,7 @@ function compareLiveWatchOrder(
  * 3. Pinned workspaces (`pinnedAt != null`)
  * 4. Recently active and remaining foreground workspaces (descending by `latestWorkspaceActivityMs`)
  */
-export function compareOneShotRefreshPriority(
+function compareRefreshGroup(
   left: ActiveWorkspaceCandidate,
   right: ActiveWorkspaceCandidate,
 ): number {
@@ -200,12 +188,32 @@ export function compareOneShotRefreshPriority(
     }
   }
 
-  const pinnedOrder = Number(!left.pinnedAt) - Number(!right.pinnedAt);
-  if (pinnedOrder !== 0) {
-    return pinnedOrder;
-  }
+  return Number(!left.pinnedAt) - Number(!right.pinnedAt);
+}
 
-  return compareRecencyDescending(left, right);
+export function compareOneShotRefreshPriority(
+  left: ActiveWorkspaceCandidate,
+  right: ActiveWorkspaceCandidate,
+): number {
+  return (
+    compareRefreshGroup(left, right) ||
+    latestWorkspaceActivityMs(right) - latestWorkspaceActivityMs(left) ||
+    compareCodeUnits(left.id, right.id)
+  );
+}
+
+function sortRefreshCandidates(candidates: ActiveWorkspaceCandidate[]): ActiveWorkspaceCandidate[] {
+  if (candidates.length < 256) return candidates.sort(compareOneShotRefreshPriority);
+  // Parse activity timestamps once per workspace during initial hydration.
+  return candidates
+    .map((candidate) => ({ candidate, activity: latestWorkspaceActivityMs(candidate) }))
+    .sort(
+      (left, right) =>
+        compareRefreshGroup(left.candidate, right.candidate) ||
+        right.activity - left.activity ||
+        compareCodeUnits(left.candidate.id, right.candidate.id),
+    )
+    .map(({ candidate }) => candidate);
 }
 
 /**
@@ -270,7 +278,6 @@ export function planWorkspaceObservation(
   demanded.sort(compareLiveWatchOrder);
   running.sort(compareLiveWatchOrder);
   openPrCandidates.sort(compareLiveWatchOrder);
-  refreshCandidates.sort(compareOneShotRefreshPriority);
 
   const forgePoll: ActiveWorkspaceCandidate[] = [];
   const polledCwds = new Set<string>();
@@ -285,7 +292,7 @@ export function planWorkspaceObservation(
 
   const oneShotRefresh: ActiveWorkspaceCandidate[] = [];
   const queuedCwds = new Set<string>();
-  for (const candidate of refreshCandidates) {
+  for (const candidate of sortRefreshCandidates(refreshCandidates)) {
     const resolvedCwd = resolve(candidate.workspaceDirectory);
     if (liveGitCwds.has(resolvedCwd) || queuedCwds.has(resolvedCwd)) {
       continue;
