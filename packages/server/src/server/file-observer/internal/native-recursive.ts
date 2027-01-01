@@ -369,11 +369,11 @@ class NativeRecursiveBackend implements ObservationBackend {
       await new Promise<void>((done) => setImmediate(done));
     }
     // Parent scans are shallow, so a queued parent cannot cover its children.
+    const covered = forcedRecursiveScopes.length
+      ? this.paths.createIgnoreMatcher(forcedRecursiveScopes)
+      : null;
     for (const directory of changeScopes) {
-      const alreadyCovered =
-        forcedLocalScopes.has(directory) ||
-        forcedRecursiveScopes.some((scope) => this.host.isPathInside(scope, directory));
-      if (alreadyCovered) continue;
+      if (forcedLocalScopes.has(directory) || covered?.matches(directory)) continue;
       await this.reconcileDirectory(directory, generation);
       if (!this.canCommit(generation)) return;
       await new Promise<void>((done) => setImmediate(done));
