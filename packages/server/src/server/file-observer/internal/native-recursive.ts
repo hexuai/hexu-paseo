@@ -1,6 +1,6 @@
 import type { Dirent } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 import { type DirectoryWatcher, watchDirectory } from "../../../utils/watch-directory.js";
 import { FileObservationLimitError } from "./errors.js";
 import type { BackendDiagnostics, ObservationBackend, ObservationHost } from "./contracts.js";
@@ -323,13 +323,14 @@ class NativeRecursiveBackend implements ObservationBackend {
     const baseCount = inventory.files.size + inventory.directories.size + 1;
     this.assertWithinLimit(baseCount);
     const entry: DirectoryEntry = { directories: new Set(), files: new Set() };
+    const prefix = directory.endsWith(sep) ? directory : directory + sep;
     for (const child of children) {
       if (slice.shouldYield()) {
         await slice.yield();
         if (!this.canCommit(generation)) return false;
         if (this.host.isIgnored(directory)) return true;
       }
-      const path = join(directory, child.name);
+      const path = prefix + child.name;
       if (this.host.isIgnoredRoot(path)) continue;
       if (child.isDirectory()) {
         entry.directories.add(path);
@@ -455,12 +456,13 @@ class NativeRecursiveBackend implements ObservationBackend {
     if (!this.canCommit(generation) || this.host.isIgnored(directory)) return null;
     const entry: DirectoryEntry = { directories: new Set(), files: new Set() };
     const slice = createScanSliceBudget();
+    const prefix = directory.endsWith(sep) ? directory : directory + sep;
     for (const child of children) {
       if (slice.shouldYield()) {
         await slice.yield();
         if (!this.canCommit(generation) || this.host.isIgnored(directory)) return null;
       }
-      const path = join(directory, child.name);
+      const path = prefix + child.name;
       if (this.host.isIgnoredRoot(path)) continue;
       if (child.isDirectory()) entry.directories.add(path);
       else entry.files.add(path);
