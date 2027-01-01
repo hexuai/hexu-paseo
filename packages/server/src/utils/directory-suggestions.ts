@@ -708,10 +708,10 @@ function rank(entry: TraversedEntry, input: SearchInput): RankedEntry {
   const lowerPath = relativePath.toLowerCase();
   const query = input.rankQuery;
   const segments = lowerPath === "." ? [] : lowerPath.split("/");
-  const pathScore = input.scorePath ? input.scorePath(relativePath) : null;
-  const rankFields = input.plan.isPathQuery
-    ? rankPathMatch(pathScore)
-    : rankTextMatch({ query, lowerPath, pathFormat: input.pathFormat, pathScore, segments });
+  const textMatch = input.plan.isPathQuery
+    ? null
+    : rankTextMatch({ query, lowerPath, pathFormat: input.pathFormat, segments });
+  const rankFields = textMatch ?? rankPathMatch(input.scorePath?.(relativePath) ?? null);
   return {
     path: entry.visiblePath,
     kind: entry.kind,
@@ -734,10 +734,9 @@ function rankTextMatch(input: {
   query: string;
   lowerPath: string;
   pathFormat: DirectorySuggestionPathFormat;
-  pathScore: MatchScore | null;
   segments: string[];
-}): RankFields {
-  const { query, lowerPath, pathFormat, pathScore, segments } = input;
+}): RankFields | null {
+  const { query, lowerPath, pathFormat, segments } = input;
   const offset = lowerPath.indexOf(query);
   const fuzzyScore = scoreFuzzySubsequence(query, segments.at(-1) ?? "");
   if (!query) {
@@ -748,8 +747,10 @@ function rankTextMatch(input: {
       fuzzyScore: NO_FUZZY_SCORE,
     };
   }
-  const segmentRank = rankSegmentMatch({ query, segments, offset, fuzzyScore });
-  if (segmentRank) return segmentRank;
+  if (offset >= 0) {
+    const segmentRank = rankSegmentMatch({ query, segments, offset, fuzzyScore });
+    if (segmentRank) return segmentRank;
+  }
   if (pathFormat === "relative" ? lowerPath.startsWith(query) : offset >= 0) {
     return {
       matchTier: 3,
@@ -766,12 +767,7 @@ function rankTextMatch(input: {
       fuzzyScore,
     };
   }
-  return {
-    matchTier: pathScore ? Math.min(pathScore.tier, 4) : NO_MATCH_TIER,
-    segmentIndex: NO_SEGMENT_INDEX,
-    matchOffset: pathScore?.offset ?? NO_MATCH_OFFSET,
-    fuzzyScore: pathScore?.spread ?? NO_FUZZY_SCORE,
-  };
+  return null;
 }
 
 function rankSegmentMatch(input: {
@@ -780,8 +776,7 @@ function rankSegmentMatch(input: {
   offset: number;
   fuzzyScore: number | null;
 }): RankFields | null {
-  const { query, segments, offset, fuzzyScore } = input;
-  const matchOffset = offset >= 0 ? offset : NO_MATCH_OFFSET;
+  const { query, segments, offset: matchOffset, fuzzyScore } = input;
   const exact = findSegmentMatchIndex(segments, (segment) => segment === query);
   if (exact >= 0) {
     return {
@@ -1109,7 +1104,8 @@ function normalizeLimit(limit: number | undefined): number {
 
 function normalizeRelativePath(root: string, absolutePath: string): string {
   const relative = path.relative(root, absolutePath);
-  return relative ? relative.split(path.sep).join("/") : ".";
+  if (!relative) return ".";
+  return path.sep === "/" ? relative : relative.replaceAll(path.sep, "/");
 }
 
 function scoreFuzzySubsequence(query: string, candidate: string): number | null {
