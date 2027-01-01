@@ -407,8 +407,14 @@ class NativeArchiveRecordingClient extends TestAgentClient {
   }
 }
 
+interface LaunchProbe {
+  probe: string | null;
+  agentId: string | null;
+  hexuId: string | null;
+}
+
 class EnvProbeAgentClient extends TestAgentClient {
-  probe: Promise<{ probe: string | null; agentId: string | null }> | null = null;
+  probe: Promise<LaunchProbe> | null = null;
 
   override async createSession(
     config: AgentSessionConfig,
@@ -417,7 +423,8 @@ class EnvProbeAgentClient extends TestAgentClient {
     const script = `
       process.stdout.write(JSON.stringify({
         probe: process.env.CHUNK14_PROBE ?? null,
-        agentId: process.env.PASEO_AGENT_ID ?? null
+        agentId: process.env.PASEO_AGENT_ID ?? null,
+        hexuId: process.env.HEXU_AGENT_ID ?? null
       }));
     `;
     const child = spawn(process.execPath, ["-e", script], {
@@ -440,7 +447,7 @@ class EnvProbeAgentClient extends TestAgentClient {
           reject(new Error(`env probe exited ${code}: ${stderr}`));
           return;
         }
-        resolve(JSON.parse(stdout) as { probe: string | null; agentId: string | null });
+        resolve(JSON.parse(stdout) as LaunchProbe);
       });
     });
     return new TestAgentSession(config);
@@ -3207,6 +3214,8 @@ test("createAgent forwards request env into the spawned provider process", async
       {
         env: {
           CHUNK14_PROBE: "expected",
+          PASEO_AGENT_ID: "old",
+          HEXU_AGENT_ID: "parent",
         },
         workspaceId: undefined,
       },
@@ -3214,6 +3223,7 @@ test("createAgent forwards request env into the spawned provider process", async
 
     await expect(client.probe).resolves.toEqual({
       probe: "expected",
+      hexuId: "00000000-0000-4000-8000-00000000e001",
       agentId: "00000000-0000-4000-8000-00000000e001",
     });
   } finally {
@@ -4464,6 +4474,7 @@ test("createAgent passes daemon launch env through the provider launch context",
     agentId: snapshot.id,
     env: {
       PASEO_AGENT_ID: snapshot.id,
+      HEXU_AGENT_ID: snapshot.id,
       PASEO_AGENT_CWD: workdir,
     },
   });
@@ -4507,8 +4518,8 @@ test.each([
     const client = new LaunchEnvClient(provider);
     let storage = new AgentStorage(storagePath, logger);
     let manager = new AgentManager({ clients: { [provider]: client }, registry: storage, logger });
-    const env = { XDG_DATA_HOME: join(workdir, "agent-data"), CUSTOM_EMPTY: "" };
-    const expectedEnv = { ...env };
+    const expectedEnv = { XDG_DATA_HOME: join(workdir, "agent-data"), CUSTOM_EMPTY: "" };
+    const env = { ...expectedEnv, PASEO_AGENT_ID: "old", HEXU_AGENT_ID: "old" };
     const agent = await manager.createAgent({ provider, cwd: workdir }, undefined, {
       workspaceId: undefined,
       env,
@@ -4522,6 +4533,7 @@ test.each([
 
     await manager.closeAgent(agent.id);
     await manager.flush();
+    expect((await storage.get(agent.id))?.launchEnv).toEqual(expectedEnv);
 
     if (!hasHandle) {
       const record = await storage.get(agent.id);
@@ -4540,12 +4552,22 @@ test.each([
       });
       expect(client.lastLaunchContext).toEqual({
         agentId: agent.id,
-        env: { ...expectedEnv, PASEO_AGENT_ID: agent.id, PASEO_AGENT_CWD: workdir },
+        env: {
+          ...expectedEnv,
+          PASEO_AGENT_ID: agent.id,
+          HEXU_AGENT_ID: agent.id,
+          PASEO_AGENT_CWD: workdir,
+        },
       });
       await manager.reloadAgentSession(agent.id);
       expect(client.lastLaunchContext).toEqual({
         agentId: agent.id,
-        env: { ...expectedEnv, PASEO_AGENT_ID: agent.id, PASEO_AGENT_CWD: workdir },
+        env: {
+          ...expectedEnv,
+          PASEO_AGENT_ID: agent.id,
+          HEXU_AGENT_ID: agent.id,
+          PASEO_AGENT_CWD: workdir,
+        },
       });
       expect(toAgentPayload(resumed)).not.toHaveProperty("launchEnv");
       expect(toAgentPayload(resumed).persistence?.metadata).not.toHaveProperty("launchEnv");
@@ -4598,6 +4620,7 @@ test("createAgent and resume give the agent its workspace id", async () => {
   });
   expect(client.createLaunchContext?.env).toEqual({
     PASEO_AGENT_ID: snapshot.id,
+    HEXU_AGENT_ID: snapshot.id,
     PASEO_AGENT_CWD: workdir,
     PASEO_WORKSPACE_ID: "ws-agent-home",
   });
@@ -4610,6 +4633,7 @@ test("createAgent and resume give the agent its workspace id", async () => {
   };
   const expectedEnv = {
     PASEO_AGENT_ID: snapshot.id,
+    HEXU_AGENT_ID: snapshot.id,
     PASEO_AGENT_CWD: workdir,
     PASEO_WORKSPACE_ID: "ws-agent-home",
   };
@@ -4908,6 +4932,7 @@ test("createAgent injects paseo MCP server only into provider launch config", as
     idFactory: () => "00000000-0000-4000-8000-000000000103",
   });
 
+  const serverEnv = { CUSTOM: "keep", HEXU_AGENT_ID: "parent", PASEO_AGENT_ID: "parent" };
   const snapshot = await manager.createAgent(
     {
       provider: "codex",
@@ -4916,6 +4941,7 @@ test("createAgent injects paseo MCP server only into provider launch config", as
         custom: {
           type: "stdio",
           command: "custom-mcp",
+          env: serverEnv,
         },
       },
     },
@@ -4927,6 +4953,7 @@ test("createAgent injects paseo MCP server only into provider launch config", as
     custom: {
       type: "stdio",
       command: "custom-mcp",
+      env: serverEnv,
     },
   });
   expect(client.lastConfig?.mcpServers).toEqual({
@@ -4938,6 +4965,7 @@ test("createAgent injects paseo MCP server only into provider launch config", as
     custom: {
       type: "stdio",
       command: "custom-mcp",
+      env: { CUSTOM: "keep" },
     },
   });
 
@@ -4946,6 +4974,7 @@ test("createAgent injects paseo MCP server only into provider launch config", as
     custom: {
       type: "stdio",
       command: "custom-mcp",
+      env: serverEnv,
     },
   });
 });
@@ -6880,6 +6909,7 @@ test("resumeAgentFromPersistence keeps metadata config, applies overrides, and p
     agentId: resumed.id,
     env: {
       PASEO_AGENT_ID: resumed.id,
+      HEXU_AGENT_ID: resumed.id,
       PASEO_AGENT_CWD: workdir,
     },
   });
@@ -7076,6 +7106,7 @@ test("importProviderSession imports the selected session without listing and pub
     agentId: imported.id,
     env: {
       PASEO_AGENT_ID: imported.id,
+      HEXU_AGENT_ID: imported.id,
       PASEO_AGENT_CWD: workdir,
       PASEO_WORKSPACE_ID: "ws-imported",
     },
@@ -7305,6 +7336,7 @@ test("reloadAgentSession passes daemon launch env through the provider launch co
     agentId: snapshot.id,
     env: {
       PASEO_AGENT_ID: snapshot.id,
+      HEXU_AGENT_ID: snapshot.id,
       PASEO_AGENT_CWD: workdir,
     },
   });
@@ -7317,6 +7349,7 @@ test("reloadAgentSession passes daemon launch env through the provider launch co
     agentId: snapshot.id,
     env: {
       PASEO_AGENT_ID: snapshot.id,
+      HEXU_AGENT_ID: snapshot.id,
       PASEO_AGENT_CWD: workdir,
     },
   });

@@ -27,7 +27,7 @@ import {
   type DaemonCaller,
 } from "../authorization/index.js";
 import { applyRecordPatch } from "../record-patch.js";
-import { AGENT_IDENTITY_ENV } from "../paseo-env.js";
+import { AGENT_IDENTITY_ENV, agentIdEnv, stripAgentIdentityEnv } from "../paseo-env.js";
 import type { WorkspaceSandboxManager } from "../workspace-sandbox/index.js";
 import type {
   PluginSessionOpenCapabilities,
@@ -1420,7 +1420,7 @@ function agentIdentityEnv({
 }): Record<string, string> {
   const workspaceId = opening?.workspaceId;
   return {
-    [AGENT_IDENTITY_ENV.agentId]: agentId,
+    ...agentIdEnv(agentId),
     [AGENT_IDENTITY_ENV.agentCwd]: cwd,
     ...(workspaceId ? { [AGENT_IDENTITY_ENV.workspaceId]: workspaceId } : {}),
   };
@@ -3432,7 +3432,7 @@ export class AgentManager {
       workspaceId: options.workspaceId,
       owner: options.owner,
       background: options.background,
-      launchEnv: options.env ? { ...options.env } : undefined,
+      launchEnv: options.env ? stripAgentIdentityEnv(options.env) : undefined,
       ...(origin.kind === "reopened" ? reopenedRegistrationOptions(origin) : {}),
     });
     this.syncAgentMcpTokenAfterLaunch(resolvedAgentId, providerLaunchConfig);
@@ -11040,7 +11040,10 @@ export class AgentManager {
     },
   ): Promise<{ launchContext: AgentLaunchContext; toolSupport: SessionToolSupport }> {
     const { cwd } = storedConfig;
-    let effectiveEnv = this.withConfiguredAgentShell(client.provider, env);
+    let effectiveEnv = this.withConfiguredAgentShell(
+      client.provider,
+      env && stripAgentIdentityEnv(env),
+    );
     let appendSystemPrompt: string[] | undefined;
     let mcpServers: AgentSessionConfig["mcpServers"];
     let mcpServerOwners: Record<string, string> | undefined;
@@ -11097,7 +11100,7 @@ export class AgentManager {
       mcpServers,
       mcpServerOwners,
       env: {
-        ...effectiveEnv,
+        ...stripAgentIdentityEnv(effectiveEnv),
         ...agentIdentityEnv({ agentId, cwd, opening }),
       },
     };
@@ -11245,6 +11248,16 @@ export class AgentManager {
             mcpServers: { ...launchConfig.mcpServers, ...launchContext.mcpServers },
           }
         : launchConfig;
+    // A saved or plugin-provided stdio override must not replace the launch identity.
+    if (merged.mcpServers) {
+      const servers = { ...merged.mcpServers };
+      for (const [name, server] of Object.entries(servers)) {
+        if (server.type === "stdio" && server.env) {
+          servers[name] = { ...server, env: stripAgentIdentityEnv(server.env) };
+        }
+      }
+      merged.mcpServers = servers;
+    }
     if (toolSupport.delivery === "http" && this.mcpBaseUrl && launchContext.agentId) {
       const mcpAuthToken = this.mcpTokenRegistry.issue(launchContext.agentId);
       return withRuntimePaseoMcpServer({
