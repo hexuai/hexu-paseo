@@ -35,6 +35,7 @@ import {
   highlightDiffWithFileContent,
   parseAndHighlightDiff,
   parseDiff,
+  parseDiffHeaderPath,
 } from "../server/utils/diff-highlighter.js";
 import { parseGitHubRepoFromRemote } from "../server/workspace-git-metadata.js";
 import { createGitHubService } from "../services/github-service.js";
@@ -1149,6 +1150,17 @@ async function getTrackedNumstatByPath(
   return stats;
 }
 
+// A hunk line always carries a prefix, so only a Git section can start with this marker.
+function* trackedPatchSections(stdout: string) {
+  let start = 0;
+  while (start < stdout.length) {
+    const separator = stdout.indexOf("\ndiff --git ", start);
+    const end = separator < 0 ? stdout.length : separator + 1;
+    yield { path: parseDiffHeaderPath(stdout, start, end), text: stdout.slice(start, end) };
+    start = end;
+  }
+}
+
 async function getTrackedDiffTextForPath(input: {
   cwd: string;
   refsForDiff: CheckoutDiffRefs;
@@ -1177,14 +1189,10 @@ async function getTrackedDiffTextForPath(input: {
   // Return only the requested destination; the filter keeps source edits out of its budget.
   let text = result.stdout;
   if (input.oldPath && !result.truncated) {
-    text = result.stdout
-      .split(/(?=^diff --git )/m)
-      .filter((section) => {
-        const hunkStart = section.indexOf("\n@@ ");
-        const header = hunkStart < 0 ? section : section.slice(0, hunkStart);
-        return parseDiff(header)[0]?.path === input.path;
-      })
-      .join("");
+    text = "";
+    for (const section of trackedPatchSections(result.stdout)) {
+      if (section.path === input.path) text += section.text;
+    }
   }
   return {
     path: input.path,
@@ -1217,13 +1225,10 @@ async function getTrackedDiffTexts(input: {
   const files = new Map<string, { path: string; text: string; truncated: boolean }>();
   if (!result.truncated) {
     const requestedPaths = new Set(input.paths);
-    for (const text of result.stdout.split(/(?=^diff --git )/m).filter(Boolean)) {
-      // Only identify the file here. Oversized bodies must not reach the parser.
-      const hunkStart = text.indexOf("\n@@ ");
-      const file = parseDiff(hunkStart < 0 ? text : text.slice(0, hunkStart))[0];
-      if (!file || !requestedPaths.has(file.path)) break;
-      files.set(file.path, {
-        path: file.path,
+    for (const { path, text } of trackedPatchSections(result.stdout)) {
+      if (path === null || !requestedPaths.has(path)) break;
+      files.set(path, {
+        path,
         text,
         truncated: Buffer.byteLength(text) > PER_FILE_DIFF_MAX_BYTES,
       });
