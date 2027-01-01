@@ -5415,6 +5415,21 @@ describe("sameWorkspaceGitRuntimeSnapshot", () => {
     expectMatchesJsonStringify(a, b, "deep clone");
   });
 
+  test("detects fetch-only changes without re-emitting equal fetch state", () => {
+    const a = createRichSnapshot();
+    const b = createRichSnapshot();
+    a.fetchState = { status: "idle", lastFetchedAt: null, lastError: null };
+    expectMatchesJsonStringify(a, b, "fetch state added");
+    b.fetchState = { ...a.fetchState };
+    expectMatchesJsonStringify(a, b, "unchanged fetch state");
+    b.fetchState = { ...a.fetchState, status: "fetching" };
+    expectMatchesJsonStringify(a, b, "fetch started");
+    b.fetchState = { ...a.fetchState, lastFetchedAt: "2026-12-01T12:00:00Z" };
+    expectMatchesJsonStringify(a, b, "fetch time changed");
+    b.fetchState = { ...a.fetchState, lastError: "offline" };
+    expectMatchesJsonStringify(a, b, "fetch error changed");
+  });
+
   test("matches JSON.stringify for undefined vs omitted keys and null distinctions", () => {
     const omitted: WorkspaceGitRuntimeSnapshot = {
       cwd: REPO_CWD,

@@ -747,9 +747,21 @@ export function sameWorkspaceGitRuntimeSnapshot(
   if (a === b) return true;
   return (
     a.cwd === b.cwd &&
+    sameFetchState(a.fetchState, b.fetchState) &&
     sameWorkspaceGitState(a.git, b.git) &&
     sameWorkspaceForgeState(a.forge, b.forge) &&
     sameForgeWeb(a.forgeWeb, b.forgeWeb)
+  );
+}
+
+function sameFetchState(
+  a: CheckoutFetchState | undefined,
+  b: CheckoutFetchState | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.status === b.status && a.lastFetchedAt === b.lastFetchedAt && a.lastError === b.lastError
   );
 }
 
