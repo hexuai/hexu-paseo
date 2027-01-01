@@ -10,7 +10,7 @@ Every prompt, skill, system instruction, and tool/schema description shipped to 
 
 - Use `npm` (not `bun`) in this repository.
 - Never stop or restart a running port-6767 daemon without explicit permission.
-- Work in isolated git worktrees off `origin/0.23.2-tp`; open non-draft PRs targeting `0.23.2-tp` and never force-push.
+- Work in isolated git worktrees off `origin/0.23.3-hexu`; open non-draft PRs targeting `0.23.3-hexu` and never force-push.
 - Pin GitHub Actions by commit SHA and external downloads by version and SHA-256. Keep macOS CI jobs optional (`continue-on-error: true`, never blocking `publish`).
 
 ## Documentation standards

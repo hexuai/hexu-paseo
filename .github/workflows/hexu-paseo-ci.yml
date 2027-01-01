@@ -3,11 +3,11 @@ name: hexu-paseo CI
 on:
   push:
     branches:
-      - '0.23.2-tp'
+      - '0.23.3-hexu'
       - main
   pull_request:
     branches:
-      - '0.23.2-tp'
+      - '0.23.3-hexu'
       - main
   workflow_dispatch:
     inputs:
@@ -193,3 +193,49 @@ jobs:
         run: npm run test:unit --workspace=@getpaseo/cli
       - name: Run server unit tests
         run: npm run test:unit --workspace=@getpaseo/server
+
+  wasm-server:
+    name: WasmServer host and example plugins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      HEXU_WASM_EXAMPLES: ${{ github.workspace }}/guests/examples/plugins
+      HEXU_WASM_SHARED: ${{ github.workspace }}/guests/examples/plugins/wasm-poc
+      RUSTUP_TOOLCHAIN: '1.101.0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: maci0/hexu
+          ref: a5fd03b95e149b3367ee7ee6cab775c9d4600e44
+          path: guests
+          sparse-checkout: examples/plugins
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Build Rust, C and shared counter guests
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          "$HEXU_WASM_EXAMPLES/wasm-server-rust/build.sh"
+          "$HEXU_WASM_EXAMPLES/wasm-server-c/build.sh"
+          (cd "$HEXU_WASM_SHARED" && ./build.sh)
+      - name: Build server dependencies
+        run: |
+          node scripts/npm-retry.mjs ci --include-workspace-root \
+            --workspace=@getpaseo/protocol --workspace=@getpaseo/relay \
+            --workspace=@getpaseo/highlight --workspace=@getpaseo/plugin \
+            --workspace=@getpaseo/client --workspace=@getpaseo/builtin-plugins \
+            --workspace=@getpaseo/server --workspace=@getpaseo/cli
+          npm run build:server-deps
+      - name: Verify host isolation, RPCs, tools and persistent storage
+        working-directory: packages/server
+        run: |
+          ../../node_modules/.bin/vitest run \
+            src/server/plugins/wasm-server-host.test.ts \
+            src/server/plugins/wasm-server-examples.e2e.test.ts

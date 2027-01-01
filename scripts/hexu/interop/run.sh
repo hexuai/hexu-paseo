@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
-ref=${UPSTREAM_PASEO_REF:-v0.23.2}
+ref=${UPSTREAM_PASEO_REF:-v0.23.3}
 cache=${UPSTREAM_PASEO_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/hexu-paseo/interop}
 mkdir -p "$cache"
 cache=$(cd "$cache" && pwd -P)
@@ -13,8 +13,8 @@ export CI=1 EXPO_NO_TELEMETRY=1 ELECTRON_SKIP_BINARY_DOWNLOAD=1 ONNXRUNTIME_NODE
 
 # Cache immutable inputs by commit. A branch override is resolved afresh on every run.
 url=https://github.com/getpaseo/paseo.git
-if [[ "$ref" == v0.23.2 ]]; then
-  commit=c5fe6c9d1b3555a069217630cb24a47bd1f29877
+if [[ "$ref" == v0.23.3 ]]; then
+  commit=1fa35614e14b05f0b959873708618f52c7325dbe
 elif [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
   commit=$ref
 else
