@@ -1096,7 +1096,7 @@ describe("Codex active-turn steering admission", () => {
     }
   });
 
-  test("uses the accepted native id after the notification wait expires", async () => {
+  test("steers with the accepted native id before the start notification", async () => {
     const appServer = createFakeCodexAppServer({
       "turn/start": () => ({ turn: { id: "native-accepted" } }),
       "turn/steer": () => ({ turnId: "native-accepted" }),
@@ -1113,9 +1113,6 @@ describe("Codex active-turn steering admission", () => {
       const steer = session.steerActiveTurn("SECOND", {
         expectedTurnId: turnId,
       });
-      await vi.advanceTimersByTimeAsync(1_999);
-      expect(appServer.requests().some(({ method }) => method === "turn/steer")).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
       await expect(steer).resolves.toEqual({ status: "accepted" });
       expect(await appServer.waitForRequest("turn/steer")).toMatchObject({
         threadId: "thread-1",

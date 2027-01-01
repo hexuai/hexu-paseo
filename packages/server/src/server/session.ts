@@ -11456,6 +11456,7 @@ export class Session {
     providerSwitch?: QueuedProviderSwitch;
     /** A direct send that is only here to be saved while the agent loads. */
     direct?: boolean;
+    nonReplacingSteer?: boolean;
   }): Promise<AgentMessageReceipt> {
     const { agentId, messageId, text, identity, sender, activeTurnBehavior } = input;
     const personSource = input.direct ? "user" : "queue";
@@ -11481,6 +11482,7 @@ export class Session {
       await this.setProvisionalTitle(agentId, text);
     }
     const author = toQueuedSenderFromIdentity(identity);
+    if (author && input.nonReplacingSteer) author.nonReplacingSteer = true;
     const receipt = await this.agentMessages.enqueue({
       recipientId: agentId,
       messageId,
@@ -11556,13 +11558,21 @@ export class Session {
       // An agent's message never reads as a person's, and no client names its own author.
       const author = msg.sourceAgentId ? undefined : this.accessSession?.promptAuthor();
       const identity = this.promptIdentity(author, msg.sourceAgentId);
+      // Caller-scoped plugin sessions may preserve a human account and transport.
+      const pluginSteer =
+        requested === "steer" &&
+        (this.pluginId !== undefined ||
+          identity?.caller?.origin.transport === "plugin" ||
+          identity?.caller?.account.service === true);
       let messageReceipt: AgentMessageReceipt | undefined;
       const directBehavior = requested === "steer" ? "steer" : "interrupt";
       const enqueue = async (direct?: { messageId: string }) => {
         const personBehavior = direct ? directBehavior : "queue";
-        const queuedBehavior = msg.sourceAgentId
-          ? this.agentSenderBehavior(requested)
-          : personBehavior;
+        const queuedBehavior = pluginSteer
+          ? "steer"
+          : msg.sourceAgentId
+            ? this.agentSenderBehavior(requested)
+            : personBehavior;
         messageReceipt = await this.enqueueAgentMessage({
           agentId,
           messageId: direct?.messageId ?? messageId,
@@ -11577,6 +11587,7 @@ export class Session {
           sessionMode: msg.sessionMode,
           providerSwitch: msg.providerSwitch,
           direct: direct !== undefined,
+          nonReplacingSteer: pluginSteer,
         });
         return messageReceipt;
       };
@@ -11634,7 +11645,7 @@ export class Session {
           );
         }
       };
-      if (msg.sourceAgentId || requested === "queue") {
+      if (msg.sourceAgentId || requested === "queue" || pluginSteer) {
         // The queue owns the message until it is delivered, so a retry is answered at once.
         if (messageId)
           await this.messageReceipts.accept({

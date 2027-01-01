@@ -5170,3 +5170,28 @@ test("a second send during archive rollback survives the clear and dispatches on
     .toEqual([]);
   expect(delivered).toEqual(["next"]);
 });
+
+test("caller-scoped plugin steers leave earlier queued human messages waiting", async () => {
+  const recipient = createRecipient({ steerDisposition: "steered" });
+  try {
+    await recipient.delivery.enqueue({
+      recipientId: "recipient",
+      messageId: "human",
+      text: "Run this later",
+    });
+    const receipt = await recipient.delivery.enqueue({
+      recipientId: "recipient",
+      messageId: "plugin",
+      text: "Review the result",
+      activeTurnBehavior: "steer",
+      author: { accountId: "owner", nonReplacingSteer: true },
+    });
+
+    await expect(receipt.dispatched).resolves.toBe("steered");
+    expect(recipient.sent).toEqual([
+      expect.objectContaining({ ids: ["plugin"], replaceRunning: false }),
+    ]);
+  } finally {
+    await recipient.delivery.close();
+  }
+});

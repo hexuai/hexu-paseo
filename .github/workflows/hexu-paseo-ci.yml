@@ -193,6 +193,8 @@ jobs:
         run: npm run test:unit --workspace=@getpaseo/cli
       - name: Run server unit tests
         run: npm run test:unit --workspace=@getpaseo/server
+      - name: Verify Workspace Board delivery
+        run: npm exec --workspace=@getpaseo/server -- vitest run src/server/plugins/workspace-board.e2e.test.ts
 
   wasm-server:
     name: WasmServer host and example plugins

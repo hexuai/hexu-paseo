@@ -6395,6 +6395,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         this.confirmNativeTurn(responseTurnId);
       } else {
         this.acceptedTurnId = responseTurnId;
+        this.pendingForegroundTurnIdentification?.resolve(responseTurnId);
       }
     }
   }
@@ -6433,7 +6434,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   } | null> {
     const client = this.client;
     const threadId = this.currentThreadId;
-    let nativeTurnId = this.currentTurnId;
+    let nativeTurnId = this.currentTurnId ?? this.acceptedTurnId;
     const foregroundTurnId = this.activeForegroundTurnId;
     if (!client || !threadId || foregroundTurnId !== expectedTurnId) {
       return null;
@@ -6456,7 +6457,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     // turn/steer independently requires this exact provider turn ID. If the
     // notification never arrived, the scoped turn/start response can identify it.
-    nativeTurnId ??= this.acceptedTurnId;
+    nativeTurnId ??= this.currentTurnId ?? this.acceptedTurnId;
     if (!nativeTurnId) return null;
     const admission = { client, threadId, nativeTurnId, foregroundTurnId };
     return this.matchesSteerAdmission(admission) ? admission : null;

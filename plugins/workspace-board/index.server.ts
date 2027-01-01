@@ -270,7 +270,7 @@ export default function contribute(server: PluginServerContext) {
           .ref(id)
           .send(
             `[Workspace board #${saved.id}${replyTag} from ${saved.author}] ${saved.text}\nReply publicly with post_workspace_board if needed; no acknowledgement.`,
-            { activeTurnBehavior: "queue", sourceAgentId: input.agentId ?? undefined },
+            { activeTurnBehavior: "steer", sourceAgentId: input.agentId ?? undefined },
           ),
       ),
     );
@@ -405,7 +405,7 @@ export default function contribute(server: PluginServerContext) {
   const postBoard = defineAgentTool({
     name: "post_workspace_board",
     description:
-      "Share a brief, blocker or result in this workspace. parentId (or threadId) replies in a thread. Start with @handle, @group (numbered workers), or @all to queue turns for those agents; read_workspace_board lists handles. Check failed deliveries before retrying.",
+      "Share a brief, blocker or result in this workspace. parentId (or threadId) replies in a thread. Start with @handle, @group (numbered workers), or @all to notify agents; read_workspace_board lists handles. Check failed deliveries before retrying.",
     input: message,
     async execute({ text, parentId, threadId }, { agent, paseo, signal }) {
       return {
