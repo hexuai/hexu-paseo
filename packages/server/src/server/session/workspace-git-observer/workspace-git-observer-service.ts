@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { resolveWorkspacePath } from "../../../utils/path.js";
 import { setImmediate } from "node:timers/promises";
 import type pino from "pino";
 import type { ProjectConfigStore } from "../../../utils/paseo-config-file.js";
@@ -144,7 +144,7 @@ export function createWorkspaceGitObserverService(deps: {
   }
 
   function handleBranchSnapshot(cwd: string, branchName: string | null): void {
-    const target = cwdTargets.get(resolve(cwd));
+    const target = cwdTargets.get(resolveWorkspacePath(cwd));
     if (!target) {
       return;
     }
@@ -164,7 +164,7 @@ export function createWorkspaceGitObserverService(deps: {
   }
 
   function syncObserver(cwd: string, options: { isGit: boolean; workspaceId: string }): void {
-    const normalizedCwd = resolve(cwd);
+    const normalizedCwd = resolveWorkspacePath(cwd);
     const existingState = workspaces.get(options.workspaceId);
     if (existingState && existingState.cwd !== normalizedCwd) {
       removeForWorkspaceId(options.workspaceId);
@@ -263,7 +263,7 @@ export function createWorkspaceGitObserverService(deps: {
   }
 
   function isObservingGitCwd(cwd: string): boolean {
-    const target = cwdTargets.get(resolve(cwd));
+    const target = cwdTargets.get(resolveWorkspacePath(cwd));
     return Boolean(target?.unsubscribeGit);
   }
 
@@ -276,7 +276,7 @@ export function createWorkspaceGitObserverService(deps: {
       if (workspace.workspaceKind === "directory") {
         continue;
       }
-      const normalizedCwd = resolve(workspace.workspaceDirectory);
+      const normalizedCwd = resolveWorkspacePath(workspace.workspaceDirectory);
       if (!liveGitCwds.has(normalizedCwd)) {
         desiredForgeCwds.add(normalizedCwd);
       }
@@ -326,7 +326,7 @@ export function createWorkspaceGitObserverService(deps: {
         for (const workspace of nextWorkspaces) {
           retainedLive.set(workspace.id, workspace);
           if (workspace.workspaceKind !== "directory") {
-            liveGitCwds.add(resolve(workspace.workspaceDirectory));
+            liveGitCwds.add(resolveWorkspacePath(workspace.workspaceDirectory));
           }
           if (shouldYield() && !(await yieldAndCheck())) return;
         }
@@ -368,13 +368,13 @@ export function createWorkspaceGitObserverService(deps: {
     handleBranchSnapshot,
 
     isObservingCwd(cwd: string): boolean {
-      return cwdTargets.has(resolve(cwd));
+      return cwdTargets.has(resolveWorkspacePath(cwd));
     },
 
     isObservingGitCwd,
 
     isObservingForgeCwd(cwd: string): boolean {
-      const normalized = resolve(cwd);
+      const normalized = resolveWorkspacePath(cwd);
       return forgeSubscriptions.has(normalized) || isObservingGitCwd(normalized);
     },
 

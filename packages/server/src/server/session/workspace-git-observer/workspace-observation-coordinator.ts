@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { resolveWorkspacePath } from "../../../utils/path.js";
 import type pino from "pino";
 import {
   deriveAgentStateBucket,
@@ -587,7 +587,7 @@ export function createWorkspaceObservationCoordinator(
     const nextLiveGitCwds = new Set<string>();
     const nextTrackedForgeCwds = new Set<string>();
     for (const candidate of liveWatch) {
-      const resolvedCwd = resolve(candidate.workspaceDirectory);
+      const resolvedCwd = resolveWorkspacePath(candidate.workspaceDirectory);
       refreshQueue.cancel(resolvedCwd);
       const state = getOrCreateCwdState(resolvedCwd);
       state.needsForcedRefresh = false;
@@ -600,7 +600,7 @@ export function createWorkspaceObservationCoordinator(
       }
     }
     for (const candidate of forgePoll) {
-      const resolvedCwd = resolve(candidate.workspaceDirectory);
+      const resolvedCwd = resolveWorkspacePath(candidate.workspaceDirectory);
       nextTrackedForgeCwds.add(resolvedCwd);
       getOrCreateCwdState(resolvedCwd).lastOpenPr = true;
     }
@@ -645,7 +645,7 @@ export function createWorkspaceObservationCoordinator(
     const plannedLiveGitCwds = new Set(
       plan.liveWatch
         .filter((candidate) => candidate.workspaceKind !== "directory")
-        .map((candidate) => resolve(candidate.workspaceDirectory)),
+        .map((candidate) => resolveWorkspacePath(candidate.workspaceDirectory)),
     );
     if (markExitedLiveWatchCwds(candidates, plannedLiveGitCwds)) {
       plan = planWorkspaceObservation({
@@ -662,7 +662,7 @@ export function createWorkspaceObservationCoordinator(
     });
     if (deps.hasWorkspaceSubscriptions()) {
       const oneShotCwds = plan.oneShotRefresh.map((candidate) =>
-        resolve(candidate.workspaceDirectory),
+        resolveWorkspacePath(candidate.workspaceDirectory),
       );
       refreshQueue.sync(oneShotCwds);
       emitSharedHydratedSnapshots(candidates, new Set([...nextLiveGitCwds, ...oneShotCwds]));
@@ -737,7 +737,7 @@ export function createWorkspaceObservationCoordinator(
     noteCwdDemand(cwd, options) {
       const resolvedCwd = expandTilde(cwd);
       demandTracker.touchCwd(resolvedCwd);
-      const state = cwdStateByCwd.get(resolve(resolvedCwd));
+      const state = cwdStateByCwd.get(resolveWorkspacePath(resolvedCwd));
       if (state) {
         state.needsForcedRefresh = false;
       }
@@ -761,7 +761,7 @@ export function createWorkspaceObservationCoordinator(
     retainCwdDemand(key, cwd) {
       const resolvedCwd = expandTilde(cwd);
       const release = demandTracker.retainCwdSubscription(key, resolvedCwd);
-      const state = cwdStateByCwd.get(resolve(resolvedCwd));
+      const state = cwdStateByCwd.get(resolveWorkspacePath(resolvedCwd));
       if (state) {
         state.needsForcedRefresh = false;
       }
@@ -812,7 +812,7 @@ export function createWorkspaceObservationCoordinator(
       if (disposed) {
         return;
       }
-      const normalizedCwd = resolve(cwd);
+      const normalizedCwd = resolveWorkspacePath(cwd);
       const state = getOrCreateCwdState(normalizedCwd);
       const hasFreshHydratedSnapshot =
         isSnapshotHydrated(snapshot) && !deps.isRuntimeSnapshotStale(normalizedCwd);
@@ -891,7 +891,7 @@ function addTargetRef(
   if (ref.workspaceId) {
     demandedWorkspaceIds.add(ref.workspaceId);
   } else if (ref.cwd) {
-    demandedCwds.add(resolve(ref.cwd));
+    demandedCwds.add(resolveWorkspacePath(ref.cwd));
   }
 }
 
@@ -928,7 +928,7 @@ function mergeSubscriptionDescriptor(
     candidatesById.set(workspace.id, {
       id: workspace.id,
       workspaceDirectory: workspace.workspaceDirectory ?? "",
-      resolvedCwd: resolve(workspace.workspaceDirectory ?? ""),
+      resolvedCwd: resolveWorkspacePath(workspace.workspaceDirectory ?? ""),
       workspaceKind: workspace.workspaceKind,
       background: workspace.background ?? false,
       pinnedAt: workspace.pinnedAt ?? null,
@@ -974,7 +974,7 @@ function mergePersistedTarget(
   if (!existing) {
     candidatesById.set(target.id, {
       ...target,
-      resolvedCwd: resolve(target.workspaceDirectory),
+      resolvedCwd: resolveWorkspacePath(target.workspaceDirectory),
       hasSubscriptionDescriptor: false,
       descriptorMissingGitRuntime: false,
       descriptorMissingGithubRuntime: false,

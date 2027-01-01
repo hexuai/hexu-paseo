@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { resolveWorkspacePath } from "../../../utils/path.js";
 import {
   getWorkspaceStateBucketPriority,
   type WorkspaceStateBucket,
@@ -128,7 +128,7 @@ function isCandidateDemanded(
   if (!demandedCwds || demandedCwds.size === 0) {
     return false;
   }
-  return demandedCwds.has(resolve(candidate.workspaceDirectory));
+  return demandedCwds.has(resolveWorkspacePath(candidate.workspaceDirectory));
 }
 
 function isCandidateActivelyRunning(candidate: ActiveWorkspaceCandidate): boolean {
@@ -245,7 +245,7 @@ export function planWorkspaceObservation(
     if (isCandidateDemanded(candidate, demandedWorkspaceIds, demandedCwds)) {
       demanded.push(candidate);
       if (candidate.workspaceKind !== "directory") {
-        liveGitCwds.add(resolve(candidate.workspaceDirectory));
+        liveGitCwds.add(resolveWorkspacePath(candidate.workspaceDirectory));
       }
       continue;
     }
@@ -257,7 +257,7 @@ export function planWorkspaceObservation(
     if (isCandidateActivelyRunning(candidate)) {
       running.push(candidate);
       if (candidate.workspaceKind !== "directory") {
-        liveGitCwds.add(resolve(candidate.workspaceDirectory));
+        liveGitCwds.add(resolveWorkspacePath(candidate.workspaceDirectory));
       }
       continue;
     }
@@ -282,7 +282,7 @@ export function planWorkspaceObservation(
   const forgePoll: ActiveWorkspaceCandidate[] = [];
   const polledCwds = new Set<string>();
   for (const candidate of openPrCandidates) {
-    const resolvedCwd = resolve(candidate.workspaceDirectory);
+    const resolvedCwd = resolveWorkspacePath(candidate.workspaceDirectory);
     if (liveGitCwds.has(resolvedCwd) || polledCwds.has(resolvedCwd)) {
       continue;
     }
@@ -293,7 +293,7 @@ export function planWorkspaceObservation(
   const oneShotRefresh: ActiveWorkspaceCandidate[] = [];
   const queuedCwds = new Set<string>();
   for (const candidate of sortRefreshCandidates(refreshCandidates)) {
-    const resolvedCwd = resolve(candidate.workspaceDirectory);
+    const resolvedCwd = resolveWorkspacePath(candidate.workspaceDirectory);
     if (liveGitCwds.has(resolvedCwd) || queuedCwds.has(resolvedCwd)) {
       continue;
     }
