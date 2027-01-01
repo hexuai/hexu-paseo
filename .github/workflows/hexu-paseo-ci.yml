@@ -41,6 +41,13 @@ jobs:
         with:
           node-version: '22'
           cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+      - name: Ensure Ruby for release workflow checks
+        shell: bash
+        run: |
+          if ! command -v ruby >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ruby
+          fi
       - name: Configure persistent local caches (self-hosted sortie)
         if: runner.environment == 'self-hosted'
         shell: bash
@@ -164,6 +171,13 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Ensure origin/main ref for worktree tests
         run: git update-ref refs/remotes/origin/main HEAD
+      - name: Ensure GitHub CLI for server tests
+        shell: bash
+        run: |
+          if ! command -v gh >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gh
+          fi
       - name: Install workspace dependencies
         run: >-
           node scripts/npm-retry.mjs ci --include-workspace-root
