@@ -354,18 +354,22 @@ class NativeRecursiveBackend implements ObservationBackend {
   ): Promise<void> {
     const forcedLocalScopes = new Set(localScopes);
     const forcedRecursiveScopes = this.paths.collapse(recursiveScopes);
-    for (const directory of new Set(localScopes)) {
+    for (const directory of forcedLocalScopes) {
       await this.reconcileDirectory(directory, generation);
       if (!this.canCommit(generation)) return;
       await new Promise<void>((done) => setImmediate(done));
     }
-    for (const directory of new Set(recursiveScopes)) {
+    // A recursive scan already rebuilds every descendant's inventory.
+    // Keep the notification order among independent subtrees.
+    const roots = new Set(forcedRecursiveScopes);
+    for (const directory of recursiveScopes) {
+      if (!roots.has(directory)) continue;
       await this.reconcileSubtree(directory, generation);
       if (!this.canCommit(generation)) return;
       await new Promise<void>((done) => setImmediate(done));
     }
     // Parent scans are shallow, so a queued parent cannot cover its children.
-    for (const directory of new Set(changeScopes)) {
+    for (const directory of changeScopes) {
       const alreadyCovered =
         forcedLocalScopes.has(directory) ||
         forcedRecursiveScopes.some((scope) => this.host.isPathInside(scope, directory));
