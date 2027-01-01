@@ -210,7 +210,9 @@ test.each([
     try {
       await client.connect();
       const cwd = daemon.workDir;
-      const { workspace } = await client.createWorkspace({ source: { kind: "directory", path: cwd } });
+      const { workspace } = await client.createWorkspace({
+        source: { kind: "directory", path: cwd },
+      });
       const workspaceId = workspace!.id;
       const manager = daemon.daemon.agentManager;
       await manager.createAgent({ provider: "codex", cwd }, undefined, {
@@ -240,10 +242,12 @@ test.each([
       } else {
         expect(steers).toEqual([]);
         finish();
-        await expect.poll(() => prompts, { timeout: 10_000 }).toEqual([
-          expect.stringContaining("Initial work"),
-          expect.stringContaining("Review the result"),
-        ]);
+        await expect
+          .poll(() => prompts, { timeout: 10_000 })
+          .toEqual([
+            expect.stringContaining("Initial work"),
+            expect.stringContaining("Review the result"),
+          ]);
         expect(interrupts).toBe(0);
       }
     } finally {

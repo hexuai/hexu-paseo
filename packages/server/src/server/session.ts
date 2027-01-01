@@ -11559,20 +11559,14 @@ export class Session {
       const author = msg.sourceAgentId ? undefined : this.accessSession?.promptAuthor();
       const identity = this.promptIdentity(author, msg.sourceAgentId);
       // Caller-scoped plugin sessions may preserve a human account and transport.
-      const pluginSteer =
-        requested === "steer" &&
-        (this.pluginId !== undefined ||
-          identity?.caller?.origin.transport === "plugin" ||
-          identity?.caller?.account.service === true);
+      const pluginSteer = requested === "steer" && this.pluginId !== undefined;
       let messageReceipt: AgentMessageReceipt | undefined;
       const directBehavior = requested === "steer" ? "steer" : "interrupt";
       const enqueue = async (direct?: { messageId: string }) => {
         const personBehavior = direct ? directBehavior : "queue";
-        const queuedBehavior = pluginSteer
-          ? "steer"
-          : msg.sourceAgentId
-            ? this.agentSenderBehavior(requested)
-            : personBehavior;
+        const queuedBehavior = msg.sourceAgentId
+          ? this.agentSenderBehavior(requested)
+          : personBehavior;
         messageReceipt = await this.enqueueAgentMessage({
           agentId,
           messageId: direct?.messageId ?? messageId,
@@ -11583,7 +11577,7 @@ export class Session {
           ...(msg.sourceAgentId
             ? { sender: { agentId: msg.sourceAgentId, serverId: msg.sourceAgentServerId } }
             : {}),
-          activeTurnBehavior: queuedBehavior,
+          activeTurnBehavior: pluginSteer ? "steer" : queuedBehavior,
           sessionMode: msg.sessionMode,
           providerSwitch: msg.providerSwitch,
           direct: direct !== undefined,
