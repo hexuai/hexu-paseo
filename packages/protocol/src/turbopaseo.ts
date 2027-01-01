@@ -5746,7 +5746,8 @@ export class TurbopaseoResumeJournal {
   readonly epoch: string;
   private readonly maxEntries: number;
   private readonly maxBytes: number;
-  private readonly entries: TpJournalEntry[] = [];
+  private readonly entries: (TpJournalEntry | undefined)[] = [];
+  private head = 0;
   private totalBytes = 0;
   private currentSeq = 0;
 
@@ -5763,7 +5764,7 @@ export class TurbopaseoResumeJournal {
   }
 
   get oldestSeq(): number {
-    return this.entries.length > 0 ? this.entries[0]!.seq : this.currentSeq;
+    return this.entries[this.head]?.seq ?? this.currentSeq;
   }
 
   recordMessage(msg: unknown, approxBytes = 256): number {
@@ -5782,11 +5783,16 @@ export class TurbopaseoResumeJournal {
     this.entries.push(entry);
     this.totalBytes += entry.approxBytes;
     while (
-      this.entries.length > this.maxEntries ||
-      (this.entries.length > 1 && this.totalBytes > this.maxBytes)
+      this.entries.length - this.head > this.maxEntries ||
+      (this.entries.length - this.head > 1 && this.totalBytes > this.maxBytes)
     ) {
-      const evicted = this.entries.shift()!;
-      this.totalBytes -= evicted.approxBytes;
+      this.totalBytes -= this.entries[this.head]!.approxBytes;
+      this.entries[this.head++] = undefined;
+    }
+    // Release payloads immediately and compact the empty slots in batches.
+    if (this.head >= 64 && this.head * 2 >= this.entries.length) {
+      this.entries.splice(0, this.head);
+      this.head = 0;
     }
   }
 
@@ -5804,14 +5810,13 @@ export class TurbopaseoResumeJournal {
     if (clientSeq === this.currentSeq) {
       return { resumed: true, epoch: this.epoch, latestSeq: this.currentSeq, entries: [] };
     }
-    if (this.entries.length === 0 || clientSeq < this.entries[0]!.seq - 1) {
+    if (this.entries.length === this.head || clientSeq < this.oldestSeq - 1) {
       return { resumed: false, epoch: this.epoch, latestSeq: this.currentSeq };
     }
     const missed: TpJournalEntry[] = [];
-    for (let i = 0; i < this.entries.length; i++) {
-      const e = this.entries[i]!;
-      if (e.seq > clientSeq) missed.push(e);
-    }
+    // Sequence numbers are contiguous, so only visit the missing suffix.
+    const start = this.entries.length - (this.currentSeq - clientSeq);
+    for (let i = start; i < this.entries.length; i++) missed.push(this.entries[i]!);
     return { resumed: true, epoch: this.epoch, latestSeq: this.currentSeq, entries: missed };
   }
 }
