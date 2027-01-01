@@ -111,9 +111,6 @@ function retainTextPrefixByJsonBytes(
   maxBytes: number,
 ): { text: string; bytes: number } {
   if (maxBytes <= 0) return { text: "", bytes: 0 };
-  if (text.length <= maxBytes && !MULTI_BYTE_OR_ESCAPED_JSON.test(text)) {
-    return { text, bytes: text.length };
-  }
   if (text.length > maxBytes) {
     const candidate = text.slice(0, maxBytes);
     if (!MULTI_BYTE_OR_ESCAPED_JSON.test(candidate)) {
@@ -437,6 +434,10 @@ export function sliceStreamedTextChunk(input: {
     input.budgetContentBytes - STREAMED_TEXT_MARKER_CONTENT_BYTES,
   );
   const remaining = limitWithoutMarker - input.usedContentBytes;
+  // Return common unescaped deltas directly without allocating a prefix result.
+  if (input.chunk.length <= remaining && !MULTI_BYTE_OR_ESCAPED_JSON.test(input.chunk)) {
+    return { text: input.chunk, truncated: false, marker: "", contentBytes: input.chunk.length };
+  }
   const prefix = retainTextPrefixByJsonBytes(input.chunk, remaining);
   const truncated = remaining < 0 || prefix.text.length < input.chunk.length;
   return {
