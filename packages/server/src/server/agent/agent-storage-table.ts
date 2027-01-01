@@ -481,18 +481,24 @@ export class AgentStorageTable {
 
   /** Ids of agents that are not internal and start with `prefix`. */
   readIdsByPrefix(prefix: string, options: { ignoreCase: boolean }): string[] {
-    // Agent ids are UUIDs, written in one case or the other, so both are ranges of the id index.
-    const spellings = options.ignoreCase
-      ? new Set([prefix, prefix.toLowerCase(), prefix.toUpperCase()])
-      : [prefix];
-    const ids = Array.from(spellings, (spelling) =>
-      this.readIds(
-        "SELECT id FROM agents WHERE id >= ? AND id < ? AND internal = 0",
-        spelling,
-        `${spelling}\u{10FFFF}`,
-      ),
-    );
-    return Array.from(new Set(ids.flat()));
+    const range = "SELECT id FROM agents WHERE id >= ? AND id < ? AND internal = 0";
+    const end = `${prefix}\u{10FFFF}`;
+    if (!options.ignoreCase) return this.readIds(range, prefix, end);
+
+    const lower = prefix.toLowerCase();
+    const upper = prefix.toUpperCase();
+    if (lower === prefix && upper === prefix) return this.readIds(range, prefix, end);
+    // UUIDs in a single case have two disjoint index ranges. Preserve the
+    // requested spelling first without a second round trip through SQLite.
+    if ((prefix === lower || prefix === upper) && /^[a-f0-9-]+$/i.test(prefix)) {
+      const other = prefix === lower ? upper : lower;
+      return this.readIds(`${range} UNION ALL ${range}`, prefix, end, other, `${other}\u{10FFFF}`);
+    }
+    const ids = new Set<string>();
+    for (const spelling of new Set([prefix, lower, upper])) {
+      for (const id of this.readIds(range, spelling, `${spelling}\u{10FFFF}`)) ids.add(id);
+    }
+    return [...ids];
   }
 
   /** Ids of agents that are not internal and titled exactly `title`. */

@@ -1223,6 +1223,14 @@ describe("AgentStorage", () => {
     expect((await storage.listWithoutWorkspaceId()).map((r) => r.id)).toEqual(["abc-3"]);
   });
 
+  test("case-insensitive prefix searches return the requested spelling first", async () => {
+    for (const id of ["abc-1", "ABC-2", "AbC-3"]) await storage.upsert(storedRecord(id));
+    const options = { ignoreCase: true };
+    expect(await storage.listIdsByPrefix("abc", options)).toEqual(["abc-1", "ABC-2"]);
+    expect(await storage.listIdsByPrefix("ABC", options)).toEqual(["ABC-2", "abc-1"]);
+    expect(await storage.listIdsByPrefix("AbC", options)).toEqual(["AbC-3", "abc-1", "ABC-2"]);
+  });
+
   test("tells the import picker what agents hold without reading their records", async () => {
     const database = openDatabase();
     const queries: RecordedQuery[] = [];
@@ -1291,6 +1299,7 @@ describe("AgentStorage", () => {
         observed.findByDaemonExecution({ kind: "daemon", daemonId: "d", executionId: "e" }),
       listIdsByTitle: () => observed.listIdsByTitle("t"),
       listIdsByPrefix: () => observed.listIdsByPrefix("p", { ignoreCase: true }),
+      uuidPrefix: () => observed.listIdsByPrefix("abc", { ignoreCase: true }),
       listOrdered: () =>
         observed.listOrdered({
           key: "updated_at",
