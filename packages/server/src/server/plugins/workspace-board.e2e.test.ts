@@ -166,80 +166,90 @@ test.each([
   { sender: "human", steering: true },
   { sender: "agent", steering: false },
   { sender: "human", steering: false },
-])("a $sender board mention with steering=$steering preserves the running turn", async ({ sender, steering }) => {
-  const launches: AgentLaunchContext[] = [];
-  const prompts: string[] = [];
-  const steers: string[] = [];
-  let interrupts = 0;
-  let finish!: () => void;
-  const running = new Promise<void>((resolve) => { finish = resolve; });
-  const daemon = await createTestPaseoDaemon({
-    pluginsEnabled: false,
-    daemonVersion: "0.23.0",
-    builtinPlugins: new BuiltinPluginLoader(undefined, ["workspace-board"]),
-    agentClients: {
-      codex: createTestAgentClient("codex", {
-        capabilities: { supportsNativePaseoTools: true },
-        onLaunch: ({ context }) => launches.push(context!),
-        onStartTurn: (prompt) => prompts.push(JSON.stringify(prompt)),
-        beforeTurnComplete: async (prompt) => {
-          if (JSON.stringify(prompt).includes("Initial work")) await running;
-        },
-        onInterrupt: () => { interrupts++; },
-        ...(steering ? {
-          steerActiveTurn: async (prompt) => {
-            steers.push(JSON.stringify(prompt));
-            return { status: "accepted" as const };
+])(
+  "a $sender board mention with steering=$steering preserves the running turn",
+  async ({ sender, steering }) => {
+    const launches: AgentLaunchContext[] = [];
+    const prompts: string[] = [];
+    const steers: string[] = [];
+    let interrupts = 0;
+    let finish!: () => void;
+    const running = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const daemon = await createTestPaseoDaemon({
+      pluginsEnabled: false,
+      daemonVersion: "0.23.0",
+      builtinPlugins: new BuiltinPluginLoader(undefined, ["workspace-board"]),
+      agentClients: {
+        codex: createTestAgentClient("codex", {
+          capabilities: { supportsNativePaseoTools: true },
+          onLaunch: ({ context }) => launches.push(context!),
+          onStartTurn: (prompt) => prompts.push(JSON.stringify(prompt)),
+          beforeTurnComplete: async (prompt) => {
+            if (JSON.stringify(prompt).includes("Initial work")) await running;
           },
-        } : {}),
-      }),
-    },
-  });
-  const client = new DaemonClient({
-    url: `ws://127.0.0.1:${daemon.port}/ws`,
-    appVersion: "0.23.0",
-  });
-  try {
-    await client.connect();
-    const cwd = daemon.workDir;
-    const { workspace } = await client.createWorkspace({ source: { kind: "directory", path: cwd } });
-    const workspaceId = workspace!.id;
-    const manager = daemon.daemon.agentManager;
-    await manager.createAgent({ provider: "codex", cwd }, undefined, {
-      workspaceId,
-      initialTitle: "Lead",
+          onInterrupt: () => {
+            interrupts++;
+          },
+          ...(steering
+            ? {
+                steerActiveTurn: async (prompt) => {
+                  steers.push(JSON.stringify(prompt));
+                  return { status: "accepted" as const };
+                },
+              }
+            : {}),
+        }),
+      },
     });
-    const tools = launches.at(-1)!.paseoTools!;
-    const worker = await manager.createAgent({ provider: "codex", cwd }, undefined, {
-      workspaceId,
-      initialTitle: "Worker",
+    const client = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      appVersion: "0.23.0",
     });
-    await client.sendMessage(worker.id, "Initial work");
-    await expect.poll(() => manager.getAgent(worker.id)?.status).toBe("running");
+    try {
+      await client.connect();
+      const cwd = daemon.workDir;
+      const { workspace } = await client.createWorkspace({ source: { kind: "directory", path: cwd } });
+      const workspaceId = workspace!.id;
+      const manager = daemon.daemon.agentManager;
+      await manager.createAgent({ provider: "codex", cwd }, undefined, {
+        workspaceId,
+        initialTitle: "Lead",
+      });
+      const tools = launches.at(-1)!.paseoTools!;
+      const worker = await manager.createAgent({ provider: "codex", cwd }, undefined, {
+        workspaceId,
+        initialTitle: "Worker",
+      });
+      await client.sendMessage(worker.id, "Initial work");
+      await expect.poll(() => manager.getAgent(worker.id)?.status).toBe("running");
 
-    const text = "@worker Review the result";
-    const result = sender === "agent"
-      ? (await tools.executeTool("post_workspace_board", { text })).structuredContent
-      : await client.invokePluginRpc("workspace-board", "post", { workspaceId, text });
-    expect(result).toMatchObject({ failed: [], post: { recipients: [worker.id] } });
-    expect(prompts).toEqual([expect.stringContaining("Initial work")]);
-    expect(interrupts).toBe(0);
-    expect(manager.getAgent(worker.id)?.status).toBe("running");
-
-    if (steering) {
-      expect(steers).toEqual([expect.stringContaining("Review the result")]);
-    } else {
-      expect(steers).toEqual([]);
-      finish();
-      await expect.poll(() => prompts, { timeout: 10_000 }).toEqual([
-        expect.stringContaining("Initial work"),
-        expect.stringContaining("Review the result"),
-      ]);
+      const text = "@worker Review the result";
+      const result = sender === "agent"
+        ? (await tools.executeTool("post_workspace_board", { text })).structuredContent
+        : await client.invokePluginRpc("workspace-board", "post", { workspaceId, text });
+      expect(result).toMatchObject({ failed: [], post: { recipients: [worker.id] } });
+      expect(prompts).toEqual([expect.stringContaining("Initial work")]);
       expect(interrupts).toBe(0);
+      expect(manager.getAgent(worker.id)?.status).toBe("running");
+
+      if (steering) {
+        expect(steers).toEqual([expect.stringContaining("Review the result")]);
+      } else {
+        expect(steers).toEqual([]);
+        finish();
+        await expect.poll(() => prompts, { timeout: 10_000 }).toEqual([
+          expect.stringContaining("Initial work"),
+          expect.stringContaining("Review the result"),
+        ]);
+        expect(interrupts).toBe(0);
+      }
+    } finally {
+      finish();
+      await client.close();
+      await daemon.close();
     }
-  } finally {
-    finish();
-    await client.close();
-    await daemon.close();
-  }
-}, 30_000);
+  },
+  30_000,
+);

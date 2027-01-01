@@ -6395,7 +6395,6 @@ export class CodexAppServerAgentSession implements AgentSession {
         this.confirmNativeTurn(responseTurnId);
       } else {
         this.acceptedTurnId = responseTurnId;
-        this.pendingForegroundTurnIdentification?.resolve(responseTurnId);
       }
     }
   }
@@ -6434,6 +6433,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   } | null> {
     const client = this.client;
     const threadId = this.currentThreadId;
+    // The accepted start response can identify the turn before its notification arrives.
     let nativeTurnId = this.currentTurnId ?? this.acceptedTurnId;
     const foregroundTurnId = this.activeForegroundTurnId;
     if (!client || !threadId || foregroundTurnId !== expectedTurnId) {
