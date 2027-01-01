@@ -480,6 +480,9 @@ export class PluginService {
     if (this.started) return;
     this.started = true;
     const config = this.configStore.get();
+    await this.managedSources?.repair(config.plugins ?? {}).catch(() => {
+      this.logger.warn("Unable to save repaired plugin source metadata");
+    });
     const enabledRequired = Object.entries(config.plugins ?? {})
       .filter(([, source]) => source.enabled !== false && source.required === true)
       .map(([pluginId]) => pluginId)
