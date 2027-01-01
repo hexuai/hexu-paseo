@@ -4462,6 +4462,7 @@ export class VoiceAssistantWebSocketServer {
         creationLifecycle: true,
         // COMPAT(terminalCreateWithId): added in v0.23.0, remove gate after 2027-06-26.
         terminalCreateWithId: true,
+        terminalHandoff: true,
         hubAgentRpc: true,
         // COMPAT(toolPolicyEvaluation): added in v0.21.0; remove gate after 2027-06-08.
         toolPolicyEvaluation: true,
