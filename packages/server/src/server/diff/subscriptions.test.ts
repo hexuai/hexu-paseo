@@ -1592,18 +1592,20 @@ test("a full diff budget omits remaining untracked files without running Git for
       { cwd },
     );
     execFileSync("git", ["config", "diff.noprefix", "true"], { cwd });
+    // CRLF forces Git patch generation for all four files, bypassing LF-only synthesis.
+    execFileSync("git", ["config", "core.autocrlf", "false"], { cwd });
     // Measure Git's headers so three single-line patches fill the budget exactly.
     let remaining = TOTAL_DIFF_MAX_BYTES;
     for (const path of ["a", "b", "c"]) {
-      await writeFile(join(cwd, path), "x\n");
+      await writeFile(join(cwd, path), "x\r\n");
       const args = buildGitPatchArgs("diff", ["--no-index", "--", "/dev/null", path]);
       const patch = spawnSync("git", args, { cwd });
       expect(patch.status).toBe(1);
       const bytes = Math.min(800_000, remaining);
-      await writeFile(join(cwd, path), "x".repeat(bytes - patch.stdout.length + 1) + "\n");
+      await writeFile(join(cwd, path), "x".repeat(bytes - patch.stdout.length + 1) + "\r\n");
       remaining -= bytes;
     }
-    await writeFile(join(cwd, "d"), "later\n");
+    await writeFile(join(cwd, "d"), "later\r\n");
     startGitCommandMetrics();
     const subscription = await streams.subscribe(
       { cwd, base: { kind: "rev", rev: "HEAD" }, head: { kind: "worktree" }, highlight: false },
