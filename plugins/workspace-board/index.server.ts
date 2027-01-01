@@ -67,6 +67,13 @@ const post = defineRpc({
   output: z.object({ post: postSchema, failed: z.array(z.string()) }),
 });
 
+const remove = defineRpc({
+  name: "delete",
+  permissions: "workspace.manage",
+  input: workspace.extend({ postId: z.number().int().positive(), confirm: z.literal(true) }),
+  output: z.object({ postId: z.number() }),
+});
+
 const pin = defineRpc({
   name: "pin",
   permissions: "workspace.write",
@@ -339,6 +346,12 @@ export default function contribute(server: PluginServerContext) {
       text,
       parentId: resolveParentId({ parentId, threadId }),
     });
+  });
+
+  server.handle(remove, async ({ workspaceId, postId }, { paseo }) => {
+    await checkWorkspace(paseo, workspaceId);
+    await boards.remove(workspaceId, postId);
+    return { postId };
   });
 
   server.handle(pin, async ({ workspaceId, postId, pinned }, { paseo }) => {
