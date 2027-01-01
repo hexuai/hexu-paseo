@@ -913,7 +913,10 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
   }
 
   readRows(scope: TimelineScope): ProjectedTimelineRow[] {
-    return this.database.read((sql) => readActiveRows(sql, requireScope(sql, scope).id, {}));
+    return this.database.read((sql) => {
+      const record = requireScope(sql, scope);
+      return readActiveRows(sql, record.id, {}, record.retirement_count === 0);
+    });
   }
 
   rowsBefore(
@@ -921,12 +924,12 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     options: { beforeSeq?: number; limit: number },
   ): ProjectedTimelineRow[] {
     return this.database.read((sql) => {
-      const { id } = requireScope(sql, scope);
+      const { id, retirement_count } = requireScope(sql, scope);
       const limit = Math.max(0, Math.floor(options.limit));
       if (limit === 0) return [];
       if (options.beforeSeq === undefined) {
         const records = sql.all<RowRecord>(ROWS_BEFORE_UNBOUNDED_SQL, id, limit);
-        return withTexts(sql, id, records.map(parseRow));
+        return withTexts(sql, id, records.map(parseRow), retirement_count === 0);
       }
       const records = sql.all<RowRecord>(ROWS_BEFORE_SQL, id, options.beforeSeq, limit);
       let monotonic = true;
@@ -941,7 +944,7 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
       } else {
         records.sort((a, b) => b.seq_start - a.seq_start);
       }
-      return withTexts(sql, id, records.map(parseRow));
+      return withTexts(sql, id, records.map(parseRow), retirement_count === 0);
     });
   }
 
@@ -950,14 +953,14 @@ export class SqliteTimelineBackend implements AgentTimelineBackend {
     options: { afterSeq?: number; limit: number },
   ): ProjectedTimelineRow[] {
     return this.database.read((sql) => {
-      const { id } = requireScope(sql, scope);
+      const { id, retirement_count } = requireScope(sql, scope);
       const limit = Math.max(0, Math.floor(options.limit));
       if (limit === 0) return [];
       const records =
         options.afterSeq === undefined
           ? sql.all<RowRecord>(ROWS_AFTER_UNBOUNDED_SQL, id, limit)
           : sql.all<RowRecord>(ROWS_AFTER_SQL, id, options.afterSeq, limit);
-      return withTexts(sql, id, records.map(parseRow));
+      return withTexts(sql, id, records.map(parseRow), retirement_count === 0);
     });
   }
 
@@ -1186,29 +1189,42 @@ function readSearchPage(
   };
 }
 
+const TEXT_CHUNKS = "SELECT seq_start, text_json FROM timeline_text WHERE scope_id = ?";
+const TEXT_CHUNK_ORDER = " ORDER BY seq_start, seq";
+const TEXT_RANGE = TEXT_CHUNKS + " AND seq_start >= ? AND seq_start <= ?";
+const TEXT_KEYS = "IN (SELECT value FROM json_each(?))";
+export const TEXT_EXACT_SQL = TEXT_CHUNKS + " AND seq_start " + TEXT_KEYS + TEXT_CHUNK_ORDER;
+// Scan nearby primary-key entries, applying membership before loading text_json.
+export const TEXT_FILTERED_SQL = TEXT_RANGE + " AND +seq_start " + TEXT_KEYS + TEXT_CHUNK_ORDER;
+
+function textChunkQuery(
+  scopeId: number,
+  keys: number[],
+  minSeq: number,
+  maxSeq: number,
+  completeRange: boolean,
+): [statement: string, ...parameters: (number | string)[]] {
+  if (completeRange || minSeq === maxSeq) {
+    return [TEXT_RANGE + TEXT_CHUNK_ORDER, scopeId, minSeq, maxSeq];
+  }
+  const packedKeys = JSON.stringify(keys);
+  // Nearby keys share leaf pages. Wider windows are cheaper as exact primary-key seeks.
+  return maxSeq - minSeq <= keys.length * 64
+    ? [TEXT_FILTERED_SQL, scopeId, minSeq, maxSeq, packedKeys]
+    : [TEXT_EXACT_SQL, scopeId, packedKeys];
+}
+
 function readTextBySeq(
   sql: ReadSql,
   scopeId: number,
   keys: number[],
   minSeq: number,
   maxSeq: number,
+  completeRange = false,
 ): Map<number, string> {
-  const dense = maxSeq - minSeq <= keys.length * 16;
-  const chunks = dense
-    ? sql.all<TextChunk>(
-        "SELECT seq_start, text_json FROM timeline_text " +
-          "WHERE scope_id = ? AND seq_start >= ? AND seq_start <= ? ORDER BY seq_start, seq",
-        scopeId,
-        minSeq,
-        maxSeq,
-      )
-    : sql.all<TextChunk>(
-        "SELECT text.seq_start, text.text_json FROM json_each(?) AS keys " +
-          "CROSS JOIN timeline_text AS text ON text.scope_id = ? AND text.seq_start = keys.value " +
-          "ORDER BY text.seq_start, text.seq",
-        JSON.stringify(keys),
-        scopeId,
-      );
+  const chunks = sql.all<TextChunk>(
+    ...textChunkQuery(scopeId, keys, minSeq, maxSeq, completeRange),
+  );
   const texts = new Map<number, string>();
   let currentSeq = -1;
   let first = "";
@@ -1810,6 +1826,7 @@ function withTexts(
   sql: ReadSql,
   scopeId: number,
   rows: ProjectedTimelineRow[],
+  completeRange = false,
 ): ProjectedTimelineRow[] {
   const keys: number[] = [];
   let min = Number.POSITIVE_INFINITY;
@@ -1821,7 +1838,7 @@ function withTexts(
     if (seqStart > max) max = seqStart;
   }
   if (keys.length === 0) return rows;
-  const texts = readTextBySeq(sql, scopeId, keys, min, max);
+  const texts = readTextBySeq(sql, scopeId, keys, min, max, completeRange);
   return rows.map((row) =>
     row.item.type === "assistant_message" || row.item.type === "reasoning"
       ? { ...row, item: { ...row.item, text: texts.get(row.seqStart) ?? "" } }
@@ -1843,6 +1860,7 @@ function readActiveRows(
   sql: ReadSql,
   scopeId: number,
   range: { fromSeq?: number; beforeSeq?: number },
+  completeRange: boolean,
 ): ProjectedTimelineRow[] {
   const fromSeq = range.fromSeq ?? Number.MIN_SAFE_INTEGER;
   const beforeSeq = range.beforeSeq ?? Number.MAX_SAFE_INTEGER;
@@ -1853,10 +1871,12 @@ function readActiveRows(
     fromSeq,
     beforeSeq,
   );
+  const keys: number[] = [];
   let firstTextSeq: number | undefined;
   let lastTextSeq: number | undefined;
   for (const record of records) {
     if (!isTextItemType(record.item_type)) continue;
+    if (!completeRange) keys.push(record.seq_start);
     if (firstTextSeq === undefined) firstTextSeq = record.seq_start;
     lastTextSeq = record.seq_start;
   }
@@ -1865,12 +1885,7 @@ function readActiveRows(
   }
   return hydrateTextRows(records, () =>
     sql.iterate<TextChunk>(
-      "SELECT seq_start, text_json FROM timeline_text " +
-        "WHERE scope_id = ? AND seq_start >= ? AND seq_start <= ? " +
-        "ORDER BY seq_start, seq",
-      scopeId,
-      firstTextSeq,
-      lastTextSeq,
+      ...textChunkQuery(scopeId, keys, firstTextSeq, lastTextSeq, completeRange),
     ),
   );
 }
@@ -2218,7 +2233,7 @@ function createSqlitePageSource(sql: ReadSql, record: ScopeRecord): TimelinePage
           seq: retirement.seq,
           retireFromSeq: retirement.retire_from_seq,
         })),
-    readActiveRows: (range) => readActiveRows(sql, scopeId, range),
+    readActiveRows: (range) => readActiveRows(sql, scopeId, range, record.retirement_count === 0),
     readRowsAt: (seqStarts) =>
       withTexts(
         sql,
