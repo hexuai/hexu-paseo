@@ -8,6 +8,9 @@ import { writeFileAtomic } from "../atomic-file.js";
 import { agentToolMetadataSchema, type AgentToolMetadata } from "./agent-tools.js";
 import type { PluginManifest } from "./manifest.js";
 import { isNativeBuild } from "./native-sidecar.js";
+import { spawnWasmHelper } from "./wasm-native.js";
+import { stringMap, registerMap } from "./wasm-settings.js";
+import type { PluginSettingsStore } from "./settings/index.js";
 import type { WasmReply, WasmRequest } from "./wasm-server-process.js";
 
 const method = z
@@ -42,6 +45,7 @@ const schema = z
   })
   .refine((s) => s.required?.every((key) => Object.hasOwn(s.properties, key)) ?? true);
 const discovery = z.strictObject({
+  stringMap: stringMap.optional(),
   methods: z.array(method).max(32).default([]),
   tools: z
     .array(
@@ -103,6 +107,8 @@ export class WasmServerHost {
   private readonly toolMethods = new Map<string, string>();
   private readonly validators = new Map<string, z.ZodType>();
   private child?: ChildProcess;
+  private native?: ReturnType<typeof spawnWasmHelper>;
+  settings?: ReturnType<typeof registerMap>;
   private state = "[]";
   private stopped = false;
   private tail: Promise<void> = Promise.resolve();
@@ -119,10 +125,10 @@ export class WasmServerHost {
     manifest: PluginManifest,
     dataDir?: string,
     log: Log = () => {},
+    settings?: PluginSettingsStore,
   ) {
     const entry = manifest.wasm?.server;
     if (!entry) return undefined;
-    if (isNativeBuild()) throw new Error("WASM plugins require a Node or Bun daemon");
     const root = await realpath(directory);
     const file = await realpath(path.join(root, entry));
     const relative = path.relative(root, file);
@@ -145,7 +151,7 @@ export class WasmServerHost {
         }
       }
       const reply = await host.exchange('{"method":"hexu.manifest"}');
-      host.register(manifest, reply);
+      host.register(manifest, reply, settings);
       return host;
     } catch (error) {
       host.kill();
@@ -153,7 +159,7 @@ export class WasmServerHost {
     }
   }
 
-  private register(manifest: PluginManifest, reply: WasmReply) {
+  private register(manifest: PluginManifest, reply: WasmReply, store?: PluginSettingsStore) {
     const result = parseReply(reply);
     if ("error" in result) {
       // A shared UI module may expose only the RPCs listed in managerActions.
@@ -166,7 +172,7 @@ export class WasmServerHost {
         if (action.rpc) this.methods.set(method.parse(name), schema.parse(action.input));
       }
     } else {
-      const { methods, tools } = discovery.parse(result.output);
+      const { methods, tools, stringMap: map } = discovery.parse(result.output);
       for (const name of methods) {
         if (this.methods.has(name)) throw new Error("Duplicate WASM method");
         this.methods.set(name, undefined);
@@ -178,6 +184,13 @@ export class WasmServerHost {
         this.toolMethods.set(tool.name, name);
         this.tools.push(tool);
         this.methods.set(name, tool.inputSchema);
+      }
+      if (map && store) {
+        this.settings = registerMap(store, map);
+        for (const name of this.settings.handlers.keys()) {
+          if (this.methods.has(name)) throw new Error("Duplicate WASM settings method");
+          this.methods.set(name, undefined);
+        }
       }
     }
     if (!this.methods.size) throw new Error("Empty WASM manifest");
@@ -203,6 +216,8 @@ export class WasmServerHost {
     const task = this.tail.then(async () => {
       if (this.stopped) throw new Error("WASM plugin stopped");
       signal?.throwIfAborted();
+      const handler = this.settings?.handlers.get(name);
+      if (handler) return handler(input ?? {});
       const reply = await this.exchange(request, signal);
       const result = parseReply(reply);
       if ("error" in result) throw new Error(result.error);
@@ -248,17 +263,23 @@ export class WasmServerHost {
   private async exchange(request: string | null, signal?: AbortSignal): Promise<WasmReply> {
     const fresh = !this.child;
     if (!this.child) {
-      const source = import.meta.url.endsWith(".ts");
-      const url = new URL(
-        source ? "./wasm-server-process.ts" : "./wasm-server-process.js",
-        import.meta.url,
-      );
-      const child = fork(fileURLToPath(url), [], {
-        execArgv: source && !process.versions.bun ? ["--experimental-strip-types"] : [],
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
-        windowsHide: true,
-        env: {},
-      });
+      let child: ChildProcess;
+      if (isNativeBuild()) {
+        this.native = spawnWasmHelper(path.dirname(process.execPath));
+        child = this.native.child;
+      } else {
+        const source = import.meta.url.endsWith(".ts");
+        const url = new URL(
+          source ? "./wasm-server-process.ts" : "./wasm-server-process.js",
+          import.meta.url,
+        );
+        child = fork(fileURLToPath(url), [], {
+          execArgv: source && !process.versions.bun ? ["--experimental-strip-types"] : [],
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+          windowsHide: true,
+          env: {},
+        });
+      }
       // Keep a listener even between calls. A late IPC error must never be an
       // unhandled EventEmitter error in the daemon.
       child.on("error", () => {
@@ -307,9 +328,11 @@ export class WasmServerHost {
         child.once("exit", exited);
         signal?.addEventListener("abort", abort, { once: true });
         try {
-          child.send(message, (error) => {
-            if (error) fail(error);
-          });
+          if (this.native) this.native.send(message, fail);
+          else
+            child.send(message, (error) => {
+              if (error) fail(error);
+            });
         } catch (error) {
           cleanup();
           reject(error);
