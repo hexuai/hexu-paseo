@@ -2,9 +2,9 @@ name: Stock Paseo interoperability
 
 on:
   push:
-    branches: ['0.23.3-hexu']
+    branches: ["0.23.3-hexu"]
   pull_request:
-    branches: ['0.23.3-hexu']
+    branches: ["0.23.3-hexu"]
     paths:
       - .github/workflows/stock-interop.yml
       - package-lock.json
@@ -21,6 +21,9 @@ concurrency:
   group: stock-interop-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  NODE_OPTIONS: --max-old-space-size=6144
+
 jobs:
   stock-client:
     runs-on: ubuntu-24.04
@@ -31,6 +34,6 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: '24.22.3'
+          node-version: "24.22.3"
       - name: Test the stock SDK and web UI against Hexu's daemon
         run: bash scripts/hexu/interop/run.sh

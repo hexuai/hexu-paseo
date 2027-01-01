@@ -1727,10 +1727,7 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  public publishClipboardSync(
-    message: ClipboardSyncUpdateMessage,
-    excludeSource?: object,
-  ): void {
+  public publishClipboardSync(message: ClipboardSyncUpdateMessage, excludeSource?: object): void {
     for (const session of this.listSessions()) {
       session.publishExcludingSource(message, excludeSource);
     }
@@ -4526,6 +4523,7 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(pluginThemes): added in v0.5.0, remove gate after 2027-08-20.
         pluginThemes: true,
         pluginSettings: true,
+        pluginStorage: true,
         pluginTimelineItems: true,
         // COMPAT(pluginSubscriptions): added in v0.15.0, remove gate after 2027-05-02.
         pluginSubscriptions: true,
