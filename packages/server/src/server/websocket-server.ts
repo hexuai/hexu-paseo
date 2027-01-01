@@ -1727,10 +1727,7 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  public publishClipboardSync(
-    message: ClipboardSyncUpdateMessage,
-    excludeSource?: object,
-  ): void {
+  public publishClipboardSync(message: ClipboardSyncUpdateMessage, excludeSource?: object): void {
     for (const session of this.listSessions()) {
       session.publishExcludingSource(message, excludeSource);
     }

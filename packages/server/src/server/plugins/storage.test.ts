@@ -34,7 +34,10 @@ test("lists both scopes and previews bounded UTF-8", async () => {
   const preview = (relative: string) =>
     managePluginStorage(home, pluginId, { kind: "preview", scope: "data", path: relative });
   expect(await preview("nested/file.txt")).toEqual({
-    kind: "preview", binary: false, truncated: false, text: "hello",
+    kind: "preview",
+    binary: false,
+    truncated: false,
+    text: "hello",
   });
   await writeFile(path.join(home, data, "binary"), Buffer.from([0, 255]));
   expect(await preview("binary")).toMatchObject({ binary: true });
@@ -51,24 +54,36 @@ test("rejects traversal and symlink parents", async () => {
   await expect(managePluginStorage(home, "..", { kind: "list" })).rejects.toThrow("Invalid");
   await symlink(path.join(home, settings), path.join(home, data, "linked"), "junction");
   await expect(preview("linked/config.json")).rejects.toThrow("symlink");
-  await expect(managePluginStorage(home, pluginId, {
-    kind: "delete", scope: "data", path: "linked",
-  })).rejects.toThrow("symlink");
+  await expect(
+    managePluginStorage(home, pluginId, {
+      kind: "delete",
+      scope: "data",
+      path: "linked",
+    }),
+  ).rejects.toThrow("symlink");
   expect(await readFile(path.join(home, settings, "config.json"), "utf8")).toBe("{}");
 });
 
 test("backs up a deleted subpath and both cleared scopes", async () => {
   const deleted = await managePluginStorage(home, pluginId, {
-    kind: "delete", scope: "data", path: "nested/file.txt",
+    kind: "delete",
+    scope: "data",
+    path: "nested/file.txt",
   });
   if (deleted.kind !== "changed") throw new Error("Expected a backup");
-  expect(await readFile(path.join(deleted.backupPath, "data/nested/file.txt"), "utf8")).toBe("hello");
-  await expect(readFile(path.join(home, data, "nested/file.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readFile(path.join(deleted.backupPath, "data/nested/file.txt"), "utf8")).toBe(
+    "hello",
+  );
+  await expect(readFile(path.join(home, data, "nested/file.txt"))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
 
   await writeFile(path.join(home, data, "remaining"), "data");
   const cleared = await managePluginStorage(home, pluginId, { kind: "clear", scope: "all" });
   if (cleared.kind !== "changed") throw new Error("Expected a backup");
   expect(await readFile(path.join(cleared.backupPath, "settings/config.json"), "utf8")).toBe("{}");
   expect(await readFile(path.join(cleared.backupPath, "data/remaining"), "utf8")).toBe("data");
-  expect(await managePluginStorage(home, pluginId, { kind: "list" })).toMatchObject({ entries: [] });
+  expect(await managePluginStorage(home, pluginId, { kind: "list" })).toMatchObject({
+    entries: [],
+  });
 });

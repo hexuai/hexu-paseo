@@ -17,9 +17,13 @@ function parts(relative: string): string[] {
   const segments = relative.split("/");
   if (
     segments.length > maxDepth ||
-    segments.some((segment) =>
-      !segment || segment === "." || segment === ".." || /[\\:\x00]/.test(segment) ||
-      (process.platform === "win32" && /[. ]$/.test(segment))
+    segments.some(
+      (segment) =>
+        !segment ||
+        segment === "." ||
+        segment === ".." ||
+        /[\\:\x00]/.test(segment) ||
+        (process.platform === "win32" && /[. ]$/.test(segment)),
     )
   ) {
     throw new Error("Invalid plugin storage path");
@@ -38,10 +42,14 @@ async function inDirectory<T>(directory: string, work: (base: string) => Promise
   const stat = await metadata(directory);
   if (!stat.isDirectory()) throw new Error("Expected a plugin storage directory");
   if (process.platform !== "linux") {
-    if (await realpath(directory) !== directory) throw new Error("Unsafe plugin storage directory");
+    if ((await realpath(directory)) !== directory)
+      throw new Error("Unsafe plugin storage directory");
     return work(directory);
   }
-  const handle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  const handle = await open(
+    directory,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
   try {
     return await work(`/proc/self/fd/${handle.fd}`);
   } finally {
@@ -100,7 +108,8 @@ export async function managePluginStorage(
               stat = await lstat(target);
             } catch (error) {
               if (missing(error)) continue;
-              if (error instanceof Error && error.message === "Invalid plugin storage path") continue;
+              if (error instanceof Error && error.message === "Invalid plugin storage path")
+                continue;
               throw error;
             }
             if (!stat.isDirectory() && !stat.isFile()) continue;
@@ -135,10 +144,14 @@ export async function managePluginStorage(
       return beneath(base, [`plugin-${operation.scope}`, pluginId, ...relative], async (target) => {
         const stat = await metadata(target);
         if (!stat.isFile() || stat.nlink !== 1) throw new Error("Expected a regular plugin file");
-        const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const file = await open(
+          target,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
         try {
           const opened = await file.stat();
-          if (!opened.isFile() || opened.nlink !== 1) throw new Error("Expected a regular plugin file");
+          if (!opened.isFile() || opened.nlink !== 1)
+            throw new Error("Expected a regular plugin file");
           const buffer = Buffer.alloc(maxPreviewBytes + 1);
           let length = 0;
           while (length < buffer.length) {
@@ -150,7 +163,9 @@ export async function managePluginStorage(
           const bytes = buffer.subarray(0, Math.min(length, maxPreviewBytes));
           if (bytes.includes(0)) return { kind: "preview", binary: true, truncated };
           try {
-            const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: truncated });
+            const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes, {
+              stream: truncated,
+            });
             return { kind: "preview", text, binary: false, truncated };
           } catch {
             return { kind: "preview", binary: true, truncated };
@@ -168,7 +183,9 @@ export async function managePluginStorage(
     });
     return inDirectory(backupRoot, async (backupBase) => {
       // Rename is the deletion and backup in one atomic operation. A failed rename leaves the source.
-      const backup = await mkdtemp(path.join(backupBase, `plugin-storage-${pluginId}-${Date.now()}-`));
+      const backup = await mkdtemp(
+        path.join(backupBase, `plugin-storage-${pluginId}-${Date.now()}-`),
+      );
       const backupPath = path.join(canonicalHome, "cleanup-backups", path.basename(backup));
       try {
         await inDirectory(backup, async (destination) => {
@@ -176,10 +193,13 @@ export async function managePluginStorage(
             try {
               await beneath(base, [`plugin-${scope}`, pluginId, ...relative], async (target) => {
                 const stat = await metadata(target);
-                if (!stat.isFile() && !stat.isDirectory()) throw new Error("Unsupported storage entry");
-                if (!relative.length && !stat.isDirectory()) throw new Error("Expected a plugin directory");
+                if (!stat.isFile() && !stat.isDirectory())
+                  throw new Error("Unsupported storage entry");
+                if (!relative.length && !stat.isDirectory())
+                  throw new Error("Expected a plugin directory");
                 const saved = path.join(destination, scope, ...relative);
-                if (relative.length) await mkdir(path.dirname(saved), { recursive: true, mode: 0o700 });
+                if (relative.length)
+                  await mkdir(path.dirname(saved), { recursive: true, mode: 0o700 });
                 await rename(target, saved);
               });
             } catch (error) {

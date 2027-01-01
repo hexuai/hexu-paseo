@@ -2091,8 +2091,16 @@ export const PluginCatalogGetRequestSchema = z.object({
 const PluginStorageScopeSchema = z.enum(["settings", "data"]);
 export const PluginStorageOperationSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("list") }),
-  z.object({ kind: z.literal("preview"), scope: PluginStorageScopeSchema, path: z.string().max(4096) }),
-  z.object({ kind: z.literal("delete"), scope: PluginStorageScopeSchema, path: z.string().max(4096) }),
+  z.object({
+    kind: z.literal("preview"),
+    scope: PluginStorageScopeSchema,
+    path: z.string().max(4096),
+  }),
+  z.object({
+    kind: z.literal("delete"),
+    scope: PluginStorageScopeSchema,
+    path: z.string().max(4096),
+  }),
   z.object({ kind: z.literal("clear"), scope: z.enum(["settings", "data", "all"]) }),
 ]);
 export type PluginStorageOperation = z.infer<typeof PluginStorageOperationSchema>;
@@ -2108,13 +2116,17 @@ const PluginStorageResultSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("list"),
     roots: z.object({ settings: z.string(), data: z.string() }),
-    entries: z.array(z.object({
-      scope: PluginStorageScopeSchema,
-      path: z.string(),
-      size: z.number(),
-      modifiedAt: z.string(),
-      directory: z.boolean(),
-    })).max(500),
+    entries: z
+      .array(
+        z.object({
+          scope: PluginStorageScopeSchema,
+          path: z.string(),
+          size: z.number(),
+          modifiedAt: z.string(),
+          directory: z.boolean(),
+        }),
+      )
+      .max(500),
     totalBytes: z.number(),
     truncated: z.boolean(),
   }),

@@ -21,6 +21,9 @@ concurrency:
   group: stock-interop-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  NODE_OPTIONS: --max-old-space-size=6144
+
 jobs:
   stock-client:
     runs-on: ubuntu-24.04

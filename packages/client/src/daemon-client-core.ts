@@ -8969,7 +8969,10 @@ export class DaemonClientCore {
     operation: PluginStorageOperation,
   ): Promise<PluginStorageResult> {
     if (this.hostFeatures()?.pluginStorage !== true) {
-      throw new HostFeatureUnsupportedError("pluginStorage", "Plugin storage is unavailable on this host");
+      throw new HostFeatureUnsupportedError(
+        "pluginStorage",
+        "Plugin storage is unavailable on this host",
+      );
     }
     const requestId = this.createRequestId();
     const payload = await this.sendCorrelatedSessionRequest({
