@@ -119,15 +119,16 @@ export class RemoteFetchSchedule {
 
   /** A remote waiting for credentials comes first, since only a person can fix it. */
   health(remotes: readonly string[]): RemoteFetchHealth {
-    const troubles = remotes.flatMap((remote) => this.troubled.get(remote) ?? []);
-    const paused = troubles.find((trouble) => trouble.kind === "paused-auth");
-    if (paused) {
-      return { status: "paused-auth", error: paused.error };
+    if (!this.troubled.size) return { status: "idle", error: null };
+    let first: RemoteTrouble | undefined;
+    for (const remote of remotes) {
+      const trouble = this.troubled.get(remote);
+      if (trouble?.kind === "paused-auth") {
+        return { status: "paused-auth", error: trouble.error };
+      }
+      first ??= trouble;
     }
-    if (troubles.length > 0) {
-      return { status: "error", error: troubles[0].error };
-    }
-    return { status: "idle", error: null };
+    return first ? { status: "error", error: first.error } : { status: "idle", error: null };
   }
 
   /** How long until a remote is due again, or null when every remote is paused. */
