@@ -76,6 +76,7 @@ export interface DiffSubscription {
 }
 export class DiffSubscriptions {
   private targets = new Map<string, Target>();
+  private pendingRoots = new Map<string, Promise<string>>();
   private pendingCommitRevisions = new Map<
     string,
     Promise<{ cwd: string; head: string; parent: string | undefined }>
@@ -100,12 +101,21 @@ export class DiffSubscriptions {
       metadataObservers: this.dependencies.getObservationCount(),
     };
   }
+  // Only share overlapping reads. A later request can see a new or moved repository.
+  private resolveRoot(cwd: string): Promise<string> {
+    const expanded = expandTilde(cwd);
+    const existing = this.pendingRoots.get(expanded);
+    if (existing) return existing;
+    const pending = worktreeRoot(expanded).finally(() => this.pendingRoots.delete(expanded));
+    this.pendingRoots.set(expanded, pending);
+    return pending;
+  }
   private resolveCommitRevision(input: CommitFileRead) {
     const key = JSON.stringify([input.cwd, input.sha]);
     const existing = this.pendingCommitRevisions.get(key);
     if (existing) return existing;
     const pending = (async () => {
-      const cwd = await worktreeRoot(expandTilde(input.cwd));
+      const cwd = await this.resolveRoot(input.cwd);
       const result = await runGitCommand(
         ["rev-list", "--parents", "--max-count=1", "--end-of-options", input.sha],
         { cwd },
@@ -148,16 +158,15 @@ export class DiffSubscriptions {
     compare: Compare,
     preResolvedCheckoutBase: boolean | undefined,
   ): Promise<{ cwd: string; preResolvedRefs?: Map<string, string> }> {
-    const expandedCwd = expandTilde(compare.cwd);
     if (compare.base.kind === "rev" && (!compare.checkoutBase || preResolvedCheckoutBase)) {
-      const resolved = await resolveWorktreeRootAndRev(expandedCwd, compare.base.rev);
+      const resolved = await resolveWorktreeRootAndRev(expandTilde(compare.cwd), compare.base.rev);
       return {
         cwd: resolved.cwd,
         preResolvedRefs:
           resolved.sha !== null ? new Map([[compare.base.rev, resolved.sha]]) : undefined,
       };
     }
-    return { cwd: await worktreeRoot(expandedCwd) };
+    return { cwd: await this.resolveRoot(compare.cwd) };
   }
   async readOnce(
     compare: Compare,
@@ -238,7 +247,7 @@ export class DiffSubscriptions {
     validateCompare(compare);
     compare = {
       ...compare,
-      cwd: await worktreeRoot(expandTilde(compare.cwd)),
+      cwd: await this.resolveRoot(compare.cwd),
       mergeBase: compare.mergeBase === true,
       ignoreWhitespace: compare.ignoreWhitespace === true,
       highlight: compare.highlight !== false,

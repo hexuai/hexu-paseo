@@ -65,6 +65,27 @@ async function createObservedWorktreeDiff(prefix: string) {
   };
 }
 
+test("overlapping subscriptions share only the pending worktree root lookup", async () => {
+  const fixture = await createObservedWorktreeDiff("diff-root-lookup-");
+  const subscribe = () => fixture.subscriptions.subscribe(fixture.compare, async () => {});
+  const lookups = () =>
+    getGitCommandMetrics().submissions.filter(
+      ({ args, cwd }) =>
+        cwd === fixture.cwd && args[0] === "rev-parse" && args[1] === "--show-toplevel",
+    );
+  startGitCommandMetrics();
+  try {
+    const first = await Promise.all([subscribe(), subscribe(), subscribe()]);
+    expect(lookups()).toHaveLength(1);
+    const later = await subscribe();
+    expect(lookups()).toHaveLength(2);
+    await Promise.all([...first, later].map((subscription) => subscription.release()));
+  } finally {
+    await fixture.close();
+    stopGitCommandMetrics();
+  }
+});
+
 test("a cold worktree diff over existing files is complete at its first revision", async () => {
   const fixture = await createObservedWorktreeDiff("diff-cold-revision-");
   const frames: DiffFrame[] = [];
