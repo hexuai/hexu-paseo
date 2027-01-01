@@ -13,7 +13,7 @@ export interface WasmReply {
   logs?: [number, string][];
 }
 
-const MESSAGE = 16_384;
+const MESSAGE = 512 * 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 // The standard JS API exposes names but not signatures or memory/table maxima.
@@ -93,7 +93,7 @@ function checkAbi(bytes: Uint8Array): void {
       }
     } else if (id === 5) {
       if (uint() !== 1) throw new Error("Expected one WASM memory");
-      limits(64);
+      limits(256);
     } else if (id === 7) {
       for (let n = uint(); n > 0; n--) {
         const name = decoder.decode(vector());

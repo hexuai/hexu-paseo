@@ -210,7 +210,7 @@ export class WasmServerHost {
     if (!this.methods.has(name)) throw new Error("Unknown WASM method");
     if (this.stopped || this.queued >= 32) throw new Error("WASM plugin stopped or busy");
     const request = JSON.stringify({ method: name, input: input ?? {} });
-    if (Buffer.byteLength(request) > 16_384) throw new Error("WASM request too large");
+    if (Buffer.byteLength(request) > 512 * 1024) throw new Error("WASM request too large");
     this.validators.get(name)?.parse(input ?? {});
     this.queued++;
     const task = this.tail.then(async () => {

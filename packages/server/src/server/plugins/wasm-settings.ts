@@ -20,8 +20,9 @@ export function registerMap(store: PluginSettingsStore, { id, watch }: z.infer<t
   const entries = z
     .record(z.string(), z.string())
     .refine(
-      (map) => Object.keys(map).length <= 64 && Buffer.byteLength(JSON.stringify(map)) <= 8192,
-      "Settings exceed 64 entries or 8192 bytes",
+      (map) => Object.keys(map).length <= 256 &&
+        Buffer.byteLength(JSON.stringify(map)) <= 512 * 1024,
+      "Settings exceed 256 entries or 524288 bytes (512 KiB)",
     );
   const { settings, read, write, reset } = store.register({
     id,
