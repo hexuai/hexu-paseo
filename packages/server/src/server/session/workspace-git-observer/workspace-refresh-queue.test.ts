@@ -65,6 +65,25 @@ describe("createWorkspaceRefreshQueue", () => {
     queue.dispose();
   });
 
+  test("keeps priority order after most pending paths are cancelled", async () => {
+    const started: string[] = [];
+    const paths = Array.from({ length: 1024 }, (_, index) => resolve("/repo", String(index)));
+    const queue = createWorkspaceRefreshQueue({
+      concurrency: 1,
+      refresh: async (cwd) => {
+        started.push(cwd);
+      },
+    });
+
+    queue.sync(paths);
+    paths.forEach((path, index) => {
+      if (index % 16 !== 0) queue.cancel(path);
+    });
+    expect(queue.getMetrics()).toEqual({ activeCount: 1, pendingCount: 63 });
+    await vi.waitFor(() => expect(queue.getMetrics()).toEqual({ activeCount: 0, pendingCount: 0 }));
+    expect(started).toEqual(paths.filter((_, index) => index % 16 === 0));
+  });
+
   test("cancel immediately removes pending cwds and suppresses stale completion callbacks for preempted in-flight cwds", async () => {
     const started: string[] = [];
     const succeeded: string[] = [];

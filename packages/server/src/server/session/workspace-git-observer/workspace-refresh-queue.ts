@@ -37,36 +37,20 @@ export function createWorkspaceRefreshQueue<T>(
 ): WorkspaceRefreshQueue {
   const maxConcurrency = Math.max(1, options.concurrency);
   const activeRuns = new Map<string, ActiveRefreshRun>();
-  let pendingCwds: string[] = [];
-  let pendingHead = 0;
+  let pendingCwds = new Set<string>();
+  let pendingOrder = pendingCwds.values();
   let disposed = false;
 
-  function compactPendingIfNeeded(): void {
-    if (pendingHead === 0) {
-      return;
-    }
-    if (pendingHead >= pendingCwds.length) {
-      pendingCwds = [];
-      pendingHead = 0;
-    } else if (pendingHead >= 64 && pendingHead * 2 >= pendingCwds.length) {
-      pendingCwds = pendingCwds.slice(pendingHead);
-      pendingHead = 0;
-    }
-  }
-
   function drain(): void {
-    if (disposed) {
-      return;
+    if (disposed) return;
+    // Keep the iterator between completions so each pending entry is visited once.
+    while (activeRuns.size < maxConcurrency && pendingCwds.size > 0) {
+      const next = pendingOrder.next();
+      if (next.done) break;
+      const cwd = next.value;
+      pendingCwds.delete(cwd);
+      if (!activeRuns.has(cwd)) startRun(cwd);
     }
-    while (activeRuns.size < maxConcurrency && pendingHead < pendingCwds.length) {
-      const cwd = pendingCwds[pendingHead]!;
-      pendingHead += 1;
-      if (activeRuns.has(cwd)) {
-        continue;
-      }
-      startRun(cwd);
-    }
-    compactPendingIfNeeded();
   }
 
   async function executeRun(cwd: string, run: ActiveRefreshRun): Promise<void> {
@@ -110,14 +94,9 @@ export function createWorkspaceRefreshQueue<T>(
       if (disposed) {
         return;
       }
-      const nextPending: string[] = [];
-      const seen = new Set<string>();
+      const nextPending = new Set<string>();
       for (const cwd of orderedCwds) {
         const normalized = resolve(cwd);
-        if (seen.has(normalized)) {
-          continue;
-        }
-        seen.add(normalized);
         const active = activeRuns.get(normalized);
         if (active) {
           // If a previously preempted run is still in flight and the directory is back in
@@ -125,35 +104,16 @@ export function createWorkspaceRefreshQueue<T>(
           active.cancelled = false;
           continue;
         }
-        nextPending.push(normalized);
+        nextPending.add(normalized);
       }
       pendingCwds = nextPending;
-      pendingHead = 0;
+      pendingOrder = pendingCwds.values();
       drain();
     },
 
     cancel(cwd) {
       const normalized = resolve(cwd);
-      if (pendingHead < pendingCwds.length) {
-        let matchIndex = -1;
-        for (let i = pendingHead; i < pendingCwds.length; i += 1) {
-          if (pendingCwds[i] === normalized) {
-            matchIndex = i;
-            break;
-          }
-        }
-        if (matchIndex !== -1) {
-          const nextPending = pendingCwds.slice(pendingHead, matchIndex);
-          for (let i = matchIndex + 1; i < pendingCwds.length; i += 1) {
-            const entry = pendingCwds[i]!;
-            if (entry !== normalized) {
-              nextPending.push(entry);
-            }
-          }
-          pendingCwds = nextPending;
-          pendingHead = 0;
-        }
-      }
+      pendingCwds.delete(normalized);
       const active = activeRuns.get(normalized);
       if (active) {
         active.cancelled = true;
@@ -161,21 +121,21 @@ export function createWorkspaceRefreshQueue<T>(
     },
 
     clear() {
-      pendingCwds = [];
-      pendingHead = 0;
+      pendingCwds.clear();
+      pendingOrder = pendingCwds.values();
     },
 
     getMetrics() {
       return {
         activeCount: activeRuns.size,
-        pendingCount: pendingCwds.length - pendingHead,
+        pendingCount: pendingCwds.size,
       };
     },
 
     dispose() {
       disposed = true;
-      pendingCwds = [];
-      pendingHead = 0;
+      pendingCwds.clear();
+      pendingOrder = pendingCwds.values();
       for (const run of activeRuns.values()) {
         run.cancelled = true;
       }
