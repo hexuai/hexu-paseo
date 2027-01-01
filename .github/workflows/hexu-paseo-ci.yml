@@ -189,6 +189,18 @@ jobs:
         run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code opencode-ai
       - name: Build server and CLI
         run: npm run build:server
+      - name: Check out the dual-role Alias guest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: maci0/paseo-alias
+          ref: 17026ad5b8de815bac0559014ea6ceb5913ec516
+          path: .scratch/alias
+          persist-credentials: false
+      - name: Verify Alias settings and watches through the Wasm host
+        working-directory: packages/server
+        run: |
+          HEXU_WASM_ALIAS="$GITHUB_WORKSPACE/.scratch/alias" \
+            ../../node_modules/.bin/vitest run src/server/plugins/wasm-server-examples.e2e.test.ts -t "alias shares"
       - name: Run CLI unit tests
         run: npm run test:unit --workspace=@getpaseo/cli
       - name: Run server unit tests
