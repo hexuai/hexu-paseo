@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, test } from "vitest";
+import { createTempDir } from "../../test-utils/temp-dir.js";
 import { managePluginStorage } from "./storage.js";
 
 let home: string;
@@ -10,15 +10,11 @@ const settings = "plugin-settings/retained-plugin";
 const data = "plugin-data/retained-plugin";
 
 beforeEach(async () => {
-  home = await mkdtemp(path.join(tmpdir(), "plugin-storage-test-"));
+  home = await createTempDir("plugin-storage-test-");
   await mkdir(path.join(home, data, "nested"), { recursive: true });
   await mkdir(path.join(home, settings), { recursive: true });
   await writeFile(path.join(home, settings, "config.json"), "{}");
   await writeFile(path.join(home, data, "nested/file.txt"), "hello");
-});
-
-afterEach(async () => {
-  await rm(home, { recursive: true, force: true });
 });
 
 test("lists both scopes and previews bounded UTF-8", async () => {
@@ -86,4 +82,16 @@ test("backs up a deleted subpath and both cleared scopes", async () => {
   expect(await managePluginStorage(home, pluginId, { kind: "list" })).toMatchObject({
     entries: [],
   });
+});
+
+test("preserves the source when the backup directory is a symlink", async () => {
+  const destination = await createTempDir("plugin-storage-target-");
+  await symlink(destination, path.join(home, "cleanup-backups"), "junction");
+  await expect(
+    managePluginStorage(home, pluginId, {
+      kind: "clear",
+      scope: "settings",
+    }),
+  ).rejects.toThrow("symlink");
+  expect(await readFile(path.join(home, settings, "config.json"), "utf8")).toBe("{}");
 });

@@ -22,7 +22,8 @@ function parts(relative: string): string[] {
         !segment ||
         segment === "." ||
         segment === ".." ||
-        /[\\:\x00]/.test(segment) ||
+        /[\\:]/.test(segment) ||
+        segment.includes("\0") ||
         (process.platform === "win32" && /[. ]$/.test(segment)),
     )
   ) {
@@ -69,6 +70,164 @@ async function beneath<T>(
   return inDirectory(target, (directory) => beneath(directory, rest, work));
 }
 
+type Listing = Extract<PluginStorageResult, { kind: "list" }>;
+
+interface Scan {
+  entries: Listing["entries"];
+  totalBytes: number;
+  scanned: number;
+  truncated: boolean;
+}
+
+async function scanDirectory(
+  directory: string,
+  scope: Scope,
+  prefix: string,
+  depth: number,
+  scan: Scan,
+): Promise<void> {
+  await inDirectory(directory, async (base) => {
+    const children = await opendir(base);
+    for await (const child of children) {
+      if (++scan.scanned > maxEntries) {
+        scan.truncated = true;
+        break;
+      }
+      if (child.isSymbolicLink()) continue;
+      const target = path.join(base, child.name);
+      const relative = prefix + child.name;
+      let stat;
+      try {
+        parts(relative);
+        stat = await lstat(target);
+      } catch (error) {
+        if (missing(error)) continue;
+        if (error instanceof Error && error.message === "Invalid plugin storage path") continue;
+        throw error;
+      }
+      if (!stat.isDirectory() && !stat.isFile()) continue;
+      const size = stat.isFile() ? Math.min(stat.size, Number.MAX_SAFE_INTEGER) : 0;
+      scan.entries.push({
+        scope,
+        path: relative,
+        size,
+        modifiedAt: stat.mtime.toISOString(),
+        directory: stat.isDirectory(),
+      });
+      scan.totalBytes = Math.min(scan.totalBytes + size, Number.MAX_SAFE_INTEGER);
+      if (stat.isDirectory()) {
+        if (depth < maxDepth) await scanDirectory(target, scope, relative + "/", depth + 1, scan);
+        else scan.truncated = true;
+      }
+    }
+  });
+}
+
+async function listStorage(home: string, base: string, pluginId: string): Promise<Listing> {
+  const roots = {
+    settings: path.join(home, "plugin-settings", pluginId),
+    data: path.join(home, "plugin-data", pluginId),
+  };
+  const scan: Scan = { entries: [], totalBytes: 0, scanned: 0, truncated: false };
+  for (const scope of scopes) {
+    try {
+      await beneath(base, [`plugin-${scope}`, pluginId], (root) =>
+        scanDirectory(root, scope, "", 1, scan),
+      );
+    } catch (error) {
+      if (!missing(error)) throw error;
+    }
+  }
+  const { entries, totalBytes, truncated } = scan;
+  entries.sort((a, b) => a.scope.localeCompare(b.scope) || a.path.localeCompare(b.path));
+  return { kind: "list", roots, entries, totalBytes, truncated };
+}
+
+async function readPreview(target: string): Promise<PluginStorageResult> {
+  const stat = await metadata(target);
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error("Expected a regular plugin file");
+  const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = await file.stat();
+    if (!opened.isFile() || opened.nlink !== 1) throw new Error("Expected a regular plugin file");
+    const buffer = Buffer.alloc(maxPreviewBytes + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    const truncated = length > maxPreviewBytes;
+    const bytes = buffer.subarray(0, Math.min(length, maxPreviewBytes));
+    if (bytes.includes(0)) return { kind: "preview", binary: true, truncated };
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: truncated });
+      return { kind: "preview", text, binary: false, truncated };
+    } catch {
+      return { kind: "preview", binary: true, truncated };
+    }
+  } finally {
+    await file.close();
+  }
+}
+
+async function moveToBackup(
+  base: string,
+  destination: string,
+  pluginId: string,
+  scope: Scope,
+  relative: string[],
+): Promise<void> {
+  await beneath(base, [`plugin-${scope}`, pluginId, ...relative], async (target) => {
+    const stat = await metadata(target);
+    if (!stat.isDirectory() && (!stat.isFile() || !relative.length)) {
+      throw new Error("Unsupported plugin storage entry");
+    }
+    const saved = path.join(destination, scope, ...relative);
+    if (relative.length) await mkdir(path.dirname(saved), { recursive: true, mode: 0o700 });
+    // Rename removes and backs up the entry in one operation, or leaves the source in place.
+    await rename(target, saved);
+  });
+}
+
+async function backUpStorage(
+  home: string,
+  base: string,
+  pluginId: string,
+  operation: Extract<PluginStorageOperation, { kind: "delete" | "clear" }>,
+  relative: string[],
+): Promise<PluginStorageResult> {
+  const selected = operation.scope === "all" ? scopes : [operation.scope];
+  const backupRoot = path.join(base, "cleanup-backups");
+  try {
+    await mkdir(backupRoot, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") throw error;
+  }
+  return inDirectory(backupRoot, async (backupBase) => {
+    const backup = await mkdtemp(
+      path.join(backupBase, `plugin-storage-${pluginId}-${Date.now()}-`),
+    );
+    const backupPath = path.join(home, "cleanup-backups", path.basename(backup));
+    try {
+      await inDirectory(backup, async (destination) => {
+        for (const scope of selected) {
+          try {
+            await moveToBackup(base, destination, pluginId, scope, relative);
+          } catch (error) {
+            if (operation.kind !== "clear" || !missing(error)) throw error;
+          }
+        }
+      });
+    } catch (error) {
+      throw new Error(`Storage change failed (backup: ${backupPath}): ${String(error)}`, {
+        cause: error,
+      });
+    }
+    return { kind: "changed", backupPath };
+  });
+}
+
 export async function managePluginStorage(
   home: string,
   pluginId: string,
@@ -77,140 +236,17 @@ export async function managePluginStorage(
   if (!/^[a-z][a-z0-9-]*$/.test(pluginId) || pluginId.length > 128) {
     throw new Error("Invalid plugin ID");
   }
-
   const relative = "path" in operation ? parts(operation.path) : [];
   const canonicalHome = await realpath(home);
-  const roots = {
-    settings: path.join(canonicalHome, "plugin-settings", pluginId),
-    data: path.join(canonicalHome, "plugin-data", pluginId),
-  };
-
-  return inDirectory(canonicalHome, async (base): Promise<PluginStorageResult> => {
-    if (operation.kind === "list") {
-      const entries: Extract<PluginStorageResult, { kind: "list" }>["entries"] = [];
-      let totalBytes = 0;
-      let truncated = false;
-      let scanned = 0;
-      async function scan(directory: string, scope: Scope, prefix: string, depth: number) {
-        await inDirectory(directory, async (directoryBase) => {
-          const children = await opendir(directoryBase);
-          for await (const child of children) {
-            if (++scanned > maxEntries) {
-              truncated = true;
-              break;
-            }
-            if (child.isSymbolicLink()) continue;
-            const target = path.join(directoryBase, child.name);
-            const relativePath = prefix + child.name;
-            let stat;
-            try {
-              parts(relativePath);
-              stat = await lstat(target);
-            } catch (error) {
-              if (missing(error)) continue;
-              if (error instanceof Error && error.message === "Invalid plugin storage path")
-                continue;
-              throw error;
-            }
-            if (!stat.isDirectory() && !stat.isFile()) continue;
-            const size = stat.isFile() ? stat.size : 0;
-            entries.push({
-              scope,
-              path: relativePath,
-              size,
-              modifiedAt: stat.mtime.toISOString(),
-              directory: stat.isDirectory(),
-            });
-            totalBytes += size;
-            if (stat.isDirectory()) {
-              if (depth < maxDepth) await scan(target, scope, relativePath + "/", depth + 1);
-              else truncated = true;
-            }
-          }
-        });
-      }
-      for (const scope of scopes) {
-        try {
-          await beneath(base, [`plugin-${scope}`, pluginId], (root) => scan(root, scope, "", 1));
-        } catch (error) {
-          if (!missing(error)) throw error;
-        }
-      }
-      entries.sort((a, b) => a.scope.localeCompare(b.scope) || a.path.localeCompare(b.path));
-      return { kind: "list", roots, entries, totalBytes, truncated };
+  return inDirectory(canonicalHome, (base) => {
+    switch (operation.kind) {
+      case "list":
+        return listStorage(canonicalHome, base, pluginId);
+      case "preview":
+        return beneath(base, [`plugin-${operation.scope}`, pluginId, ...relative], readPreview);
+      case "delete":
+      case "clear":
+        return backUpStorage(canonicalHome, base, pluginId, operation, relative);
     }
-
-    if (operation.kind === "preview") {
-      return beneath(base, [`plugin-${operation.scope}`, pluginId, ...relative], async (target) => {
-        const stat = await metadata(target);
-        if (!stat.isFile() || stat.nlink !== 1) throw new Error("Expected a regular plugin file");
-        const file = await open(
-          target,
-          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-        );
-        try {
-          const opened = await file.stat();
-          if (!opened.isFile() || opened.nlink !== 1)
-            throw new Error("Expected a regular plugin file");
-          const buffer = Buffer.alloc(maxPreviewBytes + 1);
-          let length = 0;
-          while (length < buffer.length) {
-            const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
-            if (!bytesRead) break;
-            length += bytesRead;
-          }
-          const truncated = length > maxPreviewBytes;
-          const bytes = buffer.subarray(0, Math.min(length, maxPreviewBytes));
-          if (bytes.includes(0)) return { kind: "preview", binary: true, truncated };
-          try {
-            const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes, {
-              stream: truncated,
-            });
-            return { kind: "preview", text, binary: false, truncated };
-          } catch {
-            return { kind: "preview", binary: true, truncated };
-          }
-        } finally {
-          await file.close();
-        }
-      });
-    }
-
-    const selected = operation.scope === "all" ? scopes : [operation.scope];
-    const backupRoot = path.join(base, "cleanup-backups");
-    await mkdir(backupRoot, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
-    });
-    return inDirectory(backupRoot, async (backupBase) => {
-      // Rename is the deletion and backup in one atomic operation. A failed rename leaves the source.
-      const backup = await mkdtemp(
-        path.join(backupBase, `plugin-storage-${pluginId}-${Date.now()}-`),
-      );
-      const backupPath = path.join(canonicalHome, "cleanup-backups", path.basename(backup));
-      try {
-        await inDirectory(backup, async (destination) => {
-          for (const scope of selected) {
-            try {
-              await beneath(base, [`plugin-${scope}`, pluginId, ...relative], async (target) => {
-                const stat = await metadata(target);
-                if (!stat.isFile() && !stat.isDirectory())
-                  throw new Error("Unsupported storage entry");
-                if (!relative.length && !stat.isDirectory())
-                  throw new Error("Expected a plugin directory");
-                const saved = path.join(destination, scope, ...relative);
-                if (relative.length)
-                  await mkdir(path.dirname(saved), { recursive: true, mode: 0o700 });
-                await rename(target, saved);
-              });
-            } catch (error) {
-              if (operation.kind !== "clear" || !missing(error)) throw error;
-            }
-          }
-        });
-      } catch (error) {
-        throw new Error(`Storage change failed (backup: ${backupPath}): ${String(error)}`);
-      }
-      return { kind: "changed", backupPath };
-    });
   });
 }
