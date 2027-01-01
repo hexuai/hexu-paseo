@@ -2809,6 +2809,30 @@ export const AgentQueueSyncRequestMessageSchema = AgentQueueSyncSchemas.request;
 export const AgentQueueSyncResponseMessageSchema = AgentQueueSyncSchemas.response;
 export const AgentQueueUpdateMessageSchema = AgentQueueSyncSchemas.update;
 
+const QueueRequestFields = {
+  agentId: z.string(),
+  requestId: z.string(),
+};
+
+export const QueueListRequestMessageSchema = z.object({
+  type: z.literal("queue.list.request"),
+  ...QueueRequestFields,
+});
+
+export const QueueEditRequestMessageSchema = z.object({
+  type: z.literal("queue.edit.request"),
+  ...QueueRequestFields,
+  messageId: z.string(),
+  text: z.string().optional(),
+  beforeId: z.string().nullable().optional(),
+});
+
+export const QueueDeleteRequestMessageSchema = z.object({
+  type: z.literal("queue.delete.request"),
+  ...QueueRequestFields,
+  messageId: z.string(),
+});
+
 export const AgentQueueWithdrawRequestMessageSchema = z.object({
   type: z.literal("agent.queue.withdraw.request"),
   agentId: z.string(),
@@ -4782,6 +4806,9 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ArchivedWorkspaceHeadSyncRequestMessageSchema,
   ArchivedAgentHeadSyncRequestMessageSchema,
   LiveHeartbeatSyncRequestMessageSchema,
+  QueueListRequestMessageSchema,
+  QueueEditRequestMessageSchema,
+  QueueDeleteRequestMessageSchema,
   AgentQueueWithdrawRequestMessageSchema,
   AgentQueuePromoteRequestMessageSchema,
   ProviderSubagentTimelineRequestMessageSchema,
@@ -5408,6 +5435,7 @@ export const ServerInfoStatusPayloadSchema = z
         nonAgentMessageQueue: z.boolean().optional(),
         // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
         agentMessageQueue: z.boolean().optional(),
+        steerQueueCrud: z.boolean().optional(),
         // COMPAT(agentTurnIdentity): accept peers that observed pre-release v0.2.6 through 2027-01-31.
         agentTurnIdentity: z.boolean().optional(),
         // COMPAT(projectlessWorkspaces): added in v0.22.0, remove gate after 2027-06-10.
@@ -6651,6 +6679,37 @@ export const AgentBackgroundWorkUpdateMessageSchema = z.object({
 
 export const AgentQueueMissReasonSchema = z.enum(["not_found", "already_dispatching"]);
 export type AgentQueueMissReason = z.infer<typeof AgentQueueMissReasonSchema>;
+
+const QueueResponseFields = {
+  ...QueueRequestFields,
+  error: z.string().nullable(),
+};
+
+export const QueueListResponseMessageSchema = z.object({
+  type: z.literal("queue.list.response"),
+  payload: z.object({
+    ...QueueResponseFields,
+    held: z.boolean(),
+    items: z.array(
+      QueuedAgentMessagePayloadSchema.pick({
+        id: true,
+        text: true,
+        state: true,
+        held: true,
+      }).extend({ editable: z.boolean() }),
+    ),
+  }),
+});
+
+export const QueueEditResponseMessageSchema = z.object({
+  type: z.literal("queue.edit.response"),
+  payload: z.object(QueueResponseFields),
+});
+
+export const QueueDeleteResponseMessageSchema = z.object({
+  type: z.literal("queue.delete.response"),
+  payload: z.object(QueueResponseFields),
+});
 
 export const AgentQueueWithdrawResponseMessageSchema = z.object({
   type: z.literal("agent.queue.withdraw.response"),
@@ -9801,6 +9860,9 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   AgentBackgroundWorkStopResponseMessageSchema,
   AgentBackgroundWorkUpdateMessageSchema,
   AgentQueueSyncResponseMessageSchema,
+  QueueListResponseMessageSchema,
+  QueueEditResponseMessageSchema,
+  QueueDeleteResponseMessageSchema,
   AgentQueueWithdrawResponseMessageSchema,
   AgentQueuePromoteResponseMessageSchema,
   AgentQueueUpdateMessageSchema,
