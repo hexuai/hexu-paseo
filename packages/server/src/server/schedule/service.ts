@@ -987,54 +987,56 @@ export class ScheduleService {
         archiveOnFinish: schedule.target.config.archiveOnFinish,
       });
 
-    void this.trackDispatch((async () => {
-      try {
-        const waitResult = await this.agentManager.waitForAgentEvent(agentId, {
-          waitForActive: true,
-        });
-        if (waitResult.permission) {
-          throw new Error(`Scheduled agent ${agentId} is waiting for permission`);
-        }
-        if (waitResult.status === "error") {
-          throw new Error(waitResult.lastMessage ?? `Scheduled agent ${agentId} failed`);
-        }
-        await this.finishRun({
-          scheduleId: schedule.id,
-          runId: run.id,
-          status: "succeeded",
-          agentId,
-          output: buildRunOutput({
-            output: waitResult.lastMessage ?? null,
-            timelineText: "",
-            finalText: "",
-          }),
-          error: null,
-          targetGone: false,
-          manual: false,
-        });
-      } catch (error) {
-        await this.finishRun({
-          scheduleId: schedule.id,
-          runId: run.id,
-          status: "failed",
-          agentId,
-          output: null,
-          error: error instanceof Error ? error.message : String(error),
-          targetGone: false,
-          manual: false,
-        });
-      } finally {
-        if (shouldArchiveWorkspace && run.workspaceId) {
-          await this.setRunCleanupPending(schedule.id, run.id, true).catch(() => undefined);
-          await this.archivePendingRunWorkspace(schedule.id, {
-            workspaceId: run.workspaceId,
-            agentId,
-            runId: run.id,
+    void this.trackDispatch(
+      (async () => {
+        try {
+          const waitResult = await this.agentManager.waitForAgentEvent(agentId, {
+            waitForActive: true,
           });
+          if (waitResult.permission) {
+            throw new Error(`Scheduled agent ${agentId} is waiting for permission`);
+          }
+          if (waitResult.status === "error") {
+            throw new Error(waitResult.lastMessage ?? `Scheduled agent ${agentId} failed`);
+          }
+          await this.finishRun({
+            scheduleId: schedule.id,
+            runId: run.id,
+            status: "succeeded",
+            agentId,
+            output: buildRunOutput({
+              output: waitResult.lastMessage ?? null,
+              timelineText: "",
+              finalText: "",
+            }),
+            error: null,
+            targetGone: false,
+            manual: false,
+          });
+        } catch (error) {
+          await this.finishRun({
+            scheduleId: schedule.id,
+            runId: run.id,
+            status: "failed",
+            agentId,
+            output: null,
+            error: error instanceof Error ? error.message : String(error),
+            targetGone: false,
+            manual: false,
+          });
+        } finally {
+          if (shouldArchiveWorkspace && run.workspaceId) {
+            await this.setRunCleanupPending(schedule.id, run.id, true).catch(() => undefined);
+            await this.archivePendingRunWorkspace(schedule.id, {
+              workspaceId: run.workspaceId,
+              agentId,
+              runId: run.id,
+            });
+          }
+          this.runningScheduleIds.delete(schedule.id);
         }
-        this.runningScheduleIds.delete(schedule.id);
-      }
-    })()).catch((error) => {
+      })(),
+    ).catch((error) => {
       this.logger.error({ err: error }, "Failed to finalize surviving schedule run");
     });
   }

@@ -1399,6 +1399,7 @@ async function assemblePaseoDaemon({
     predecessorCasVersion?: number;
   }> | null = null;
   let activateLiveFn: (() => Promise<void>) | null = null;
+  let coldLiveStartup: Promise<void> | undefined;
   let resolveWsServerReady!: () => void;
   const wsServerReady = new Promise<void>((resolve) => {
     resolveWsServerReady = resolve;
@@ -1454,7 +1455,10 @@ async function assemblePaseoDaemon({
     if (rawPredCas !== undefined && rawPredCas !== null && rawPredCas !== "") {
       const parsed = typeof rawPredCas === "number" ? rawPredCas : Number(rawPredCas);
       if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        return { ok: false, error: "Invalid predecessorCasVersion: expected a non-negative integer" };
+        return {
+          ok: false,
+          error: "Invalid predecessorCasVersion: expected a non-negative integer",
+        };
       }
       predecessorCasVersion = parsed;
     }
@@ -1464,7 +1468,8 @@ async function assemblePaseoDaemon({
 
   const getWarmStatus = () => {
     const plugins = pluginRuntime.getWarmReadiness();
-    const ready = !stopping && activateLiveFn !== null && ((warmStandby && !warmActivated) || plugins.ready);
+    const ready =
+      !stopping && activateLiveFn !== null && ((warmStandby && !warmActivated) || plugins.ready);
     return {
       ready,
       standby: !warmActivated,
@@ -1490,10 +1495,13 @@ async function assemblePaseoDaemon({
         new Promise<void>((resolve) => {
           const onAbort = () => resolve();
           signal?.addEventListener("abort", onAbort, { once: true });
-          timer = setTimeout(() => {
-            signal?.removeEventListener("abort", onAbort);
-            resolve();
-          }, Math.max(0, deadlineMs - Date.now()));
+          timer = setTimeout(
+            () => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve();
+            },
+            Math.max(0, deadlineMs - Date.now()),
+          );
           timer.unref?.();
         }),
       ]);
@@ -1556,28 +1564,31 @@ async function assemblePaseoDaemon({
       : {}),
   });
 
-  async function activateLive() {
-    if (!activateLiveFn || stopping || warmQuiescePromise) {
-      throw new Error("Warm-standby daemon is unavailable for activation");
-    }
-    await activateLiveFn();
+  type HandoverTuple = {
+    handoverEpoch: number;
+    candidateId: string;
+    predecessorCasVersion: number;
+  };
+
+  async function activateLive(startLiveServices: () => Promise<void>) {
+    await startLiveServices();
     await config.onWarmActivated?.();
     warmActivated = true;
     return activationResponse();
   }
 
-  const activate = async (options?: {
-    handoverEpoch?: number;
-    candidateId?: string;
-    predecessorCasVersion?: number;
-  }) => {
-    if (!warmStandby) return activationResponse();
-
+  const requireCommittedOwnership = async (
+    options?: Partial<HandoverTuple>,
+  ): Promise<HandoverTuple> => {
     const { handoverEpoch, candidateId, predecessorCasVersion } = options ?? {};
     if (
-      handoverEpoch === undefined || !Number.isSafeInteger(handoverEpoch) || handoverEpoch <= 0 ||
-      !candidateId || !/^[a-zA-Z0-9._-]{1,128}$/.test(candidateId) ||
-      predecessorCasVersion === undefined || !Number.isSafeInteger(predecessorCasVersion + 1) ||
+      handoverEpoch === undefined ||
+      !Number.isSafeInteger(handoverEpoch) ||
+      handoverEpoch <= 0 ||
+      !candidateId ||
+      !/^[a-zA-Z0-9._-]{1,128}$/.test(candidateId) ||
+      predecessorCasVersion === undefined ||
+      !Number.isSafeInteger(predecessorCasVersion + 1) ||
       predecessorCasVersion < 0
     ) {
       throw Object.assign(new Error("Activation requires a complete handover ownership tuple"), {
@@ -1587,7 +1598,9 @@ async function assemblePaseoDaemon({
 
     let receipt: Record<string, unknown> | null;
     try {
-      receipt = JSON.parse(await readFile(path.join(config.paseoHome, "handover-commit.json"), "utf8"));
+      receipt = JSON.parse(
+        await readFile(path.join(config.paseoHome, "handover-commit.json"), "utf8"),
+      );
     } catch (cause) {
       throw Object.assign(new Error("Cannot read durable handover ownership receipt", { cause }), {
         statusCode: 409,
@@ -1598,24 +1611,37 @@ async function assemblePaseoDaemon({
       receipt.handoverEpoch !== handoverEpoch ||
       receipt.candidateId !== candidateId ||
       receipt.predecessorCasVersion !== predecessorCasVersion ||
-      receipt.casVersion !== predecessorCasVersion + 1 ||
-      (activeCandidateId !== null &&
-        (activeCandidateId !== candidateId ||
-          activeHandoverEpoch !== handoverEpoch ||
-          activePredecessorCas !== predecessorCasVersion))
+      receipt.casVersion !== predecessorCasVersion + 1
     ) {
       throw Object.assign(new Error("Durable committed owner does not match activation tuple"), {
         statusCode: 409,
       });
     }
+    return { handoverEpoch, candidateId, predecessorCasVersion };
+  };
 
+  const activate = async (options?: Partial<HandoverTuple>) => {
+    if (!warmStandby) return activationResponse();
+
+    const { handoverEpoch, candidateId, predecessorCasVersion } =
+      await requireCommittedOwnership(options);
+    if (
+      activeCandidateId !== null &&
+      (activeCandidateId !== candidateId ||
+        activeHandoverEpoch !== handoverEpoch ||
+        activePredecessorCas !== predecessorCasVersion)
+    ) {
+      throw Object.assign(new Error("Activation tuple conflicts with the running owner"), {
+        statusCode: 409,
+      });
+    }
     if (!activateLiveFn || stopping || warmQuiescePromise) {
       throw new Error("Warm-standby daemon is unavailable for activation");
     }
     activeHandoverEpoch = handoverEpoch;
     activeCandidateId = candidateId;
     activePredecessorCas = predecessorCasVersion;
-    warmActivationPromise ??= activateLive();
+    warmActivationPromise ??= activateLive(activateLiveFn);
     return await warmActivationPromise;
   };
 
@@ -3455,7 +3481,10 @@ async function assemblePaseoDaemon({
             }
             pluginRuntime.bindPaseoSessionHost(wsServer);
             const startPlugins = async () => {
-              const [result] = await Promise.allSettled([pluginRuntime.start(), terminalWorkerReady]);
+              const [result] = await Promise.allSettled([
+                pluginRuntime.start(),
+                terminalWorkerReady,
+              ]);
               if (result.status === "rejected") throw result.reason;
             };
             if (!warmStandby) await startPlugins();
@@ -3553,12 +3582,18 @@ async function assemblePaseoDaemon({
             activateLiveFn = startLiveServices;
             resolveWsServerReady();
             if (!warmStandby) {
-              await startLiveServices();
+              coldLiveStartup = startLiveServices();
+              await coldLiveStartup;
             } else {
-              logger.info({ elapsed: elapsed() }, "Warm-standby daemon initialized; awaiting handover activation");
+              logger.info(
+                { elapsed: elapsed() },
+                "Warm-standby daemon initialized; awaiting handover activation",
+              );
               if (warmReadyEndpoint && handoverToken) {
                 void waitForWarmStatus(600_000)
-                  .then((status) => notifyWarmReadyEndpoint(warmReadyEndpoint, handoverToken, status))
+                  .then((status) =>
+                    notifyWarmReadyEndpoint(warmReadyEndpoint, handoverToken, status),
+                  )
                   .catch((err) => {
                     logger.debug({ err }, "Warm-standby readiness notification failed");
                   });
@@ -3682,17 +3717,24 @@ async function assemblePaseoDaemon({
           : {}),
       };
     }
+    if (!warmActivated || !activateLiveFn) {
+      throw new Error("Daemon has not started its live services");
+    }
     warmQuiescePromise ??= (async () => {
-      config.onWarmQuiesced?.();
+      await coldLiveStartup;
       restartRecovery.close();
       scriptHealthMonitor.stop();
       const barriers = [
         ["configuration watcher", () => daemonConfigStore.stopWatching()],
         ["workspace reconciliation", stopWorkspaceReconciliation],
-        ["client sessions", () => wsServer?.broadcastHandoverAndPrepareShutdown({
-          retryAfterMs: 0,
-          reason: "warm_handover",
-        })],
+        [
+          "client sessions",
+          () =>
+            wsServer?.broadcastHandoverAndPrepareShutdown({
+              retryAfterMs: 0,
+              reason: "warm_handover",
+            }),
+        ],
         ["MCP", () => mcpServer.stop()],
         ["hub relationships", () => hubRelationships.stop()],
         ["change request watches", () => changeRequestWatches.close()],
@@ -3702,16 +3744,17 @@ async function assemblePaseoDaemon({
         ["internal agent listener", () => loopbackAgentEndpoint?.stop()],
         ["LAN discovery", () => lanServices?.discovery.stop()],
         ["LAN pairing", () => lanServices?.pairing.stop()],
-        ["schedules", async () => {
-          await scheduledStartup;
-          await scheduleService.stop({ drain: true });
-        }],
+        [
+          "schedules",
+          async () => {
+            await scheduledStartup;
+            await scheduleService.stop({ drain: true });
+          },
+        ],
       ] as const;
       const outcomes = await Promise.allSettled(barriers.map(async ([, stop]) => stop()));
       const failures = outcomes.flatMap((outcome, index) =>
-        outcome.status === "rejected"
-          ? [`${barriers[index]![0]}: ${String(outcome.reason)}`]
-          : [],
+        outcome.status === "rejected" ? [`${barriers[index]![0]}: ${String(outcome.reason)}`] : [],
       );
       if (failures.length > 0) throw new Error(failures.join("; "));
       lanServices = null;
@@ -3744,6 +3787,7 @@ async function assemblePaseoDaemon({
       if (requestedPredCas !== undefined) {
         quiescedPredecessorCas = requestedPredCas;
       }
+      config.onWarmQuiesced?.();
       warmQuiesced = true;
       return {
         quiesced: true,

@@ -580,8 +580,7 @@ export class WasmLoopbackHttpController {
     }
 
     const listenPort = this.activePort ?? this.activeConfig.port;
-    const rawHostHeader =
-      typeof req.headers.host === "string" ? req.headers.host : undefined;
+    const rawHostHeader = typeof req.headers.host === "string" ? req.headers.host : undefined;
     if (!isAllowedLoopbackHostHeader(rawHostHeader, listenPort)) {
       res.writeHead(403, { "content-type": "application/json" });
       res.end('{"error":"Invalid Host header"}');
@@ -705,8 +704,10 @@ export class WasmLoopbackHttpController {
         const estimatedInputTokens =
           estimateTokens(turnReq.prompt) + estimateTokens(turnReq.systemPrompt ?? "");
         const remainingOutputTokens =
-          this.grant.maxTokensPerMinute - this.currentWindowTokens(turnNow) -
-          this.reservedTokens - estimatedInputTokens;
+          this.grant.maxTokensPerMinute -
+          this.currentWindowTokens(turnNow) -
+          this.reservedTokens -
+          estimatedInputTokens;
         const requestedMax = turnReq.params?.max_tokens;
         const maxOutputTokens = Math.min(
           remainingOutputTokens,
@@ -777,9 +778,15 @@ export class WasmLoopbackHttpController {
                 outputBytes += Buffer.byteLength(turnEvent.text, "utf8");
               } else if (turnEvent.event === "complete") {
                 const { totalTokens, promptTokens, completionTokens } = turnEvent.usage ?? {};
-                reportedTotal = totalTokens ??
-                  (completionTokens === undefined ? undefined : (promptTokens ?? estimatedInputTokens) + completionTokens);
-                outputBytes = Math.max(outputBytes, Buffer.byteLength(turnEvent.text ?? "", "utf8"));
+                reportedTotal =
+                  totalTokens ??
+                  (completionTokens === undefined
+                    ? undefined
+                    : (promptTokens ?? estimatedInputTokens) + completionTokens);
+                outputBytes = Math.max(
+                  outputBytes,
+                  Buffer.byteLength(turnEvent.text ?? "", "utf8"),
+                );
               }
               if (
                 Math.ceil(outputBytes / 4) > maxOutputTokens ||

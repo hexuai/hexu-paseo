@@ -1,5 +1,5 @@
 import http from "node:http";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { createTempDir } from "../../test-utils/temp-dir.js";
@@ -673,18 +673,28 @@ test("warm standby starts its loopback plugin only after exact committed ownersh
   const pluginPort = await pickFreePort();
   const id = "standby-loopback";
   await writeFile(path.join(plugin, "guest.wasm"), buildLoopbackProbeWasm(pluginPort));
-  await writeFile(path.join(plugin, "paseo-plugin.json"), JSON.stringify({
-    id, requirements: { paseo: ">=0.8.0" }, permissions: ["loopback_http"], wasm: { abi: 1, server: "guest.wasm" },
-  }));
+  await writeFile(
+    path.join(plugin, "paseo-plugin.json"),
+    JSON.stringify({
+      id,
+      requirements: { paseo: ">=0.8.0" },
+      permissions: ["loopback_http"],
+      wasm: { abi: 1, server: "guest.wasm" },
+    }),
+  );
   const load = vi.spyOn(WasmServerHost, "load");
-  onTestFinished(() => { load.mockRestore(); });
+  onTestFinished(() => {
+    load.mockRestore();
+  });
   const { daemon, paseoHome, close, port } = await createTestPaseoDaemon({
     warmStandby: true,
     handoverToken: "test-handover",
     pluginsEnabled: true,
     plugins: {
       [id]: {
-        source: "directory", path: plugin, required: true,
+        source: "directory",
+        path: plugin,
+        required: true,
         capabilities: { loopbackHttp: { enabled: true, requireAuth: false } },
       },
     },
@@ -693,11 +703,12 @@ test("warm standby starts its loopback plugin only after exact committed ownersh
   expect(daemon.getWarmStatus()).toMatchObject({ standby: true, ready: true });
   const receiptPath = path.join(paseoHome, "handover-commit.json");
   const tuple = { handoverEpoch: 2, candidateId: "winner", predecessorCasVersion: 1 };
-  const activate = () => fetch(`http://127.0.0.1:${port}/api/internal/warm-activate`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-hexu-handover-token": "test-handover" },
-    body: JSON.stringify(tuple),
-  });
+  const activate = () =>
+    fetch(`http://127.0.0.1:${port}/api/internal/warm-activate`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-hexu-handover-token": "test-handover" },
+      body: JSON.stringify(tuple),
+    });
   const receipt = { ...tuple, status: "committed", casVersion: 2 };
   for (const invalid of [
     null,
@@ -718,9 +729,10 @@ test("warm standby starts its loopback plugin only after exact committed ownersh
     expect(await response.json()).toMatchObject({ activated: false });
     expect(load).not.toHaveBeenCalled();
     expect(daemon.getOwnerEndpoint()).toBeUndefined();
-    await expect(httpRequest({ port: pluginPort, method: "GET", path: "/" }))
-      .rejects.toMatchObject({ code: "ECONNREFUSED" });
-    if (invalid === "directory") await rm(receiptPath, { recursive: true });
+    await expect(httpRequest({ port: pluginPort, method: "GET", path: "/" })).rejects.toMatchObject(
+      { code: "ECONNREFUSED" },
+    );
+    if (invalid === "directory") await rmdir(receiptPath);
   }
   await writeFile(receiptPath, JSON.stringify(receipt));
   const response = await activate();
@@ -738,8 +750,9 @@ test("warm standby starts its loopback plugin only after exact committed ownersh
   const result = await quiesced.json();
   expect(quiesced.status, JSON.stringify(result)).toBe(200);
   expect(result).toMatchObject({ ...nextTuple, quiesced: true });
-  await expect(httpRequest({ port: pluginPort, method: "GET", path: "/" }))
-    .rejects.toMatchObject({ code: "ECONNREFUSED" });
+  await expect(httpRequest({ port: pluginPort, method: "GET", path: "/" })).rejects.toMatchObject({
+    code: "ECONNREFUSED",
+  });
 });
 
 test("reserves the request slot while reading the body and reserves output while a turn runs", async () => {
@@ -757,16 +770,26 @@ test("reserves the request slot while reading the body and reserves output while
         return {
           chunks: [],
           action: {
-            kind: "provider_turn", provider: "alpha", prompt: "hi", stream: true,
+            kind: "provider_turn",
+            provider: "alpha",
+            prompt: "hi",
+            stream: true,
             params: { max_tokens: 100 },
           },
         };
       }
       const event = input as { status?: number; code?: string };
-      return { head: { status: event.status ?? 200, headers: {} }, chunks: [event.code ?? ""], action: { kind: "done" } };
+      return {
+        head: { status: event.status ?? 200, headers: {} },
+        chunks: [event.code ?? ""],
+        action: { kind: "done" },
+      };
     },
     {
-      resolveBearerToken: () => { auth.enter(); return "test-token"; },
+      resolveBearerToken: () => {
+        auth.enter();
+        return "test-token";
+      },
       runProviderTurn: async (req, onEvent) => {
         caps.push(req.params?.max_tokens);
         if (caps.length === 1) {
@@ -778,13 +801,18 @@ test("reserves the request slot while reading the body and reserves output while
     },
     () => {},
   );
-  onTestFinished(async () => { releaseProvider.release(); await controller.close(); });
+  onTestFinished(async () => {
+    releaseProvider.release();
+    await controller.close();
+  });
   await controller.reconcile();
   const headers = { authorization: "Bearer test-token" };
   const slow = http.request({ host: "127.0.0.1", port, method: "POST", headers });
   slow.on("error", () => {});
   slow.write("partial");
-  onTestFinished(() => { slow.destroy(); });
+  onTestFinished(() => {
+    slow.destroy();
+  });
   await auth.entered;
   const request = () => httpRequest({ port, method: "POST", path: "/", headers, body: "{}" });
   const first = request();

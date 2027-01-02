@@ -2219,9 +2219,12 @@ export default function contribute(server: { registerProvider(p: ProviderRegistr
 test("failed schedule stop prevents a successful warm quiesce response", async () => {
   const { close, port } = await createTestPaseoDaemon({ handoverToken: "test-handover" });
   onTestFinished(close);
-  const stop = vi.spyOn(ScheduleService.prototype, "stop")
+  const stop = vi
+    .spyOn(ScheduleService.prototype, "stop")
     .mockRejectedValueOnce(new Error("schedule stop failed"));
-  onTestFinished(() => { stop.mockRestore(); });
+  onTestFinished(() => {
+    stop.mockRestore();
+  });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const response = await fetch(`http://127.0.0.1:${port}/api/internal/warm-quiesce`, {
       method: "POST",

@@ -104,7 +104,9 @@ export function createRelayRuntime(options: RelayRuntimeOptions): RelayRuntime {
     const stopped = transport
       .stop()
       .catch((error) => {
-        retirementFailure ??= new Error("Failed to stop retiring relay transport", { cause: error });
+        retirementFailure ??= new Error("Failed to stop retiring relay transport", {
+          cause: error,
+        });
         options.logger.warn({ err: error }, "Failed to stop relay transport");
       })
       .finally(() => retiring.delete(stopped));

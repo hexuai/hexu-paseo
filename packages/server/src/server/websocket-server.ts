@@ -31,6 +31,7 @@ import {
   type Tp3UnixSocketAdapter,
 } from "@getpaseo/protocol/turbopaseo-node";
 import { chmodSync, existsSync, lstatSync, renameSync, unlinkSync } from "node:fs";
+import { lstat, rm } from "node:fs/promises";
 import type { Server as NetServer } from "node:net";
 import { dirname } from "node:path";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
@@ -2206,36 +2207,34 @@ export class VoiceAssistantWebSocketServer {
     this.tp3UnixSocketIdentity = null;
     if (srv) {
       try {
-        if (options?.strict) {
-          await new Promise<void>((resolve, reject) =>
-            srv.close((error) => error ? reject(error) : resolve()),
-          );
-        } else {
-          srv.close();
-        }
+        await new Promise<void>((resolve, reject) => {
+          srv.close((error) => {
+            if (error) {
+              reject(error);
+              return;
+            }
+            resolve();
+          });
+        });
       } catch (error) {
         errors.push(error);
       }
     }
     if (socketPath) {
       try {
-        if (existsSync(socketPath)) {
-          const st = lstatSync(socketPath);
-          const sameSocket =
-            socketIdentity === null ||
-            (st.dev === socketIdentity.dev && st.ino === socketIdentity.ino);
-          if (st.isSocket() && sameSocket) {
-            unlinkSync(socketPath);
-          }
-        }
+        const stat = await lstat(socketPath);
+        const sameSocket =
+          socketIdentity === null ||
+          (stat.dev === socketIdentity.dev && stat.ino === socketIdentity.ino);
+        if (stat.isSocket() && sameSocket) await rm(socketPath, { force: true });
       } catch (error) {
-        errors.push(error);
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") errors.push(error);
       }
     }
     for (const shmPath of this.activeTp3ShmPaths) {
       try {
-        if (existsSync(shmPath)) unlinkSync(shmPath);
-        if (existsSync(`${shmPath}.bell`)) unlinkSync(`${shmPath}.bell`);
+        await rm(shmPath, { force: true });
+        await rm(`${shmPath}.bell`, { force: true });
       } catch (error) {
         errors.push(error);
       }
