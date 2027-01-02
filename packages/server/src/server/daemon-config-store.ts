@@ -1,3 +1,5 @@
+import { watchFile, unwatchFile, type Stats } from "node:fs";
+import { getDaemonConfigPath } from "./daemon-config-layout.js";
 import type { createDaemonListeners } from "./listeners.js";
 import {
   loadPersistedConfig,
@@ -85,6 +87,7 @@ const SPEECH_PERSISTED_PATHS = ["features.dictation", "features.voiceMode"];
 interface LoggerLike {
   child(bindings: Record<string, unknown>): LoggerLike;
   info(...args: unknown[]): void;
+  warn?(...args: unknown[]): void;
 }
 
 export interface DaemonConfigChangeDetails {
@@ -694,6 +697,9 @@ export class DaemonConfigStore {
   private workspaceSandboxOwner?: DaemonWorkspaceSandboxReloadOwner;
   private listeners?: ReturnType<typeof createDaemonListeners>;
   private lastKnownPersisted: PersistedConfig;
+  private stopConfigWatch?: () => Promise<void>;
+  private readonly watchedAppliedPaths = new Set<string>();
+  private readonly watchedOverrideControlledPaths = new Set<string>();
 
   constructor(
     paseoHome: string,
@@ -928,7 +934,7 @@ export class DaemonConfigStore {
 
   public persistAuthPasswordHash(hash: string | null): Promise<void> {
     return this.enqueue(async () => {
-      const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);
+      const persisted = await this.readPersisted();
       const nextPersisted = applyAuthPasswordHashToPersisted(persisted, hash);
       const knownNext = applyAuthPasswordHashToPersisted(this.lastKnownPersisted, hash);
       await savePersistedConfigAsync(this.paseoHome, nextPersisted, this.logger);
@@ -944,7 +950,7 @@ export class DaemonConfigStore {
     return this.enqueue(async () => {
       const listeners = this.listeners;
       if (!listeners) throw new Error("Tailscale is unavailable");
-      const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);
+      const persisted = await this.readPersisted();
       const change = listeners.prepareTailscaleChange(
         persisted.daemon?.listen,
         enabled,
@@ -963,6 +969,10 @@ export class DaemonConfigStore {
         this.logger,
       );
       await change.apply();
+      this.lastKnownPersisted = {
+        ...this.lastKnownPersisted,
+        daemon: { ...this.lastKnownPersisted.daemon, listen: change.listen },
+      };
       return { confirmationRequired: false, ...listeners.status(localEndpoint) };
     });
   }
@@ -1001,16 +1011,91 @@ export class DaemonConfigStore {
     });
   }
 
-  public reload(): Promise<DaemonConfigReloadResult> {
-    return this.enqueue(() => this.reloadPersisted());
+  private readPersisted(): Promise<PersistedConfig> {
+    return loadPersistedConfigAsync(this.paseoHome, this.logger, { initializeIfMissing: false });
   }
 
-  private async reloadPersisted(): Promise<DaemonConfigReloadResult> {
+  public startWatching(): void {
+    if (this.stopConfigWatch || !this.reloadSource) return;
+    const configPath = getDaemonConfigPath(this.paseoHome);
+    let active = true;
+    let pending: Promise<void> | undefined;
+    let dirty = false;
+
+    const schedule = () => {
+      dirty = true;
+      if (pending) return;
+      pending = this.enqueue(async () => {
+        if (!active) return;
+        dirty = false;
+        try {
+          const candidate = await this.readPersisted();
+          if (active && !isEqualValue(candidate, this.lastKnownPersisted)) {
+            const { appliedPaths, overrideControlledPaths } = await this.reloadPersisted(candidate);
+            for (const path of appliedPaths) this.watchedAppliedPaths.add(path);
+            for (const path of overrideControlledPaths)
+              this.watchedOverrideControlledPaths.add(path);
+          }
+        } catch (error) {
+          this.logger?.warn?.(
+            { err: error },
+            "Daemon config reload failed; keeping the active config",
+          );
+        }
+      }).finally(() => {
+        pending = undefined;
+        if (active && dirty) schedule();
+      });
+    };
+    const onChange = (current: Stats, previous: Stats) => {
+      // Ignore metadata-only changes, including the permission fix made by the reader.
+      if (
+        current.mtimeMs !== previous.mtimeMs ||
+        current.size !== previous.size ||
+        current.ino !== previous.ino ||
+        current.nlink !== previous.nlink
+      ) {
+        schedule();
+      }
+    };
+    // Poll the path so an editor can replace the underlying file with an atomic rename.
+    watchFile(configPath, { interval: 500, persistent: false }, onChange);
+    this.stopConfigWatch = async () => {
+      active = false;
+      unwatchFile(configPath, onChange);
+      await pending;
+    };
+    schedule();
+  }
+
+  public async stopWatching(): Promise<void> {
+    await this.stopConfigWatch?.();
+    this.stopConfigWatch = undefined;
+  }
+
+  public reload(): Promise<DaemonConfigReloadResult> {
+    return this.enqueue(async () => {
+      const result = await this.reloadPersisted();
+      // Config commands write to disk before asking for a reload. Report edits
+      // the watcher already handled so those commands still explain the outcome.
+      const appliedPaths = [
+        ...new Set([...this.watchedAppliedPaths, ...result.appliedPaths]),
+      ].sort();
+      const overrideControlledPaths = [
+        ...new Set([...this.watchedOverrideControlledPaths, ...result.overrideControlledPaths]),
+      ].sort();
+      this.watchedAppliedPaths.clear();
+      this.watchedOverrideControlledPaths.clear();
+      return { ...result, appliedPaths, overrideControlledPaths };
+    });
+  }
+
+  private async reloadPersisted(candidate?: PersistedConfig): Promise<DaemonConfigReloadResult> {
     if (!this.reloadSource) {
       throw new Error("Daemon config reload is unavailable for this daemon instance");
     }
 
-    const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);
+    const persisted = candidate ?? (await this.readPersisted());
     const resolved = this.reloadSource.resolve(persisted);
     // Plugin source changes require the plugin lifecycle operation or a daemon
     // restart. The global switch is independently reloadable.
@@ -1256,7 +1341,7 @@ export class DaemonConfigStore {
     change: (current: DaemonMcpServerConfig) => DaemonMcpServerConfig,
   ): Promise<void> {
     return this.enqueue(async () => {
-      const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);
+      const persisted = await this.readPersisted();
       const config = change(persisted.daemon?.mcpServer ?? {});
       const withMcpServer = (source: PersistedConfig): PersistedConfig => ({
         ...source,
@@ -1268,10 +1353,13 @@ export class DaemonConfigStore {
   }
 
   public readServicePorts(): Promise<NonNullable<PersistedConfig["worktrees"]>["servicePorts"]> {
-    return this.enqueue(
-      async () =>
-        (await loadPersistedConfigAsync(this.paseoHome, this.logger)).worktrees?.servicePorts,
-    );
+    return this.enqueue(async () => {
+      try {
+        return (await this.readPersisted()).worktrees?.servicePorts;
+      } catch {
+        return this.lastKnownPersisted.worktrees?.servicePorts;
+      }
+    });
   }
 
   /** The config.json edit that saves a client's patch. */
@@ -1297,7 +1385,7 @@ export class DaemonConfigStore {
    * throws or returns false. Edits someone made to the file by hand stay pending until a reload.
    */
   private async commit(edit: PersistedConfigEdit, apply: () => boolean): Promise<boolean> {
-    const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);
+    const persisted = await this.readPersisted();
     const nextPersisted = edit(persisted);
     const knownNext = edit(this.lastKnownPersisted);
     await savePersistedConfigAsync(this.paseoHome, nextPersisted, this.logger);
