@@ -113,6 +113,7 @@ interface PluginRuntimePort {
   subscribe(listener: (pluginId: string, error?: string) => void): () => void;
   subscribeUnexpectedExit?(listener: (pluginId: string, reason: string) => void): () => void;
   bindPaseoSessionHost(sessionHost: Parameters<PluginRuntime["bindPaseoSessionHost"]>[0]): void;
+  bindEventBus?(...args: Parameters<PluginRuntime["bindEventBus"]>): void;
 }
 
 /** How a plugin that starts as part of a group publishes. */
@@ -454,6 +455,10 @@ export class PluginService {
 
   bindPaseoSessionHost(sessionHost: Parameters<PluginRuntime["bindPaseoSessionHost"]>[0]): void {
     this.runtime.bindPaseoSessionHost(sessionHost);
+  }
+
+  bindEventBus(...args: Parameters<PluginRuntime["bindEventBus"]>): void {
+    this.runtime.bindEventBus?.(...args);
   }
 
   getProviderRegistrations(): readonly HostedProviderRegistration[] {
