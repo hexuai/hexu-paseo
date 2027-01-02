@@ -5722,8 +5722,19 @@ export class VoiceAssistantWebSocketServer {
       try {
         this.frameSocket(ws).receive(typeof data === "string" ? data : bufferFromWsData(data));
       } catch (error) {
-        if (!(error instanceof FrameTransportProtocolError)) throw error;
-        ws.close(1002, "Invalid frame transport");
+        if (error instanceof FrameTransportProtocolError) {
+          ws.close(1002, "Invalid frame transport");
+          return;
+        }
+        const active = this.sessions.get(ws);
+        const pending = this.pendingConnections.get(ws);
+        const log = active?.connectionLogger ?? pending?.connectionLogger ?? this.logger;
+        log.warn({ err: error }, "Closing physical WebSocket after inbound framing failure");
+        try {
+          ws.close(1011, "Inbound framing failure");
+        } catch {
+          ws.terminate();
+        }
       }
     });
 

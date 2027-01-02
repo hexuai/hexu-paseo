@@ -144,6 +144,7 @@ function runPorffor(porffor: string, work: string, output: string): Promise<void
       // Porffor caches objects and dependencies under HOME.
       env: { ...process.env, HOME: work, USERPROFILE: work, TMPDIR: work },
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     });
     let log = "";
     const append = (chunk: Buffer) => {
