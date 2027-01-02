@@ -64,8 +64,13 @@ export async function sendBoundedPhysicalFrameAndWait(params: {
   onHighWater: () => void;
   onWriteError?: (error: unknown) => void;
 }): Promise<boolean> {
-  const { socket, frame, frameBytes = outboundFrameByteLength(frame), onHighWater, onWriteError } =
-    params;
+  const {
+    socket,
+    frame,
+    frameBytes = outboundFrameByteLength(frame),
+    onHighWater,
+    onWriteError,
+  } = params;
   if (socket.readyState !== 1) return false;
   if (!physicalSocketHasCapacity(socket, frameBytes)) {
     onHighWater();
@@ -107,8 +112,13 @@ export function sendBoundedPhysicalFrame(params: {
   onHighWater: () => void;
   onWriteError?: (error: unknown) => void;
 }): boolean {
-  const { socket, frame, frameBytes = outboundFrameByteLength(frame), onHighWater, onWriteError } =
-    params;
+  const {
+    socket,
+    frame,
+    frameBytes = outboundFrameByteLength(frame),
+    onHighWater,
+    onWriteError,
+  } = params;
   if (socket.readyState !== 1) return false;
   if (!physicalSocketHasCapacity(socket, frameBytes)) {
     onHighWater();

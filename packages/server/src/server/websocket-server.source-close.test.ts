@@ -67,8 +67,7 @@ function setup(transport: "WebSocket" | "local IPC") {
     },
     publish: () =>
       session.observeSourceSend(() => server.sendBinaryToClientAndWait(socket, Uint8Array.of(1))),
-    sendWithoutWaiting: () =>
-      server.sendFrameToClient(socket, Uint8Array.of(1), 1, vi.fn()),
+    sendWithoutWaiting: () => server.sendFrameToClient(socket, Uint8Array.of(1), 1, vi.fn()),
   };
 }
 
