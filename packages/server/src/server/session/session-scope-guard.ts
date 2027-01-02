@@ -617,6 +617,7 @@ export const INBOUND_SCOPE_CHECKERS: {
   directory_suggestions_request: loc,
   fetch_agent_history_request: "unrestricted",
   fetch_agent_request: loc,
+  "agent.isolation.get.request": loc,
   fetch_agent_timeline_request: loc,
   fetch_agents_request: "unrestricted",
   fetch_recent_provider_sessions_request: loc,
@@ -1134,6 +1135,7 @@ const OUTBOUND_FILTERS: {
   directory_suggestions_response: "handled_elsewhere",
   fetch_agent_history_response: filterAgentList,
   fetch_agent_response: "unrestricted",
+  "agent.isolation.get.response": "unrestricted",
   fetch_agent_timeline_response: "unrestricted",
   fetch_agents_response: filterAgentList,
   fetch_recent_provider_sessions_response: (msg, ctx) => ({

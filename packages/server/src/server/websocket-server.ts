@@ -173,6 +173,7 @@ import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
 import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 import type { WorkspaceArchiveFactory } from "./workspace-archive/index.js";
 import type { WorkspaceSandboxManager } from "./workspace-sandbox/index.js";
+import type { AgentIsolationManager } from "./agent/isolation/index.js";
 import { terminalAttentionTitle, type TerminalAttentionReason } from "./terminal-attention.js";
 import { ProjectIconStore } from "../utils/project-custom-icon.js";
 
@@ -437,6 +438,7 @@ interface WebSocketServerConfig {
   trafficInspector?: TrafficInspector;
   eventBus?: DaemonEventBus;
   eventBridge?: DaemonEventBridge;
+  agentIsolation?: AgentIsolationManager;
   /** Holds the creation and message receipts. Close it only after `closeReceiptStores`. */
   database: DaemonDatabase;
   restartRecovery?: SessionOptions["restartRecovery"];
@@ -1071,6 +1073,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly eventBridge?: DaemonEventBridge;
   private readonly projectConfigStore: ProjectConfigStore;
   private readonly workspaceSandbox: WorkspaceSandboxManager | undefined;
+  private readonly agentIsolation: AgentIsolationManager | undefined;
   private readonly creationService: CreationService;
   private readonly projectRegistry: ProjectRegistry;
   private readonly projectIconStore: ProjectIconStore;
@@ -1243,6 +1246,7 @@ export class VoiceAssistantWebSocketServer {
     this.eventBus = wsConfig.eventBus;
     this.eventBridge = wsConfig.eventBridge;
     this.restartRecovery = wsConfig.restartRecovery;
+    this.agentIsolation = wsConfig.agentIsolation;
     this.workspaceSetupRuntime = workspaceSetupRuntime;
     this.workspaceArchiveOperations = resolveWorkspaceArchiveOperations(workspaceArchiveOperations);
     this.advertiseDaemonStatusRpc = wsConfig.daemonStatusRpc !== false;
@@ -3560,6 +3564,7 @@ export class VoiceAssistantWebSocketServer {
       projectConfigStore: this.projectConfigStore,
       workspaceSandbox: this.workspaceSandbox,
       restartRecovery: this.restartRecovery,
+      agentIsolation: this.agentIsolation,
       creationService: this.creationService,
       projectRegistry: this.projectRegistry,
       projectIconStore: this.projectIconStore,

@@ -30,6 +30,7 @@ import {
 import { applyRecordPatch } from "../record-patch.js";
 import { AGENT_IDENTITY_ENV } from "../paseo-env.js";
 import type { WorkspaceSandboxManager } from "../workspace-sandbox/index.js";
+import type { AgentIsolationManager } from "./isolation/index.js";
 import type {
   PluginSessionOpenCapabilities,
   PluginSessionOpenRequest,
@@ -849,6 +850,8 @@ export interface AgentManagerOptions {
   pluginSessions?: PluginSessionsRuntime;
   /** Per-workspace process containment. */
   workspaceSandbox?: Pick<WorkspaceSandboxManager, "prepareLaunch">;
+  /** Experimental per-agent OS isolation and egress audit proxy. */
+  agentIsolation?: Pick<AgentIsolationManager, "enabled" | "prepareLaunch" | "releaseAgent">;
   paseoToolsEnabled?: boolean;
   paseoToolCatalogFactory?: PaseoToolCatalogFactory;
   hasActiveVoiceTools?: (agentId: string) => boolean;
@@ -1899,6 +1902,9 @@ export class AgentManager {
   private readonly launchingAgents = new Set<string>();
   private readonly pluginSessions: PluginSessionsRuntime | undefined;
   private readonly workspaceSandbox: Pick<WorkspaceSandboxManager, "prepareLaunch"> | undefined;
+  private readonly agentIsolation:
+    | Pick<AgentIsolationManager, "enabled" | "prepareLaunch" | "releaseAgent">
+    | undefined;
   private paseoToolsEnabled = true;
   private paseoToolCatalogFactory: PaseoToolCatalogFactory | null = null;
   private hasActiveVoiceTools: (agentId: string) => boolean = () => false;
@@ -1930,6 +1936,7 @@ export class AgentManager {
     this.pluginLifecycle = options.pluginLifecycle;
     this.pluginSessions = options.pluginSessions;
     this.workspaceSandbox = options.workspaceSandbox;
+    this.agentIsolation = options.agentIsolation;
     this.timeline = options.timeline ?? new AgentTimeline();
     this.providerSubagents = new ProviderSubagentStore(this.timeline);
     this.idFactory = options.idFactory ?? (() => randomUUID());
@@ -4926,6 +4933,7 @@ export class AgentManager {
       },
     });
     if (!closedAgent) return null;
+    await this.agentIsolation?.releaseAgent(agentId);
     this.emitClosedAgent(closedAgent, {
       emitState: persistError !== undefined ? true : options?.emitState,
       caller: options?.caller,
@@ -8250,6 +8258,7 @@ export class AgentManager {
   }
 
   async deleteAgentState(agentId: string): Promise<void> {
+    await this.agentIsolation?.releaseAgent(agentId);
     await this.discardRetainedAgentState(agentId);
   }
 
@@ -11149,6 +11158,10 @@ export class AgentManager {
       // launchAgent discards this open when the wrap is refused, so a running session keeps its tools.
       if (wrap) await requireLaunchWrap(client);
     }
+    ({ wrap, env: effectiveEnv } = await this.isolateLaunch(agentId, client, cwd, {
+      wrap,
+      env: effectiveEnv,
+    }));
     ({ wrap, env: effectiveEnv } = await this.containLaunch(client, opening?.workspaceId, {
       wrap,
       env: effectiveEnv,
@@ -11183,6 +11196,27 @@ export class AgentManager {
   ): Promise<typeof launch> {
     if (!this.workspaceSandbox || !workspaceId || client.supportsLaunchWrap !== true) return launch;
     return this.workspaceSandbox.prepareLaunch(workspaceId, launch);
+  }
+
+  /** Applies experimental per-agent OS isolation and optional loopback egress audit proxy. */
+  private async isolateLaunch(
+    agentId: string,
+    client: AgentClient,
+    cwd: string,
+    launch: { wrap?: AgentLaunchContext["wrap"]; env: Record<string, string> | undefined },
+  ): Promise<typeof launch> {
+    if (!this.agentIsolation || !this.agentIsolation.enabled) return launch;
+    if (client.supportsLaunchWrap !== true) {
+      await requireLaunchWrap(client);
+    }
+    const prepared = await this.agentIsolation.prepareLaunch({
+      agentId,
+      provider: client.provider,
+      cwd,
+      wrap: launch.wrap,
+      env: launch.env,
+    });
+    return { wrap: prepared.wrap, env: prepared.env };
   }
 
   private async attachProjectResourceApproval(

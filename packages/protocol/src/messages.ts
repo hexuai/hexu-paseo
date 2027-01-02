@@ -433,6 +433,106 @@ export function normalizeResumeOnStartup(
   return defaultMode;
 }
 
+export const AgentIsolationModeWireSchema = z.enum(["off", "sandbox", "strict"]);
+
+export const AgentIsolationBackendWireSchema = z.enum([
+  "none",
+  "bwrap",
+  "seatbelt",
+  "windows-env",
+  "env-fallback",
+]);
+
+export const MutableAgentIsolationConfigSchema = z
+  .object({
+    mode: AgentIsolationModeWireSchema,
+    egressAudit: z.boolean().optional(),
+    allowFallback: z.boolean().optional(),
+    extraAllowedPaths: z.array(z.string()).optional(),
+    extraAllowedEnv: z.array(z.string()).optional(),
+    allowedDomains: z.array(z.string()).optional(),
+    blockedDomains: z.array(z.string()).optional(),
+    activeBackend: AgentIsolationBackendWireSchema.optional(),
+    available: z.boolean().optional(),
+    diagnostic: z.string().nullable().optional(),
+    installHint: z.string().nullable().optional(),
+  })
+  .passthrough();
+
+export const MutableAgentIsolationConfigPatchSchema = z
+  .object({
+    mode: AgentIsolationModeWireSchema.optional(),
+    egressAudit: z.boolean().optional(),
+    allowFallback: z.boolean().optional(),
+    extraAllowedPaths: z.array(z.string()).optional(),
+    extraAllowedEnv: z.array(z.string()).optional(),
+    allowedDomains: z.array(z.string()).optional(),
+    blockedDomains: z.array(z.string()).optional(),
+  })
+  .passthrough();
+
+export const AgentEgressDomainRecordSchema = z.object({
+  host: z.string(),
+  port: z.number().int().positive(),
+  allowedCount: z.number().int().nonnegative(),
+  blockedCount: z.number().int().nonnegative(),
+  bytesSent: z.number().int().nonnegative(),
+  bytesReceived: z.number().int().nonnegative(),
+  lastDecision: z.enum(["allowed", "blocked"]),
+  lastReason: z.enum(["default_allow", "allowed_by_rule", "blocked_by_rule", "not_in_allowlist"]),
+  matchedRule: z.string().optional(),
+  firstSeenAt: z.string(),
+  lastSeenAt: z.string(),
+});
+
+export const EgressAuditEventSchema = z.object({
+  host: z.string(),
+  port: z.number().int().positive(),
+  protocol: z.enum(["http", "https"]),
+  decision: z.enum(["allowed", "blocked"]),
+  reason: z.enum(["default_allow", "allowed_by_rule", "blocked_by_rule", "not_in_allowlist"]),
+  matchedRule: z.string().optional(),
+  bytesSent: z.number().int().nonnegative(),
+  bytesReceived: z.number().int().nonnegative(),
+  timestamp: z.string(),
+});
+
+export const AgentIsolationRuntimeStatusSchema = z.object({
+  agentId: z.string(),
+  isolated: z.boolean(),
+  mode: AgentIsolationModeWireSchema,
+  backend: AgentIsolationBackendWireSchema,
+  fallback: z.boolean(),
+  egressAuditEnabled: z.boolean(),
+  workspacePath: z.string(),
+  isolatedHome: z.string(),
+  exposedRoMounts: z.array(z.string()),
+  exposedRwMounts: z.array(z.string()),
+  allowedEnvKeys: z.array(z.string()),
+  startedAt: z.string(),
+  egressDomains: z.array(AgentEgressDomainRecordSchema),
+  recentEgressEvents: z.array(EgressAuditEventSchema),
+  totalEgressAllowed: z.number().int().nonnegative(),
+  totalEgressBlocked: z.number().int().nonnegative(),
+  totalBytesSent: z.number().int().nonnegative(),
+  totalBytesReceived: z.number().int().nonnegative(),
+});
+
+export const DaemonAgentIsolationStatusSchema = z.object({
+  mode: AgentIsolationModeWireSchema,
+  egressAudit: z.boolean(),
+  allowFallback: z.boolean(),
+  capabilities: z.object({
+    platform: z.string(),
+    available: z.boolean(),
+    backend: AgentIsolationBackendWireSchema,
+    diagnostic: z.string(),
+    installHint: z.string().nullable(),
+  }),
+  isolatedAgentCount: z.number().int().nonnegative(),
+  isolatedAgentIds: z.array(z.string()),
+});
+
 export const MutableDaemonConfigSchema = z
   .object({
     // COMPAT(relayConfig): added in v0.2.6, remove after 2027-01-31 when old daemons are unsupported.
@@ -496,6 +596,8 @@ export const MutableDaemonConfigSchema = z
     features: SpeechSettingsSchema.optional(),
     // COMPAT(workspaceSandbox): optional because older daemons omit it.
     workspaceSandbox: MutableWorkspaceSandboxConfigSchema.optional(),
+    // COMPAT(agentIsolation): optional because older daemons omit it.
+    agentIsolation: MutableAgentIsolationConfigSchema.optional(),
     envOverrides: z.record(z.string(), z.string()).optional(),
   })
   .passthrough();
@@ -535,6 +637,7 @@ export const MutableDaemonConfigPatchSchema = z
     plugins: z.record(PluginIdSchema, PluginSourceSchema).optional(),
     features: SpeechSettingsPatchSchema.optional(),
     workspaceSandbox: MutableWorkspaceSandboxConfigPatchSchema.optional(),
+    agentIsolation: MutableAgentIsolationConfigPatchSchema.optional(),
   })
   .partial()
   .passthrough();
@@ -1912,6 +2015,13 @@ export const FetchRecentProviderSessionsRequestMessageSchema = z.object({
 
 export const FetchAgentRequestMessageSchema = z.object({
   type: z.literal("fetch_agent_request"),
+  requestId: z.string(),
+  /** Accepts full ID, unique prefix, or exact full title (server resolves). */
+  agentId: z.string(),
+});
+
+export const AgentIsolationGetRequestMessageSchema = z.object({
+  type: z.literal("agent.isolation.get.request"),
   requestId: z.string(),
   /** Accepts full ID, unique prefix, or exact full title (server resolves). */
   agentId: z.string(),
@@ -4804,6 +4914,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ProjectListRequestMessageSchema,
   ProjectSuggestionsRequestSchema,
   FetchAgentRequestMessageSchema,
+  AgentIsolationGetRequestMessageSchema,
   DeleteAgentRequestMessageSchema,
   ArchiveAgentRequestMessageSchema,
   AgentUnarchiveRequestMessageSchema,
@@ -6584,6 +6695,16 @@ export const FetchAgentResponseMessageSchema = z.object({
   }),
 });
 
+export const AgentIsolationGetResponseMessageSchema = z.object({
+  type: z.literal("agent.isolation.get.response"),
+  payload: z.object({
+    requestId: z.string(),
+    agentId: z.string(),
+    isolation: AgentIsolationRuntimeStatusSchema.nullable(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
 const AgentTimelineSeqRangeSchema = z.object({
   startSeq: z.number().int().nonnegative(),
   endSeq: z.number().int().nonnegative(),
@@ -7224,6 +7345,7 @@ export const DaemonGetStatusResponseSchema = z.object({
       terminalsUnavailable: z.string().optional(),
       passwordConfigured: z.boolean().optional(),
       passwordManagedByEnv: z.boolean().optional(),
+      agentIsolation: DaemonAgentIsolationStatusSchema.optional(),
     })
     .passthrough(),
 });
@@ -9947,6 +10069,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   LegacyOpenInEditorResponseMessageSchema,
   ArchiveWorkspaceResponseMessageSchema,
   FetchAgentResponseMessageSchema,
+  AgentIsolationGetResponseMessageSchema,
   FetchAgentTimelineResponseMessageSchema,
   AgentTimelineReplacementMessageSchema,
   AgentTimelineRewindMessageSchema,

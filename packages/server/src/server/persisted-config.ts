@@ -32,6 +32,7 @@ import { parseRelayEndpointInput } from "@getpaseo/protocol/relay-endpoints";
 import { DaemonPermissionSchema } from "@getpaseo/protocol/daemon-permissions";
 import { PaseoServicePortAllocationSchema } from "@getpaseo/protocol/paseo-config-schema";
 import { WorkspaceSandboxPersistedConfigSchema } from "./workspace-sandbox/config.js";
+import { AgentIsolationPersistedConfigSchema } from "./agent/isolation/config.js";
 
 export const ResumeOnStartupModeSchema = z.enum(["off", "prompt", "auto"]);
 export type ResumeOnStartupMode = z.infer<typeof ResumeOnStartupModeSchema>;
@@ -483,6 +484,9 @@ export const PersistedConfigSchema = z
         ),
         workspaceSandbox: WorkspaceSandboxPersistedConfigSchema.optional().describe(
           "Per-workspace process containment and optional resource ceilings (Linux cgroup v2 / systemd, Windows Job Objects, macOS best-effort process groups).",
+        ),
+        agentIsolation: AgentIsolationPersistedConfigSchema.optional().describe(
+          "Experimental per-agent OS isolation and loopback egress audit/policy proxy (off by default).",
         ),
       })
       .strict()

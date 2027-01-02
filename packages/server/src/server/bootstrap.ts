@@ -316,6 +316,11 @@ import {
   WorkspaceSandboxManager,
   type ResolvedWorkspaceSandboxConfig,
 } from "./workspace-sandbox/index.js";
+import {
+  AgentIsolationManager,
+  resolveAgentIsolationConfig,
+  type ResolvedAgentIsolationConfig,
+} from "./agent/isolation/index.js";
 
 const MCP_DEBUG_BATCH_LIMIT = 10;
 const MCP_DEBUG_SECRET = "[redacted]";
@@ -493,6 +498,7 @@ export interface PaseoDaemonConfig {
   voiceLlmProviderExplicit?: boolean;
   voiceLlmModel?: string | null;
   workspaceSandbox?: ResolvedWorkspaceSandboxConfig;
+  agentIsolation?: ResolvedAgentIsolationConfig;
   /** Config files resolve this to true by default. A config built in code opts in. */
   lanPairingEnabled?: boolean;
   dictationFinalTimeoutMs?: number;
@@ -1124,6 +1130,30 @@ async function assemblePaseoDaemon({
   });
   await workspaceSandbox.initialize();
   daemonConfigStore.attachWorkspaceSandboxOwner(workspaceSandbox);
+  const agentIsolationConfig =
+    config.agentIsolation ??
+    resolveAgentIsolationConfig({
+      persisted: config.configReload?.startupPersisted?.daemon?.agentIsolation,
+      env: resolveReloadEnv(config),
+    }).config;
+  const agentIsolation = new AgentIsolationManager({
+    paseoHome: config.paseoHome,
+    config: agentIsolationConfig,
+    env: resolveReloadEnv(config),
+    logger: logger.child({ module: "agent-isolation" }),
+  });
+  await agentIsolation.initialize();
+  daemonConfigStore.attachAgentIsolationOwner(agentIsolation);
+  if (agentIsolation.enabled) {
+    logger.info(
+      {
+        mode: agentIsolationConfig.mode,
+        egressAudit: agentIsolationConfig.egressAudit,
+        capabilities: agentIsolation.getCapabilities(),
+      },
+      "Experimental agent isolation initialized",
+    );
+  }
   if (workspaceSandbox.enabled) {
     logger.info(
       {
@@ -2109,6 +2139,7 @@ async function assemblePaseoDaemon({
     pluginLifecycle: pluginRuntime,
     pluginSessions: pluginRuntime,
     workspaceSandbox,
+    agentIsolation,
     clients: initialAgentManagerState.clients,
     providerDefinitions: initialAgentManagerState.providerDefinitions,
     registry: agentStorage,
@@ -3462,6 +3493,7 @@ async function assemblePaseoDaemon({
                 workspaceSandbox,
                 eventBus,
                 eventBridge,
+                agentIsolation,
                 database,
                 restartRecovery,
               },
@@ -3949,6 +3981,7 @@ async function assemblePaseoDaemon({
         logger.error({ err: error }, "Terminal shutdown failed");
       }
       await speechService.stop();
+      await agentIsolation.shutdown().catch(() => undefined);
       await scheduleService.stop().catch(() => undefined);
       if (lanServices) {
         await lanServices.discovery.stop().catch(() => undefined);
