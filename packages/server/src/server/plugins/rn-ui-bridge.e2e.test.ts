@@ -1,6 +1,6 @@
 import { cp, mkdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { z } from "zod";
 import { createTempDir } from "../../test-utils/temp-dir.js";
 import type { PluginRpcCaller } from "./index.js";
@@ -125,6 +125,40 @@ function evaluateClientBundleContributions(bundle: string) {
 }
 
 describe("daemon-synthesized generic React Native UI bridge E2E", () => {
+  test("starts a ui.wasm plugin without WebAssembly and reports unavailable UI on demand", async () => {
+    const home = await createTempDir("rn-bridge-unavailable-");
+    const pluginDir = path.join(home, "wasm-ui-demo");
+    await mkdir(pluginDir);
+    await writeFile(
+      path.join(pluginDir, "paseo-plugin.json"),
+      JSON.stringify({
+        id: "wasm-ui-demo",
+        name: "WASM UI Demo",
+        wasm: { abi: 1, ui: "ui.wasm" },
+      }),
+    );
+    // A header-only module verifies that startup defers UI ABI validation.
+    await writeFile(path.join(pluginDir, "ui.wasm"), Buffer.from("0061736d01000000", "hex"));
+
+    vi.stubGlobal("WebAssembly", undefined);
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const service = createPluginTestService(home);
+    onTestFinished(() => service.stopAllPlugins());
+    await service.start();
+
+    await expect(service.installDirectory({ path: pluginDir })).resolves.toMatchObject({
+      id: "wasm-ui-demo",
+      status: "running",
+    });
+    const entry = service.catalog().find((plugin) => plugin.id === "wasm-ui-demo");
+    expect(entry?.clientBundle).toContain(UI_BRIDGE_RENDER_METHOD);
+    await expect(
+      service.invokePluginRpc("wasm-ui-demo", UI_BRIDGE_RENDER_METHOD, {}, owner),
+    ).rejects.toThrow(/UI WASM requires WebAssembly, which is unavailable/);
+  });
+
   test("synthesizes RN bridge for declarative hexu.ui.elements@1 plugin, enforces per-RPC ACLs, and redacts secrets", async () => {
     const home = await createTempDir("rn-bridge-declarative-");
     const pluginDir = path.join(home, "declarative-ops");

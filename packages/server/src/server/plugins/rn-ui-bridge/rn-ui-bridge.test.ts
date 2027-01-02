@@ -1,10 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
+import { createTempDir } from "../../../test-utils/temp-dir.js";
 import { loadEsbuild } from "../compiler-esbuild.js";
 import {
   BRIDGE_LIMITS,
   checkUiWasmAbi,
   looksLikeRawSecret,
+  RnUiBridgeHost,
   sanitizeBridgePayload,
   synthesizeRnClientBridgeBundle,
   UI_BRIDGE_ACTION_METHOD,
@@ -256,6 +260,40 @@ describe("rn-ui-bridge WASM UI ABI sandbox verifier", () => {
     expect(() => checkUiWasmAbi(buildMinimalUiWasm({ maxPages: 512 }))).toThrow(
       /bounded 32-bit memory/i,
     );
+  });
+});
+
+describe("rn-ui-bridge without WebAssembly", () => {
+  it("loads and synthesizes a fallback screen, then rejects UI calls", async () => {
+    const directory = await createTempDir("wasm-ui-unavailable-");
+    await writeFile(path.join(directory, "ui.wasm"), buildMinimalUiWasm());
+    vi.stubGlobal("WebAssembly", undefined);
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const bridge = await RnUiBridgeHost.fromWasmUi({
+      directory,
+      uiRelativePath: "ui.wasm",
+      pluginId: "wasm-demo",
+      pluginName: "WASM Demo",
+    });
+    onTestFinished(() => bridge.close());
+    expect(bridge.metadata).toMatchObject({
+      sourceKind: "wasm-ui",
+      screens: [{ id: "wasm-demo", rawId: "wasm-demo", title: "WASM Demo" }],
+      commands: [],
+    });
+    expect(synthesizeRnClientBridgeBundle(bridge.metadata)).toContain(UI_BRIDGE_RENDER_METHOD);
+
+    const invokeRpc = vi.fn();
+    const caller = { callerKey: "owner", invokeRpc, isAccessDenied: () => false };
+    const unavailable = /UI WASM requires WebAssembly, which is unavailable/;
+    await expect(bridge.render({ ...caller, rawInput: {} })).rejects.toThrow(unavailable);
+    await expect(
+      bridge.action({ ...caller, rawInput: { event: { kind: "press", id: "start" } } }),
+    ).rejects.toThrow(unavailable);
+    expect(invokeRpc).not.toHaveBeenCalled();
   });
 });
 
