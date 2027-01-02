@@ -12260,7 +12260,7 @@ describe("deferTurnOnRunningTools with steerPendingPrompt", () => {
       await t.send("A");
       await t.send("B");
       await t.received("A");
-      if (initialFirst) t.respond(0);
+      if (initialFirst) t.respond(0, "max_tokens");
       t.peer.reject(
         t.prompts[1]!,
         "The running prompt is waiting for a permission or question answer",

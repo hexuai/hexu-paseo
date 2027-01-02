@@ -1273,7 +1273,11 @@ class AcpRuntime {
     }
     const active = this.activePrompt;
     if (active) {
-      if (active.deferred && active.wirePromptsInFlight === 0) {
+      if (
+        active.deferred &&
+        active.wirePromptsInFlight === 0 &&
+        active.waitingSteers.length === 0
+      ) {
         // Wire session/prompt already resolved; finish the deferred turn without sending
         // session/cancel so running background tools stay alive into the follow-up turn.
         this.finishDeferredTurn(active, { type: "complete", terminalizeTools: false });
@@ -1309,7 +1313,7 @@ class AcpRuntime {
       unansweredPrompts: 0,
       wireUnansweredPrompts: 0,
       steerSequence: 0,
-      serializeSteers: false,
+      serializeSteers: this.pendingWireAnswers.size > 0,
       latestSteerReply: null,
       waitingSteers: [],
       unnamedMessages: 0,
@@ -3042,7 +3046,13 @@ class AcpRuntime {
 
   private dispatchSteers(active: ActivePrompt): void {
     if (active.cancelling || this.closing || this.processFailed) return;
-    if (active.outcome) return this.rejectUnsentSteers(active);
+    if (active.outcome) {
+      // A concurrent steer can still return a busy refusal that needs a serial retry.
+      if (active.outcome.type !== "complete" || active.wirePromptsInFlight === 0) {
+        this.rejectUnsentSteers(active);
+      }
+      return;
+    }
     if (this.pendingWireAnswers.size > 0) return;
     // A reply already read from the wire may cancel the turn while its updates drain.
     if (active.wirePromptsInFlight > active.unansweredPrompts) return;
