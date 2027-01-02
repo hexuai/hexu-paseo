@@ -1024,19 +1024,18 @@ export class DaemonConfigStore {
       dirty = true;
       if (pending) return;
       pending = this.enqueue(async () => {
-        while (active && dirty) {
-          dirty = false;
-          try {
-            const candidate = await this.readPersisted();
-            if (active && !isEqualValue(candidate, this.lastKnownPersisted)) {
-              await this.reloadPersisted(candidate);
-            }
-          } catch (error) {
-            this.logger?.warn?.(
-              { err: error },
-              "Daemon config reload failed; keeping the active config",
-            );
+        if (!active) return;
+        dirty = false;
+        try {
+          const candidate = await this.readPersisted();
+          if (active && !isEqualValue(candidate, this.lastKnownPersisted)) {
+            await this.reloadPersisted(candidate);
           }
+        } catch (error) {
+          this.logger?.warn?.(
+            { err: error },
+            "Daemon config reload failed; keeping the active config",
+          );
         }
       }).finally(() => {
         pending = undefined;
