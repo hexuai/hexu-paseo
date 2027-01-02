@@ -1188,10 +1188,7 @@ export class Session {
   private projectUpdateQueue: Promise<void> = Promise.resolve();
   private isCleanedUp = false;
   private readonly timelineSubscriptions = new Map<string, TimelineSubscription>();
-  private readonly timelineSubscriptionsByAgentId = new Map<
-    string,
-    Set<TimelineSubscription>
-  >();
+  private readonly timelineSubscriptionsByAgentId = new Map<string, Set<TimelineSubscription>>();
   private readonly clientSources = new Map<
     object,
     {
@@ -4562,6 +4559,13 @@ export class Session {
       case "hub.management.daemon.disconnect.request":
       case "hub.management.daemon.permissions.update.request":
         return this.daemonSession.handleHubRelationshipRequest(msg);
+      default:
+        return this.dispatchDaemonMaintenanceMessage(msg);
+    }
+  }
+
+  private dispatchDaemonMaintenanceMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    switch (msg.type) {
       case "diagnostics.request":
         return this.daemonSession.handleDiagnosticsRequest(msg);
       case "resources.snapshot.request":

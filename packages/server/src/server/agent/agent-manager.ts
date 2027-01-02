@@ -8753,6 +8753,27 @@ export class AgentManager {
     this.trackBackgroundTask(this.timeline.settled({ agentId }).then(save, () => undefined));
   }
 
+  /** Applies an event that reports on the session but is no part of its timeline or turns. */
+  private applySessionObservation(agentId: string, event: AgentStreamEvent): boolean {
+    if (event.type === "usage_observed") {
+      for (const listener of this.usageListeners) listener(agentId, event);
+      return true;
+    }
+    if (event.type === "command_finished") {
+      this.refreshWorkspaceAfterCommand(agentId, event.command);
+      return true;
+    }
+    if (event.type === "background_work") {
+      const items =
+        event.items === null
+          ? this.backgroundWork.clear(agentId)
+          : this.backgroundWork.apply(agentId, event.items);
+      this.publishBackgroundWork(agentId, items);
+      return true;
+    }
+    return false;
+  }
+
   private async dispatchSessionEvent(
     agent: ActiveManagedAgent,
     event: AgentStreamEvent,
@@ -8777,22 +8798,7 @@ export class AgentManager {
       await this.saveHandledOutput(agent.id, event.save);
       return;
     }
-    if (event.type === "usage_observed") {
-      for (const listener of this.usageListeners) listener(agent.id, event);
-      return;
-    }
-    if (event.type === "command_finished") {
-      this.refreshWorkspaceAfterCommand(agent.id, event.command);
-      return;
-    }
-    if (event.type === "background_work") {
-      const items =
-        event.items === null
-          ? this.backgroundWork.clear(agent.id)
-          : this.backgroundWork.apply(agent.id, event.items);
-      this.publishBackgroundWork(agent.id, items);
-      return;
-    }
+    if (this.applySessionObservation(agent.id, event)) return;
     // Resolve notice membership before selecting the foreground run's waiters.
     if (event.type === "timeline" && event.item.type === "notification") {
       event = attachManagedTurnIdentity(agent, event, false).event;
