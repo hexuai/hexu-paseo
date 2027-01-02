@@ -10,6 +10,11 @@ import type { PluginManifest } from "./manifest.js";
 import { isNativeBuild } from "./native-sidecar.js";
 import { spawnWasmHelper } from "./wasm-native.js";
 import { stringMap, registerMap } from "./wasm-settings.js";
+import {
+  loopbackHttpCapabilitySchema,
+  WasmLoopbackHttpController,
+  type WasmLoopbackHttpBridge,
+} from "./wasm-loopback-http.js";
 import type { PluginSettingsStore } from "./settings/index.js";
 import type { WasmReply, WasmRequest } from "./wasm-server-process.js";
 
@@ -108,11 +113,16 @@ export class WasmServerHost {
   private readonly validators = new Map<string, z.ZodType>();
   private child?: ChildProcess;
   private native?: ReturnType<typeof spawnWasmHelper>;
+  private loopbackHttpController?: WasmLoopbackHttpController;
   settings?: ReturnType<typeof registerMap>;
   private state = "[]";
   private stopped = false;
   private tail: Promise<void> = Promise.resolve();
   private queued = 0;
+
+  get loopbackHttpPort(): number | null {
+    return this.loopbackHttpController?.boundPort ?? null;
+  }
 
   private constructor(
     private readonly binary: string,
@@ -126,6 +136,7 @@ export class WasmServerHost {
     dataDir?: string,
     log: Log = () => {},
     settings?: PluginSettingsStore,
+    loopbackHttp?: WasmLoopbackHttpBridge,
   ) {
     const entry = manifest.wasm?.server;
     if (!entry) return undefined;
@@ -152,11 +163,40 @@ export class WasmServerHost {
       }
       const reply = await host.exchange('{"method":"hexu.manifest"}');
       host.register(manifest, reply, settings);
+      await host.registerCapabilities(loopbackHttp);
       return host;
     } catch (error) {
+      await host.loopbackHttpController?.close().catch(() => undefined);
       host.kill();
       throw error;
     }
+  }
+
+  private async registerCapabilities(loopbackHttp?: WasmLoopbackHttpBridge) {
+    const reply = await this.exchange('{"method":"hexu.capabilities"}').catch(() => undefined);
+    if (!reply) return;
+    let parsed: ReturnType<typeof parseReply>;
+    try {
+      parsed = parseReply(reply);
+    } catch {
+      return;
+    }
+    if ("error" in parsed || !parsed.output || typeof parsed.output !== "object") return;
+    if (!Object.hasOwn(parsed.output, "loopbackHttp")) return;
+    const cap = loopbackHttpCapabilitySchema.parse(Reflect.get(parsed.output, "loopbackHttp"));
+    for (const requiredMethod of [cap.configMethod, cap.requestMethod, cap.continueMethod]) {
+      if (!this.methods.has(requiredMethod)) {
+        throw new Error(`WASM loopbackHttp references unregistered method: ${requiredMethod}`);
+      }
+    }
+    if (!loopbackHttp) return;
+    this.loopbackHttpController = new WasmLoopbackHttpController(
+      cap,
+      (name, input, signal) => this.invokeGuest(name, input, signal),
+      loopbackHttp,
+      this.log,
+    );
+    await this.loopbackHttpController.reconcile();
   }
 
   private register(manifest: PluginManifest, reply: WasmReply, store?: PluginSettingsStore) {
@@ -207,6 +247,19 @@ export class WasmServerHost {
   }
 
   async call(name: string, input: unknown, signal?: AbortSignal) {
+    const output = await this.invokeGuest(name, input, signal);
+    if (this.loopbackHttpController) {
+      await this.loopbackHttpController.reconcile().catch((error: unknown) => {
+        this.log(
+          3,
+          `Failed to reconcile WASM loopback HTTP listener: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    }
+    return output;
+  }
+
+  private async invokeGuest(name: string, input: unknown, signal?: AbortSignal) {
     if (!this.methods.has(name)) throw new Error("Unknown WASM method");
     if (this.stopped || this.queued >= 32) throw new Error("WASM plugin stopped or busy");
     const handler = this.settings?.handlers.get(name);
@@ -242,6 +295,8 @@ export class WasmServerHost {
 
   async close() {
     this.stopped = true;
+    await this.loopbackHttpController?.close().catch(() => undefined);
+    this.loopbackHttpController = undefined;
     if (this.queued) this.kill();
     await this.tail;
     if (this.child) {

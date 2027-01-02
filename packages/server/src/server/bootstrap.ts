@@ -905,6 +905,79 @@ async function assemblePaseoDaemon({
     builtinPlugins: resolveBuiltinPluginLoader(dependencies),
     settingsDirectory: path.join(config.paseoHome, "plugin-settings"),
     dataDirectory: path.join(config.paseoHome, "plugin-data"),
+    wasmLoopbackHttp: {
+      listProviders: async () => {
+        const entries = await providerSnapshotManager.listProviders({ wait: true });
+        return entries
+          .filter((entry) => entry.enabled)
+          .map((entry) => ({
+            provider: entry.provider,
+            models: (entry.models ?? []).map((model) => ({
+              id: model.id,
+              ...(model.label ? { label: model.label } : {}),
+            })),
+          }));
+      },
+      runProviderTurn: async (turnRequest, onEvent, signal) => {
+        const agent = await agentManager.createAgent(
+          {
+            provider: turnRequest.provider,
+            ...(turnRequest.model ? { model: turnRequest.model } : {}),
+            ...(turnRequest.systemPrompt ? { systemPrompt: turnRequest.systemPrompt } : {}),
+            cwd: config.paseoHome,
+          },
+          undefined,
+          { persistSession: false, workspaceId: undefined },
+        );
+        try {
+          let emittedText = "";
+          let usage:
+            | { promptTokens?: number; completionTokens?: number; totalTokens?: number }
+            | undefined;
+          for await (const event of agentManager.streamAgent(agent.id, turnRequest.prompt)) {
+            if (signal?.aborted) break;
+            if (event.type === "timeline" && event.item.type === "assistant_message") {
+              const full = event.item.text;
+              const delta = full.startsWith(emittedText) ? full.slice(emittedText.length) : full;
+              emittedText = full;
+              if (delta.length > 0) {
+                await onEvent({ event: "delta", text: delta });
+              }
+            } else if (event.type === "turn_completed") {
+              if (event.usage) {
+                const promptTokens = event.usage.inputTokens;
+                const completionTokens = event.usage.outputTokens;
+                usage = {
+                  promptTokens,
+                  completionTokens,
+                  ...(promptTokens !== undefined && completionTokens !== undefined
+                    ? { totalTokens: promptTokens + completionTokens }
+                    : {}),
+                };
+              }
+              await onEvent({
+                event: "complete",
+                text: emittedText,
+                finishReason: "stop",
+                ...(usage ? { usage } : {}),
+              });
+              return;
+            } else if (event.type === "turn_failed") {
+              await onEvent({ event: "error", message: event.error });
+              return;
+            } else if (event.type === "turn_canceled") {
+              await onEvent({ event: "complete", text: emittedText, finishReason: "stop" });
+              return;
+            }
+          }
+          await onEvent({ event: "complete", text: emittedText, finishReason: "stop" });
+        } finally {
+          await agentManager.closeAgent(agent.id).catch(() => undefined);
+          await agentManager.deleteAgentState(agent.id).catch(() => undefined);
+        }
+      },
+      readEnv: (name) => process.env[name],
+    },
     onRequiredPluginFailure: ({ pluginId, reason }) => {
       const message = `Required plugin "${pluginId}" stopped unexpectedly (${reason}). Stopping daemon to fail closed. Fix the plugin, or clear the required flag with "paseo plugin unrequire ${pluginId} --offline" or in config.json.`;
       logger.fatal({ pluginId, reason }, message);

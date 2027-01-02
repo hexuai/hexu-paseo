@@ -45,6 +45,7 @@ import type {
 } from "./plugin-process-protocol.js";
 import type { RegisteredTunnelProvider, TunnelManager } from "../tunnels/index.js";
 import { readPluginProviderIcon } from "./provider-icon.js";
+import type { WasmLoopbackHttpBridge } from "./wasm-loopback-http.js";
 import {
   type AgentUsageLookup,
   type ListUsageReportsOptions,
@@ -133,6 +134,8 @@ interface PluginServiceDependencies {
   onRequiredPluginFailure?: (failure: { pluginId: string; reason: string }) => void;
   /** How long start() waits for plugins that are not required. Unset waits for all of them. */
   startupGraceMs?: number;
+  /** Optional generic loopback HTTP bridge for WASM server plugins. */
+  wasmLoopbackHttp?: WasmLoopbackHttpBridge;
 }
 
 /** Cached native plugins start in 1 to 3 s; compiling one takes about a minute. */
@@ -212,6 +215,7 @@ export class PluginService {
         authenticationOptions: dependencies.authenticationOptions,
         settingsDirectory: dependencies.settingsDirectory,
         dataDirectory: dependencies.dataDirectory,
+        wasmLoopbackHttp: dependencies.wasmLoopbackHttp,
         isPluginRequired: (pluginId) => this.isEnabledRequired(pluginId),
         // Do not reload the plugin catalog on settings save; reloading destroys open drafts.
         onSettingsChanged: (pluginId, settingsId) => {

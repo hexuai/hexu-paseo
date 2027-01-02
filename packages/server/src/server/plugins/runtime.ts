@@ -5,6 +5,7 @@ import { raceAbort } from "../../utils/race-abort.js";
 import { restoreLegacyPluginStorage } from "./legacy-storage.js";
 import { readDaemonPluginManifest, type PluginManifest } from "./manifest.js";
 import { WasmServerHost } from "./wasm-server-host.js";
+import type { WasmLoopbackHttpBridge } from "./wasm-loopback-http.js";
 import { PluginSettingsStore } from "./settings/index.js";
 import type { PluginServerContribution } from "@getpaseo/plugin/server";
 import type { WorkerInstanceRequest } from "../agent/provider-instances/worker.js";
@@ -386,6 +387,8 @@ interface PluginRuntimeDependencies {
   launchSlots?: LimitFunction;
   /** Compiles a built-in that ships without prebuilt bundles. */
   compileBuiltinSource?: typeof compileDirectoryPlugin;
+  /** Optional generic loopback HTTP bridge for WASM server plugins. */
+  wasmLoopbackHttp?: WasmLoopbackHttpBridge;
 }
 
 // Plugin processes use the most memory while initializing, and daemons run under a memory cap.
@@ -2189,6 +2192,7 @@ export class PluginRuntime {
                     (id) => this.dependencies.onSettingsChanged?.(pluginId, id),
                   )
                 : undefined,
+              this.dependencies.wasmLoopbackHttp,
             ),
           )
         : undefined;
