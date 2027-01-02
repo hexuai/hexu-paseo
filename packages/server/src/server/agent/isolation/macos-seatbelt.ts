@@ -94,10 +94,10 @@ export interface SeatbeltProfileOptions {
  * extra read-only paths, the isolated home, temporary directories, and the active workspace.
  */
 export function generateSeatbeltProfile(options: SeatbeltProfileOptions): string {
-  const hostHome = path.resolve(options.hostHome ?? os.homedir());
-  const workspaceDir = path.resolve(options.workspaceDir);
-  const isolatedHome = path.resolve(options.isolatedHome);
-  const isolatedTmp = path.resolve(options.isolatedTmp);
+  const hostHome = path.posix.resolve(options.hostHome ?? os.homedir());
+  const workspaceDir = path.posix.resolve(options.workspaceDir);
+  const isolatedHome = path.posix.resolve(options.isolatedHome);
+  const isolatedTmp = path.posix.resolve(options.isolatedTmp);
 
   const lines: string[] = [
     "(version 1)",
@@ -110,7 +110,7 @@ export function generateSeatbeltProfile(options: SeatbeltProfileOptions): string
   ];
 
   for (const rel of SENSITIVE_MACOS_HOME_SUBPATHS) {
-    const full = path.join(hostHome, rel);
+    const full = path.posix.join(hostHome, rel);
     lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(full)}"))`);
   }
 
@@ -123,7 +123,7 @@ export function generateSeatbeltProfile(options: SeatbeltProfileOptions): string
   if (extraRo.length > 0) {
     lines.push("", "; User-configured read-only paths.");
     for (const rawPath of extraRo) {
-      lines.push(`(allow file-read* (subpath "${escapeSbplString(path.resolve(rawPath))}"))`);
+      lines.push(`(allow file-read* (subpath "${escapeSbplString(path.posix.resolve(rawPath))}"))`);
     }
   }
 
@@ -142,7 +142,7 @@ export function generateSeatbeltProfile(options: SeatbeltProfileOptions): string
     lines.push("", "; Managed provider runtime paths.");
     for (const rawPath of extraRw) {
       lines.push(
-        `(allow file-read* file-write* (subpath "${escapeSbplString(path.resolve(rawPath))}"))`,
+        `(allow file-read* file-write* (subpath "${escapeSbplString(path.posix.resolve(rawPath))}"))`,
       );
     }
   }
