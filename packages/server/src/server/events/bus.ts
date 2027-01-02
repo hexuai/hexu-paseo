@@ -6,6 +6,7 @@ import {
   EVENT_LIST_MAX_LIMIT,
   type EventCatalogTopic,
   type EventCursor,
+  type EventSequence,
   type EventEnvelope,
   type EventLaggedFrame,
   type EventRedaction,
@@ -133,8 +134,8 @@ export interface PublishEventInput {
 
 export interface EventBusSubscribeOptions {
   readonly patterns: readonly string[];
-  readonly sinceSeq?: number;
-  readonly afterSeq?: number;
+  readonly sinceSeq?: EventSequence;
+  readonly afterSeq?: EventSequence;
   readonly busEpoch?: string;
   readonly scopeFilterFingerprint?: string;
   readonly cursor?: EventCursor;
@@ -150,7 +151,7 @@ export interface EventBusSubscribeOptions {
   readonly maxQueue?: number;
   readonly canAccept?: () => boolean;
   readonly onEvent: (frame: PublishedEventFrame) => void;
-  readonly onLagged?: (lagged: EventLaggedFrame) => void;
+  readonly onLagged?: (lagged: EventLaggedFrame, cursor: EventCursor) => void;
 }
 
 export interface EventBusAckOptions {
@@ -171,16 +172,17 @@ export interface EventBusSubscriptionHandle {
   getActiveResyncToken(): string | null;
   getDeliveredSeq(): number;
   getAckedSeq(): number;
+  getCursor(): EventCursor;
   isResyncRequired(): boolean;
-  ack(busEpoch: string, deliveredSeq: number, options?: EventBusAckOptions): EventCursor;
+  ack(busEpoch: string, deliveredSeq: EventSequence, options?: EventBusAckOptions): EventCursor;
   flush(): void;
   unsubscribe(): boolean;
 }
 
 export interface EventBusListOptions {
   readonly pattern?: string;
-  readonly sinceSeq?: number;
-  readonly afterSeq?: number;
+  readonly sinceSeq?: EventSequence;
+  readonly afterSeq?: EventSequence;
   readonly busEpoch?: string;
   readonly scopeFilterFingerprint?: string;
   readonly cursor?: EventCursor;
@@ -222,7 +224,7 @@ interface InternalSubscription {
   readonly maxQueue: number;
   readonly canAccept?: () => boolean;
   readonly onEvent: (frame: PublishedEventFrame) => void;
-  readonly onLagged?: (lagged: EventLaggedFrame) => void;
+  readonly onLagged?: (lagged: EventLaggedFrame, cursor: EventCursor) => void;
   active: boolean;
   replaying: boolean;
   draining: boolean;
@@ -240,6 +242,7 @@ interface InternalSubscription {
   lastEnqueuedSeq: number;
   lastDeliveredSeq: number;
   ackedSeq: number;
+  priorCursor?: EventCursor;
   resyncRequired: boolean;
 }
 
@@ -269,21 +272,16 @@ export function computeEventFilterFingerprint(input: {
     input.workspaceScope && "kind" in input.workspaceScope
       ? input.workspaceScope
       : workspaceScopeFromIds(input.workspaceScope as ReadonlySet<string> | null | undefined);
-  const normalizedScope =
-    scope.kind === "all"
-      ? "all"
-      : scope.kind === "none"
-        ? "none"
-        : [...scope.workspaceIds].sort();
-  const effectiveGrantsEpoch =
-    input.grantsEpoch ??
-    (input.permissions ? [...new Set(input.permissions)].sort().join(",") : "");
+  const normalizedScope = scope.kind === "set" ? [...scope.workspaceIds].sort() : scope.kind;
+  const permissions = [...new Set(input.permissions)].sort();
+  const effectiveGrantsEpoch = input.grantsEpoch ?? permissions.join(",");
   const canonical = JSON.stringify({
     patterns: normalizedPatterns,
     principalId: input.principalId ?? null,
     tenantId: input.tenantId ?? null,
     workspaceScope: normalizedScope,
     grantsEpoch: effectiveGrantsEpoch,
+    ...(input.grantsEpoch === undefined ? {} : { permissions }),
     workspaceId: input.workspaceId ?? null,
     agentId: input.agentId ?? null,
   });
@@ -438,7 +436,11 @@ export class DaemonEventBus {
     return this.totalQueuedBytes;
   }
 
-  publish(input: PublishEventInput): PublishedEventFrame {
+  validatePublish(input: PublishEventInput): void {
+    this.preparePublish(input);
+  }
+
+  private preparePublish(input: PublishEventInput) {
     const segments = validateEventTopic(input.topic);
     const causalDepth = input.causalDepth ?? 0;
     if (causalDepth > this.maxCausalDepth) {
@@ -463,6 +465,12 @@ export class DaemonEventBus {
       redaction: input.redaction,
     });
 
+    return { segments, causalDepth, sanitized };
+  }
+
+  publish(input: PublishEventInput): PublishedEventFrame {
+    const { segments, causalDepth, sanitized } = this.preparePublish(input);
+    if (!Number.isSafeInteger(this.nextSeq)) throw new RangeError("Event sequence exhausted");
     const seq = this.nextSeq++;
     this.latestSeq = seq;
     const occurredAtMs = input.occurredAtMs ?? Date.now();
@@ -623,6 +631,7 @@ export class DaemonEventBus {
       lastEnqueuedSeq: resumeCheck.initialAckedSeq,
       lastDeliveredSeq: resumeCheck.initialAckedSeq,
       ackedSeq: resumeCheck.initialAckedSeq,
+      priorCursor: options.cursor && Object.freeze({ ...options.cursor }),
       resyncRequired: Boolean(resumeCheck.lagged),
     };
 
@@ -632,36 +641,12 @@ export class DaemonEventBus {
       this.index.add(pattern, sub);
     }
 
-    const replayCutoffSeq = this.latestSeq;
-
     try {
-      if (resumeCheck.lagged) {
-        sub.pendingLag = this.stampLagFrame(sub, resumeCheck.lagged);
-        this.pendingDrainSubs.add(sub);
-      }
-
-      if (resumeCheck.replayAfterSeq !== undefined && this.ringSize > 0) {
-        this.enqueueReplayMatching(sub, resumeCheck.replayAfterSeq, replayCutoffSeq);
-      }
-
-      // Atomic cutover from replay to live before invoking any user callbacks.
-      sub.replaying = false;
-      if (sub.liveBuffer.length > 0) {
-        const liveBatch = sub.liveBuffer;
-        sub.liveBuffer = [];
-        for (const frame of liveBatch) {
-          if (!sub.active) break;
-          if (frame.envelope.seq <= sub.lastEnqueuedSeq) continue;
-          this.enqueueForSubscriber(sub, frame);
-        }
-      }
-    } finally {
-      sub.replaying = false;
-      sub.liveBuffer.length = 0;
+      this.replayToLive(sub, resumeCheck.replayAfterSeq, resumeCheck.lagged);
+    } catch (error) {
+      this.unsubscribe(id);
+      throw error;
     }
-
-    // Drain initial lag + replayed frames + any re-entrantly published live frames in FIFO order.
-    this.runDrainLoop();
 
     return {
       id,
@@ -674,9 +659,9 @@ export class DaemonEventBus {
       getActiveResyncToken: () => sub.activeResyncToken,
       getDeliveredSeq: () => sub.lastDeliveredSeq,
       getAckedSeq: () => sub.ackedSeq,
+      getCursor: () => this.subscriptionCursor(sub),
       isResyncRequired: () => sub.resyncRequired,
-      ack: (busEpoch, deliveredSeq, ackOptions) =>
-        this.ack(id, busEpoch, deliveredSeq, ackOptions),
+      ack: (busEpoch, deliveredSeq, ackOptions) => this.ack(id, busEpoch, deliveredSeq, ackOptions),
       flush: () => this.flushSubscriber(sub),
       unsubscribe: () => this.unsubscribe(id),
     };
@@ -684,16 +669,16 @@ export class DaemonEventBus {
 
   /**
    * Explicitly acknowledges a subscription cursor position (`{ busEpoch, generation,
-   * scopeFilterFingerprint, deliveredSeq }`). Enforces strict ACK fencing:
+   * scopeFilterFingerprint, deliveredSeq, needsSnapshot }`). Enforces strict ACK fencing:
    * - `busEpoch` must match `this.busEpoch`
    * - `deliveredSeq <= sub.lastDeliveredSeq` (NEVER up to `latestSeq`)
-   * - `generation` and `scopeFilterFingerprint` (when supplied) must match the subscription
+   * - `generation` must match, as must any supplied `scopeFilterFingerprint`
    * - While `resyncRequired` is true, normal ACKs fail closed unless `resyncComplete: true`
    */
   ack(
     subscriptionId: string,
     busEpoch: string,
-    deliveredSeq: number,
+    sequence: EventSequence,
     options?: EventBusAckOptions,
   ): EventCursor {
     const sub = this.subscriptions.get(subscriptionId);
@@ -715,64 +700,99 @@ export class DaemonEventBus {
         `Subscription ack scopeFilterFingerprint "${options.scopeFilterFingerprint}" does not match "${sub.scopeFilterFingerprint}"`,
       );
     }
-    if (options?.generation !== undefined && options.generation !== sub.generation) {
+    if (options?.generation !== sub.generation) {
       throw new EventCursorError(
         "invalid_ack",
-        `Subscription ack generation ${options.generation} does not match ${sub.generation}`,
+        `Subscription ack generation ${options?.generation} does not match ${sub.generation}`,
       );
     }
-    if (!Number.isInteger(deliveredSeq) || deliveredSeq < 0) {
-      throw new EventCursorError("invalid_ack", `Ack deliveredSeq ${deliveredSeq} must be a nonnegative integer`);
+    const deliveredSeq = Number(sequence);
+    if (!Number.isSafeInteger(deliveredSeq) || deliveredSeq < 0) {
+      throw new EventCursorError(
+        "invalid_ack",
+        `Ack deliveredSeq ${deliveredSeq} must be a nonnegative integer`,
+      );
     }
     if (sub.resyncRequired) {
-      if (options?.resyncComplete !== true) {
-        throw new EventCursorError(
-          "resync_required",
-          `Subscription "${subscriptionId}" has an unresynced lag gap; complete resync before acking`,
-        );
-      }
-      if (
-        sub.activeResyncToken !== null &&
-        options.resyncToken !== sub.activeResyncToken
-      ) {
-        throw new EventCursorError(
-          "resync_required",
-          `Subscription "${subscriptionId}" resyncToken is missing or stale (lagCounter=${sub.lagCounter})`,
-        );
-      }
-      // Validate snapshotSeq covers the lost range AND prior acked cursor (never accept stale snapshot).
-      const minRequiredSeq = Math.max(sub.resyncCutSeq, sub.ackedSeq);
-      if (deliveredSeq < minRequiredSeq || deliveredSeq > this.latestSeq) {
-        throw new EventCursorError(
-          "resync_required",
-          `Resync snapshotSeq ${deliveredSeq} must cover lost range [${minRequiredSeq}, ${this.latestSeq}]`,
-        );
-      }
-      sub.resyncRequired = false;
-      sub.activeResyncToken = null;
-      sub.resyncCutSeq = 0;
-      sub.generation++;
+      this.completeResync(sub, deliveredSeq, options);
+      return this.subscriptionCursor(sub);
+    }
+    if (options.resyncComplete || options.resyncToken !== undefined) {
+      throw new EventCursorError("invalid_ack", "No active resync token");
+    }
+    if (deliveredSeq > sub.lastDeliveredSeq) {
+      throw new EventCursorError(
+        "invalid_ack",
+        `Ack deliveredSeq ${deliveredSeq} exceeds last delivered seq ${sub.lastDeliveredSeq}`,
+      );
+    }
+    if (deliveredSeq > sub.ackedSeq) {
       sub.ackedSeq = deliveredSeq;
-      if (deliveredSeq > sub.lastDeliveredSeq) {
-        sub.lastDeliveredSeq = deliveredSeq;
-      }
-    } else {
-      if (deliveredSeq > sub.lastDeliveredSeq) {
-        throw new EventCursorError(
-          "invalid_ack",
-          `Ack deliveredSeq ${deliveredSeq} exceeds last delivered seq ${sub.lastDeliveredSeq}`,
-        );
-      }
-      if (deliveredSeq > sub.ackedSeq) {
-        sub.ackedSeq = deliveredSeq;
-      }
+      sub.priorCursor = undefined;
     }
 
+    return this.subscriptionCursor(sub);
+  }
+
+  private completeResync(
+    sub: InternalSubscription,
+    deliveredSeq: number,
+    options: EventBusAckOptions,
+  ): void {
+    if (options?.resyncComplete !== true) {
+      throw new EventCursorError(
+        "resync_required",
+        `Subscription "${sub.id}" has an unresynced lag gap; complete resync before acking`,
+      );
+    }
+    if (sub.activeResyncToken === null || options.resyncToken !== sub.activeResyncToken) {
+      throw new EventCursorError(
+        "resync_required",
+        `Subscription "${sub.id}" resyncToken is missing or stale (lagCounter=${sub.lagCounter})`,
+      );
+    }
+    // Validate snapshotSeq covers the lost range AND prior acked cursor (never accept stale snapshot).
+    const minRequiredSeq = Math.max(sub.resyncCutSeq, sub.ackedSeq);
+    if (deliveredSeq < minRequiredSeq || deliveredSeq > this.latestSeq) {
+      throw new EventCursorError(
+        "resync_required",
+        `Resync snapshotSeq ${deliveredSeq} must cover lost range [${minRequiredSeq}, ${this.latestSeq}]`,
+      );
+    }
+    sub.resyncRequired = false;
+    sub.activeResyncToken = null;
+    sub.pendingLag = null;
+    sub.resyncCutSeq = 0;
+    sub.generation++;
+    sub.ackedSeq = deliveredSeq;
+    sub.priorCursor = undefined;
+    for (
+      let frame = this.peekMailbox(sub);
+      frame && frame.envelope.seq <= deliveredSeq;
+      frame = this.peekMailbox(sub)
+    ) {
+      this.shiftMailbox(sub);
+      this.releaseQueuedBytes(sub, frame.serializedBytes);
+    }
+    if (deliveredSeq > sub.lastDeliveredSeq) {
+      sub.lastDeliveredSeq = deliveredSeq;
+    }
+  }
+
+  private subscriptionCursor(sub: InternalSubscription): EventCursor {
+    if (sub.resyncRequired && sub.priorCursor) {
+      return Object.freeze({
+        ...sub.priorCursor,
+        deliveredSeq: String(sub.priorCursor.deliveredSeq),
+        needsSnapshot: true,
+      });
+    }
     return Object.freeze({
       busEpoch: this.busEpoch,
       generation: sub.generation,
       scopeFilterFingerprint: sub.scopeFilterFingerprint,
-      deliveredSeq: sub.ackedSeq,
+      deliveredSeq: String(sub.ackedSeq),
+      needsSnapshot: sub.resyncRequired,
     });
   }
 
@@ -911,93 +931,58 @@ export class DaemonEventBus {
 
   private evaluateResumeCursor(input: {
     readonly cursor?: EventCursor;
-    readonly sinceSeq?: number;
-    readonly afterSeq?: number;
+    readonly sinceSeq?: EventSequence;
+    readonly afterSeq?: EventSequence;
     readonly busEpoch?: string;
     readonly scopeFilterFingerprint?: string;
     readonly expectedFilterFingerprint: string;
     readonly ring: EventRingStats;
   }): { replayAfterSeq?: number; initialAckedSeq: number; lagged?: EventLaggedFrame } {
-    const requestedSeq = input.cursor?.deliveredSeq ?? input.sinceSeq ?? input.afterSeq;
-    const requestedEpoch = input.cursor?.busEpoch ?? input.busEpoch;
-    const requestedFingerprint = input.cursor?.scopeFilterFingerprint ?? input.scopeFilterFingerprint;
+    const { cursor, ring } = input;
+    const sequence = cursor ? cursor.deliveredSeq : (input.sinceSeq ?? input.afterSeq);
+    const requestedSeq = Number(sequence ?? 0);
+    const { busEpoch, scopeFilterFingerprint } = cursor ?? input;
+    const { oldestSeq, latestSeq, buffered } = ring;
+    const nextAvailableSeq = buffered > 0 ? oldestSeq : this.nextSeq;
+    const requiresIdentity = requestedSeq > 0;
 
-    const nextAvailableSeq = input.ring.buffered > 0 ? input.ring.oldestSeq : this.nextSeq;
+    const lag = (
+      reason: EventLaggedFrame["reason"],
+      dropped: number,
+      initialAckedSeq = 0,
+      replayAfterSeq = 0,
+    ) => ({
+      replayAfterSeq,
+      initialAckedSeq,
+      lagged: Object.freeze({
+        kind: "lagged" as const,
+        reason,
+        busEpoch: this.busEpoch,
+        dropped,
+        nextSeq: nextAvailableSeq,
+        resyncRequired: true as const,
+      }),
+    });
 
-    // Require matching busEpoch whenever resuming from a non-zero sequence number or explicit epoch.
+    if ((requiresIdentity || busEpoch !== undefined) && busEpoch !== this.busEpoch) {
+      return lag("epoch_mismatch", latestSeq);
+    }
     if (
-      (requestedEpoch !== undefined && requestedEpoch !== this.busEpoch) ||
-      (requestedSeq !== undefined && requestedSeq > 0 && requestedEpoch === undefined)
+      (requiresIdentity || scopeFilterFingerprint !== undefined) &&
+      scopeFilterFingerprint !== input.expectedFilterFingerprint
     ) {
-      return {
-        replayAfterSeq: 0,
-        initialAckedSeq: 0,
-        lagged: Object.freeze({
-          kind: "lagged",
-          reason: "epoch_mismatch",
-          busEpoch: this.busEpoch,
-          dropped: input.ring.latestSeq,
-          nextSeq: nextAvailableSeq,
-          resyncRequired: true,
-        }),
-      };
+      return lag("filter_changed", 0);
     }
-
-    // Require matching scopeFilterFingerprint on every non-zero resume (fail-closed if absent or changed).
-    if (
-      (requestedFingerprint !== undefined &&
-        requestedFingerprint !== input.expectedFilterFingerprint) ||
-      (requestedSeq !== undefined && requestedSeq > 0 && requestedFingerprint === undefined)
-    ) {
-      return {
-        replayAfterSeq: 0,
-        initialAckedSeq: 0,
-        lagged: Object.freeze({
-          kind: "lagged",
-          reason: "filter_changed",
-          busEpoch: this.busEpoch,
-          dropped: 0,
-          nextSeq: nextAvailableSeq,
-          resyncRequired: true,
-        }),
-      };
+    if (sequence === undefined) return { initialAckedSeq: 0 };
+    if (!Number.isSafeInteger(requestedSeq) || requestedSeq < 0 || requestedSeq > latestSeq) {
+      return lag("epoch_mismatch", latestSeq);
     }
-
-    if (requestedSeq === undefined) {
-      return { initialAckedSeq: 0 };
+    if (requestedSeq + 1 < oldestSeq) {
+      return lag("ring_evicted", oldestSeq - requestedSeq - 1, requestedSeq, oldestSeq - 1);
     }
-
-    if (requestedSeq > this.latestSeq) {
-      return {
-        replayAfterSeq: 0,
-        initialAckedSeq: 0,
-        lagged: Object.freeze({
-          kind: "lagged",
-          reason: "epoch_mismatch",
-          busEpoch: this.busEpoch,
-          dropped: input.ring.latestSeq,
-          nextSeq: nextAvailableSeq,
-          resyncRequired: true,
-        }),
-      };
+    if (cursor?.needsSnapshot) {
+      return lag("slow_consumer", 0, requestedSeq, requestedSeq);
     }
-
-    if (input.ring.buffered > 0 && requestedSeq + 1 < input.ring.oldestSeq) {
-      return {
-        replayAfterSeq: input.ring.oldestSeq - 1,
-        initialAckedSeq: 0,
-        lagged: Object.freeze({
-          kind: "lagged",
-          reason: "ring_evicted",
-          busEpoch: this.busEpoch,
-          dropped: input.ring.oldestSeq - (requestedSeq + 1),
-          nextSeq: input.ring.oldestSeq,
-          resyncRequired: true,
-        }),
-      };
-    }
-
-    // Validated resume cursor: initialize `ackedSeq` and `lastDeliveredSeq` from the cursor.
     return { replayAfterSeq: requestedSeq, initialAckedSeq: requestedSeq };
   }
 
@@ -1043,13 +1028,46 @@ export class DaemonEventBus {
     return canReadEvent(segments, envelope.workspaceId, sub.auth);
   }
 
+  private replayToLive(
+    sub: InternalSubscription,
+    afterSeq: number | undefined,
+    lagged: EventLaggedFrame | undefined,
+  ): void {
+    const replayCutoffSeq = this.latestSeq;
+
+    if (lagged) {
+      sub.pendingLag = this.stampLagFrame(sub, lagged);
+      this.pendingDrainSubs.add(sub);
+    }
+
+    if (!sub.resyncRequired && afterSeq !== undefined) {
+      this.enqueueReplayMatching(sub, afterSeq, replayCutoffSeq);
+      this.drainSingleSubscriber(sub);
+    }
+
+    // Replay callbacks can buffer live events. Cut over only after replay is queued.
+    sub.replaying = false;
+    if (sub.liveBuffer.length > 0) {
+      const liveBatch = sub.liveBuffer;
+      sub.liveBuffer = [];
+      for (const frame of liveBatch) {
+        if (!sub.active) break;
+        if (frame.envelope.seq <= sub.lastEnqueuedSeq) continue;
+        this.enqueueForSubscriber(sub, frame);
+      }
+    }
+
+    // Deliver queued live frames and lag controls after replay cutover.
+    this.runDrainLoop();
+  }
+
   private enqueueReplayMatching(
     sub: InternalSubscription,
     afterSeq: number,
     cutoffSeq: number,
   ): void {
+    const replay: RingRecord[] = [];
     for (let i = 0; i < this.ringSize; i++) {
-      if (!sub.active) return;
       const idx = (this.ringHead + i) & this.ringMask;
       const record = this.ring[idx];
       if (!record) continue;
@@ -1063,6 +1081,10 @@ export class DaemonEventBus {
         continue;
       }
       if (!this.matchesSubscriptionFilters(sub, record.envelope, record.segments)) continue;
+      replay.push(record);
+    }
+    for (const record of replay) {
+      if (!sub.active || sub.resyncRequired) return;
       if (
         this.mailboxSize(sub) >= sub.maxQueue ||
         !this.canAdmitQueuedBytes(sub.principalKey, record.serializedBytes)
@@ -1070,12 +1092,7 @@ export class DaemonEventBus {
         this.drainSingleSubscriber(sub);
         if (!sub.active) return;
       }
-      this.enqueueForSubscriber(sub, {
-        envelope: record.envelope,
-        serialized: record.serialized,
-        serializedBuffer: record.serializedBuffer,
-        serializedBytes: record.serializedBytes,
-      });
+      this.enqueueForSubscriber(sub, record);
     }
   }
 
@@ -1206,18 +1223,12 @@ export class DaemonEventBus {
         sub.pendingLag = null;
         sub.droppedCount = 0;
         sub.resyncRequired = true;
-        sub.onLagged?.(lag);
+        sub.onLagged?.(lag, this.subscriptionCursor(sub));
       }
 
-      while (sub.active && this.mailboxSize(sub) > 0 && (!sub.canAccept || sub.canAccept())) {
-        if (sub.pendingLag) {
-          const lag = sub.pendingLag;
-          sub.pendingLag = null;
-          sub.droppedCount = 0;
-          sub.resyncRequired = true;
-          sub.onLagged?.(lag);
-          if (!sub.active) break;
-        }
+      while (sub.active && !sub.resyncRequired && this.mailboxSize(sub) > 0) {
+        if (sub.canAccept && !sub.canAccept()) break;
+        if (!sub.active || sub.resyncRequired) break;
         const next = this.shiftMailbox(sub)!;
         this.releaseQueuedBytes(sub, next.serializedBytes);
         if (next.envelope.seq <= sub.lastDeliveredSeq) continue;

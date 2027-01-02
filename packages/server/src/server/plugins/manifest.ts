@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { EVENT_TOPIC_MAX_BYTES } from "@getpaseo/protocol/events";
 import { DaemonPermissionSchema } from "@getpaseo/protocol/daemon-permissions";
 import { PluginIdSchema, PluginRequirementsSchema } from "@getpaseo/protocol/plugin-config";
 import {
@@ -36,11 +37,11 @@ const WasmManifest = z
   })
   .refine(({ ui, server }) => ui || server, "Missing WASM role");
 const PluginEventSubscriptionManifestSchema = z.strictObject({
-  pattern: z.string().min(1).max(128),
+  pattern: z.string().min(1).max(EVENT_TOPIC_MAX_BYTES),
   maxBatch: z.number().int().min(1).max(64).default(16),
 });
 const PluginEventsManifestSchema = z.strictObject({
-  publishes: z.array(z.string().min(1).max(128)).max(32).optional(),
+  publishes: z.array(z.string().min(1).max(EVENT_TOPIC_MAX_BYTES)).max(32).optional(),
   subscribes: z.array(PluginEventSubscriptionManifestSchema).max(16).optional(),
   permissions: z.array(DaemonPermissionSchema).max(16).optional(),
 });

@@ -4,14 +4,21 @@ import { PluginIdSchema } from "@getpaseo/protocol/plugin-config";
 import { raceAbort } from "../../utils/race-abort.js";
 import { restoreLegacyPluginStorage } from "./legacy-storage.js";
 import { readDaemonPluginManifest, type PluginManifest } from "./manifest.js";
-import { WasmServerHost } from "./wasm-server-host.js";
+import {
+  encodeWasmEventBatch,
+  WASM_EVENT_BATCH_MAX_BYTES,
+  WasmServerHost,
+  type WasmEventEmitItem,
+} from "./wasm-server-host.js";
 import type { WasmLoopbackHttpBridge } from "./wasm-loopback-http.js";
 import type {
   DaemonEventBus,
   EventBusSubscriptionHandle,
   PluginLifecycleBridgeEvent,
+  PublishedEventFrame,
+  PublishEventInput,
 } from "../events/index.js";
-import type { EventEnvelope, EventLaggedFrame } from "@getpaseo/protocol/events";
+import type { EventLaggedFrame } from "@getpaseo/protocol/events";
 import {
   RnUiBridgeHost,
   synthesizeRnClientBridgeBundle,
@@ -715,6 +722,24 @@ function send(child: PluginChild, message: PluginProcessRequest): Promise<void> 
       resolve();
     });
   });
+}
+
+function boundedWasmEventBatch(
+  subscriptionId: string,
+  pending: readonly PublishedEventFrame[],
+  maxBatch: number,
+) {
+  const batch = [];
+  let bytes = Buffer.byteLength(encodeWasmEventBatch(subscriptionId, []));
+  for (const frame of pending) {
+    const frameBytes = frame.serializedBytes + (batch.length > 0 ? 1 : 0);
+    if (bytes + frameBytes > WASM_EVENT_BATCH_MAX_BYTES || batch.length >= maxBatch) break;
+    bytes += frameBytes;
+    batch.push(frame.envelope);
+  }
+  if (batch.length === 0) throw new Error("WASM event exceeds batch byte budget");
+
+  return batch;
 }
 
 export class PluginRuntime {
@@ -3245,18 +3270,19 @@ export class PluginRuntime {
     for (const entry of subscribes) {
       const maxBatch = Math.max(1, Math.min(64, entry.maxBatch ?? 16));
       const maxPending = maxBatch * 4;
-      const pendingBatch: EventEnvelope[] = [];
+      const pendingBatch: PublishedEventFrame[] = [];
       let pendingLag: EventLaggedFrame | null = null;
       let overflowDropped = 0;
       let scheduled = false;
       let flushing = false;
+      let parked = false;
       let subscriptionId = "";
 
       const isSameIncarnation = (): boolean =>
         this.plugins.get(loaded.id)?.instanceId === incarnationId;
 
       const scheduleFlush = (): void => {
-        if (scheduled || flushing || !isSameIncarnation()) return;
+        if (scheduled || flushing || parked || !isSameIncarnation()) return;
         scheduled = true;
         queueMicrotask(() => {
           scheduled = false;
@@ -3264,37 +3290,27 @@ export class PluginRuntime {
         });
       };
 
-      const publishEmits = (
-        emits: ReadonlyArray<{
-          readonly topic: string;
-          readonly payload?: unknown;
-          readonly workspaceId?: string;
-          readonly agentId?: string;
-          readonly schemaVersion?: number;
-        }>,
-        nextCausalDepth: number,
-      ): void => {
-        // Recheck active plugin instance/incarnation AFTER await before emitting any events.
-        if (!isSameIncarnation()) return;
+      const toPublishInput = (
+        emitted: WasmEventEmitItem,
+        causalDepth: number,
+      ): PublishEventInput => ({
+        ...emitted,
+        source: { kind: "plugin", pluginId: loaded.id },
+        causalDepth,
+        strictSizeCap: true,
+      });
+
+      const validateEmits =
+        (depth: number) =>
+        (emits: readonly WasmEventEmitItem[]): void => {
+          if (!isSameIncarnation()) throw new Error("WASM plugin incarnation changed");
+          for (const emitted of emits) eventBus.validatePublish(toPublishInput(emitted, depth));
+        };
+
+      const publishEmits = (emits: readonly WasmEventEmitItem[], depth: number): void => {
         for (const emitted of emits) {
-          try {
-            eventBus.publish({
-              topic: emitted.topic,
-              source: { kind: "plugin", pluginId: loaded.id },
-              payload: emitted.payload,
-              workspaceId: emitted.workspaceId,
-              agentId: emitted.agentId,
-              schemaVersion: emitted.schemaVersion,
-              causalDepth: nextCausalDepth,
-              strictSizeCap: true,
-            });
-          } catch (error) {
-            this.appendLog(
-              loaded.id,
-              "stderr",
-              `[events] Rejected WASM event emit "${emitted.topic}": ${describeError(error)}`,
-            );
-          }
+          if (!isSameIncarnation()) return;
+          eventBus.publish(toPublishInput(emitted, depth));
         }
       };
 
@@ -3307,48 +3323,49 @@ export class PluginRuntime {
               const lag = pendingLag;
               pendingLag = null;
               overflowDropped = 0;
-              const ctrlResult = await wasm.dispatchLagControl(subscriptionId, lag);
+              const ctrlResult = await wasm.dispatchLagControl(
+                subscriptionId,
+                lag,
+                undefined,
+                validateEmits(1),
+              );
               publishEmits(ctrlResult.emit, 1);
               if (!isSameIncarnation()) break;
             }
             if (pendingBatch.length === 0) break;
 
-            // Peek without splicing before await; advance ONLY up to validated ackSeq.
-            const batch = pendingBatch.slice(0, maxBatch);
-            const maxBatchCausalDepth = batch.reduce(
-              (max, ev) => Math.max(max, ev.causalDepth ?? 0),
-              0,
+            const batch = boundedWasmEventBatch(subscriptionId, pendingBatch, maxBatch);
+            const depth =
+              1 + batch.reduce((max, event) => Math.max(max, event.causalDepth ?? 0), 0);
+            const result = await wasm.dispatchEvents(
+              subscriptionId,
+              batch,
+              undefined,
+              validateEmits(depth),
             );
-            const result = await wasm.dispatchEvents(subscriptionId, batch);
             if (!isSameIncarnation()) break;
-
-            const ackCutoff =
-              result.ackSeq !== undefined ? result.ackSeq : batch[batch.length - 1].seq;
+            if (!batch.some((event) => event.seq === result.ackSeq)) {
+              throw new Error("WASM guest did not acknowledge an event in the batch");
+            }
             let ackedCount = 0;
             while (
               ackedCount < pendingBatch.length &&
-              pendingBatch[ackedCount].seq <= ackCutoff
+              pendingBatch[ackedCount].envelope.seq <= result.ackSeq
             ) {
               ackedCount++;
             }
-            if (ackedCount > 0) {
-              pendingBatch.splice(0, ackedCount);
-            } else {
-              this.appendLog(
-                loaded.id,
-                "stderr",
-                `[events] WASM guest did not advance ackSeq (${ackCutoff} < ${batch[0].seq}); pausing batch flush`,
-              );
-              break;
-            }
-
-            publishEmits(result.emit, maxBatchCausalDepth + 1);
+            pendingBatch.splice(0, ackedCount);
+            publishEmits(result.emit, depth);
           }
         } catch (error) {
+          // Park this subscription until the plugin is reloaded.
+          parked = true;
+          pendingBatch.length = 0;
+          pendingLag = null;
           this.appendLog(
             loaded.id,
             "stderr",
-            `[events] WASM event delivery failed for "${entry.pattern}": ${describeError(error)}`,
+            `[events] WASM event delivery parked for "${entry.pattern}": ${describeError(error)}`,
           );
         } finally {
           flushing = false;
@@ -3365,7 +3382,7 @@ export class PluginRuntime {
           pluginId: loaded.id,
           principalId: `plugin:${loaded.id}`,
           onEvent: (frame) => {
-            if (!isSameIncarnation()) return;
+            if (parked || !isSameIncarnation()) return;
             if (pendingBatch.length >= maxPending) {
               // Never drop silently: drop oldest un-acked event and record explicit lag control frame.
               pendingBatch.shift();
@@ -3375,15 +3392,15 @@ export class PluginRuntime {
                 reason: "slow_consumer",
                 busEpoch: eventBus.busEpoch,
                 dropped: overflowDropped,
-                nextSeq: pendingBatch[0]?.seq ?? frame.envelope.seq,
+                nextSeq: pendingBatch[0]?.envelope.seq ?? frame.envelope.seq,
                 resyncRequired: true,
               };
             }
-            pendingBatch.push(frame.envelope);
+            pendingBatch.push(frame);
             scheduleFlush();
           },
           onLagged: (lagged) => {
-            if (!isSameIncarnation()) return;
+            if (parked || !isSameIncarnation()) return;
             pendingLag = lagged;
             scheduleFlush();
           },

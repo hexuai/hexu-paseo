@@ -1,3 +1,4 @@
+import type { EventCursor, EventSequence } from "@getpaseo/protocol/events";
 import { appendFileChunk, type FileReadBuffer } from "./file-read-buffer.js";
 import {
   DiffStreamRouter,
@@ -3822,6 +3823,7 @@ export class DaemonClientCore {
       requestId?: string;
       timeout?: number;
       signal?: AbortSignal;
+      prepareQuery?: () => Record<string, unknown>;
       validateSnapshot?: (payload: CorrelatedResponsePayload<T>) => void;
     },
   ): OwnedSubscription<CorrelatedResponsePayload<T>> {
@@ -3835,7 +3837,11 @@ export class DaemonClientCore {
         if (query.type === "plugin.rpc.subscribe.request") this.requirePluginSubscriptions();
         if (query.type === "access.accounts.list.request") this.requireAccessObservation();
         const requestId = this.createRequestId(options?.requestId);
-        const request = this.codec.parseInbound({ ...query, requestId });
+        const request = this.codec.parseInbound({
+          ...query,
+          ...options?.prepareQuery?.(),
+          requestId,
+        });
         try {
           return await this.sendCorrelatedRequest<T, CorrelatedResponsePayload<T>>({
             message: request,
@@ -3920,16 +3926,11 @@ export class DaemonClientCore {
 
   eventsList(options?: {
     pattern?: string;
-    sinceSeq?: number;
-    afterSeq?: number;
+    sinceSeq?: EventSequence;
+    afterSeq?: EventSequence;
     busEpoch?: string;
     scopeFilterFingerprint?: string;
-    cursor?: {
-      busEpoch: string;
-      generation?: number;
-      scopeFilterFingerprint: string;
-      deliveredSeq: number;
-    };
+    cursor?: EventCursor;
     limit?: number;
     workspaceId?: string;
     agentId?: string;
@@ -3951,29 +3952,38 @@ export class DaemonClientCore {
     options: {
       pattern?: string;
       patterns?: string[];
-      sinceSeq?: number;
-      afterSeq?: number;
+      sinceSeq?: EventSequence;
+      afterSeq?: EventSequence;
       busEpoch?: string;
       scopeFilterFingerprint?: string;
-      cursor?: {
-        busEpoch: string;
-        generation?: number;
-        scopeFilterFingerprint: string;
-        deliveredSeq: number;
-      };
+      cursor?: EventCursor;
+      getResumeCursor?: () => EventCursor | undefined;
       workspaceId?: string;
       agentId?: string;
       signal?: AbortSignal;
     } = {},
   ): OwnedSubscription<CorrelatedResponsePayload<"events.subscribe.response">> {
-    const { signal, ...query } = options;
+    const { signal, getResumeCursor, ...query } = options;
     return this.observe(
       "events.subscribe.response",
       {
         type: "events.subscribe.request",
         ...query,
       },
-      { signal },
+      {
+        signal,
+        prepareQuery:
+          getResumeCursor &&
+          (() => {
+            const cursor = getResumeCursor();
+            if (!cursor) return {};
+            // COMPAT(eventCursor): earlier daemons only accept safe integers on resume.
+            const seq = Number(cursor.deliveredSeq);
+            return {
+              cursor: Number.isSafeInteger(seq) ? { ...cursor, deliveredSeq: seq } : cursor,
+            };
+          }),
+      },
     );
   }
 
@@ -3994,9 +4004,9 @@ export class DaemonClientCore {
     input: {
       subscriptionId: string;
       busEpoch: string;
-      generation?: number;
+      generation: number;
       scopeFilterFingerprint?: string;
-      deliveredSeq: number;
+      deliveredSeq: EventSequence;
       resyncComplete?: boolean;
       resyncToken?: string;
     },
@@ -4008,7 +4018,7 @@ export class DaemonClientCore {
         type: "events.ack.request",
         subscriptionId: input.subscriptionId,
         busEpoch: input.busEpoch,
-        ...(input.generation !== undefined ? { generation: input.generation } : {}),
+        generation: input.generation,
         ...(input.scopeFilterFingerprint !== undefined
           ? { scopeFilterFingerprint: input.scopeFilterFingerprint }
           : {}),
