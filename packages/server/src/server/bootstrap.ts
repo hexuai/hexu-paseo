@@ -582,6 +582,7 @@ export interface PaseoDaemon {
     handoverEpoch?: number;
     candidateId?: string;
     predecessorCasVersion?: number;
+    casVersion?: number;
   }>;
   quiesceForHandover(options?: {
     handoverEpoch?: number;
@@ -1016,6 +1017,7 @@ async function assemblePaseoDaemon({
         // daemon permissions, and with provider/filesystem/shell tools denied unless explicitly granted.
         const sandboxCwd = path.join(tmpdir(), "hexu-loopback-http-sandbox");
         await mkdir(sandboxCwd, { recursive: true, mode: 0o700 });
+        signal?.throwIfAborted();
         const agent = await agentManager.createAgent(
           {
             provider: turnRequest.provider,
@@ -1043,6 +1045,7 @@ async function assemblePaseoDaemon({
           },
         );
         try {
+          signal?.throwIfAborted();
           let emittedText = "";
           let usage:
             | { promptTokens?: number; completionTokens?: number; totalTokens?: number }
@@ -1386,16 +1389,7 @@ async function assemblePaseoDaemon({
   let quiescedHandoverEpoch: number | null = null;
   let quiescedCandidateId: string | null = null;
   let quiescedPredecessorCas: number | null = null;
-  let warmActivationPromise: Promise<{
-    activated: boolean;
-    pid: number;
-    listen: string | null;
-    serverId: string;
-    ownerEndpoint?: string;
-    handoverEpoch?: number;
-    candidateId?: string;
-    predecessorCasVersion?: number;
-  }> | null = null;
+  let warmActivationPromise: ReturnType<typeof activateLive> | null = null;
   let warmQuiesced = false;
   let warmQuiescePromise: Promise<{
     quiesced: boolean;
@@ -1470,7 +1464,7 @@ async function assemblePaseoDaemon({
 
   const getWarmStatus = () => {
     const plugins = pluginRuntime.getWarmReadiness();
-    const ready = !stopping && wsServer !== null && plugins.ready;
+    const ready = !stopping && activateLiveFn !== null && ((warmStandby && !warmActivated) || plugins.ready);
     return {
       ready,
       standby: !warmActivated,
@@ -1489,7 +1483,7 @@ async function assemblePaseoDaemon({
 
   const waitForWarmStatus = async (timeoutMs: number, signal?: AbortSignal) => {
     const deadlineMs = Date.now() + timeoutMs;
-    if (wsServer === null && !stopping && !signal?.aborted) {
+    if (activateLiveFn === null && !stopping && !signal?.aborted) {
       let timer: ReturnType<typeof setTimeout> | null = null;
       await Promise.race([
         wsServerReady,
@@ -1505,7 +1499,7 @@ async function assemblePaseoDaemon({
       ]);
       if (timer) clearTimeout(timer);
     }
-    if (!stopping && !signal?.aborted) {
+    if ((!warmStandby || warmActivated) && !stopping && !signal?.aborted) {
       const remaining = Math.max(0, deadlineMs - Date.now());
       await pluginRuntime.waitForWarmReady({ timeoutMs: remaining, signal });
     }
@@ -1549,149 +1543,79 @@ async function assemblePaseoDaemon({
       });
     });
 
+  const activationResponse = () => ({
+    activated: true,
+    pid: process.pid,
+    listen: boundListenTarget ? formatListenTarget(boundListenTarget) : null,
+    serverId,
+    ...(ownerListener?.endpoint ? { ownerEndpoint: ownerListener.endpoint } : {}),
+    ...(activeHandoverEpoch !== null ? { handoverEpoch: activeHandoverEpoch } : {}),
+    ...(activeCandidateId !== null ? { candidateId: activeCandidateId } : {}),
+    ...(activePredecessorCas !== null
+      ? { predecessorCasVersion: activePredecessorCas, casVersion: activePredecessorCas + 1 }
+      : {}),
+  });
+
+  async function activateLive() {
+    if (!activateLiveFn || stopping || warmQuiescePromise) {
+      throw new Error("Warm-standby daemon is unavailable for activation");
+    }
+    await activateLiveFn();
+    await config.onWarmActivated?.();
+    warmActivated = true;
+    return activationResponse();
+  }
+
   const activate = async (options?: {
     handoverEpoch?: number;
     candidateId?: string;
     predecessorCasVersion?: number;
   }) => {
-    const requestedEpoch = options?.handoverEpoch;
-    const requestedCandidate = options?.candidateId;
-    const requestedPredCas = options?.predecessorCasVersion;
+    if (!warmStandby) return activationResponse();
+
+    const { handoverEpoch, candidateId, predecessorCasVersion } = options ?? {};
     if (
-      requestedEpoch !== undefined &&
-      (!Number.isSafeInteger(requestedEpoch) || requestedEpoch <= 0)
+      handoverEpoch === undefined || !Number.isSafeInteger(handoverEpoch) || handoverEpoch <= 0 ||
+      !candidateId || !/^[a-zA-Z0-9._-]{1,128}$/.test(candidateId) ||
+      predecessorCasVersion === undefined || !Number.isSafeInteger(predecessorCasVersion + 1) ||
+      predecessorCasVersion < 0
     ) {
-      throw new Error("Invalid handoverEpoch: expected a positive integer");
+      throw Object.assign(new Error("Activation requires a complete handover ownership tuple"), {
+        statusCode: 409,
+      });
     }
-    if (
-      requestedPredCas !== undefined &&
-      (!Number.isSafeInteger(requestedPredCas) || requestedPredCas < 0)
-    ) {
-      throw new Error("Invalid predecessorCasVersion: expected a non-negative integer");
-    }
-    if (
-      requestedEpoch !== undefined &&
-      activeHandoverEpoch !== null &&
-      requestedEpoch < activeHandoverEpoch
-    ) {
-      const err = new Error(
-        `Stale handoverEpoch ${requestedEpoch} (active epoch is ${activeHandoverEpoch})`,
-      );
-      (err as Error & { statusCode?: number }).statusCode = 409;
-      throw err;
+
+    let receipt: Record<string, unknown> | null;
+    try {
+      receipt = JSON.parse(await readFile(path.join(config.paseoHome, "handover-commit.json"), "utf8"));
+    } catch (cause) {
+      throw Object.assign(new Error("Cannot read durable handover ownership receipt", { cause }), {
+        statusCode: 409,
+      });
     }
     if (
-      requestedEpoch !== undefined &&
-      requestedCandidate !== undefined &&
-      activeHandoverEpoch === requestedEpoch &&
-      activeCandidateId !== null &&
-      activeCandidateId !== requestedCandidate
+      receipt?.status !== "committed" ||
+      receipt.handoverEpoch !== handoverEpoch ||
+      receipt.candidateId !== candidateId ||
+      receipt.predecessorCasVersion !== predecessorCasVersion ||
+      receipt.casVersion !== predecessorCasVersion + 1 ||
+      (activeCandidateId !== null &&
+        (activeCandidateId !== candidateId ||
+          activeHandoverEpoch !== handoverEpoch ||
+          activePredecessorCas !== predecessorCasVersion))
     ) {
-      const err = new Error(
-        `Conflicting candidateId for handoverEpoch ${requestedEpoch}`,
-      );
-      (err as Error & { statusCode?: number }).statusCode = 409;
-      throw err;
+      throw Object.assign(new Error("Durable committed owner does not match activation tuple"), {
+        statusCode: 409,
+      });
     }
-    if (warmActivated) {
-      if (requestedEpoch !== undefined && (activeHandoverEpoch === null || requestedEpoch > activeHandoverEpoch)) {
-        activeHandoverEpoch = requestedEpoch;
-      }
-      if (requestedCandidate !== undefined && activeCandidateId === null) {
-        activeCandidateId = requestedCandidate;
-      }
-      if (requestedPredCas !== undefined && activePredecessorCas === null) {
-        activePredecessorCas = requestedPredCas;
-      }
-      return {
-        activated: true,
-        pid: process.pid,
-        listen: boundListenTarget ? formatListenTarget(boundListenTarget) : null,
-        serverId,
-        ...(ownerListener?.endpoint ? { ownerEndpoint: ownerListener.endpoint } : {}),
-        ...(activeHandoverEpoch !== null ? { handoverEpoch: activeHandoverEpoch } : {}),
-        ...(activeCandidateId !== null ? { candidateId: activeCandidateId } : {}),
-        ...(activePredecessorCas !== null ? { predecessorCasVersion: activePredecessorCas } : {}),
-      };
+
+    if (!activateLiveFn || stopping || warmQuiescePromise) {
+      throw new Error("Warm-standby daemon is unavailable for activation");
     }
-    warmActivationPromise ??= (async () => {
-      if (!activateLiveFn) {
-        throw new Error("Warm-standby daemon has not finished initializing");
-      }
-      // Enforce durable CAS ownership fence when a handover-commit.json record exists on disk:
-      // refuse activation if the record was aborted or claimed/committed by another candidate.
-      if (requestedCandidate !== undefined || requestedPredCas !== undefined) {
-        const receiptPath = path.join(config.paseoHome, "handover-commit.json");
-        const rawReceipt = await readFile(receiptPath, "utf8").catch(() => null);
-        if (rawReceipt !== null) {
-          let parsed: Record<string, unknown>;
-          try {
-            parsed = JSON.parse(rawReceipt) as Record<string, unknown>;
-          } catch {
-            const err = new Error("Corrupt durable handover-commit.json receipt");
-            (err as Error & { statusCode?: number }).statusCode = 409;
-            throw err;
-          }
-          const status = parsed.status;
-          const ownerCandidate = parsed.candidateId;
-          const ownerEpoch = parsed.handoverEpoch;
-          const ownerPredCas = parsed.predecessorCasVersion;
-          if (status !== "claiming" && status !== "committed") {
-            const err = new Error(
-              `Durable handover receipt is ${String(status)}; refusing activation`,
-            );
-            (err as Error & { statusCode?: number }).statusCode = 409;
-            throw err;
-          }
-          if (requestedCandidate !== undefined && ownerCandidate !== requestedCandidate) {
-            const err = new Error(
-              `Durable handover receipt belongs to candidate ${String(ownerCandidate)}, not ${requestedCandidate}`,
-            );
-            (err as Error & { statusCode?: number }).statusCode = 409;
-            throw err;
-          }
-          if (requestedEpoch !== undefined && ownerEpoch !== requestedEpoch) {
-            const err = new Error(
-              `Durable handover receipt epoch ${String(ownerEpoch)} does not match ${requestedEpoch}`,
-            );
-            (err as Error & { statusCode?: number }).statusCode = 409;
-            throw err;
-          }
-          if (requestedPredCas !== undefined && ownerPredCas !== requestedPredCas) {
-            const err = new Error(
-              `Durable handover receipt predecessorCasVersion ${String(ownerPredCas)} does not match ${requestedPredCas}`,
-            );
-            (err as Error & { statusCode?: number }).statusCode = 409;
-            throw err;
-          }
-        }
-      }
-      if (requestedEpoch !== undefined) {
-        activeHandoverEpoch = requestedEpoch;
-      }
-      if (requestedCandidate !== undefined) {
-        activeCandidateId = requestedCandidate;
-      }
-      if (requestedPredCas !== undefined) {
-        activePredecessorCas = requestedPredCas;
-      }
-      await activateLiveFn();
-      warmActivated = true;
-      await config.onWarmActivated?.();
-      return {
-        activated: true,
-        pid: process.pid,
-        listen: boundListenTarget ? formatListenTarget(boundListenTarget) : null,
-        serverId,
-        ...(ownerListener?.endpoint ? { ownerEndpoint: ownerListener.endpoint } : {}),
-        ...(activeHandoverEpoch !== null ? { handoverEpoch: activeHandoverEpoch } : {}),
-        ...(activeCandidateId !== null ? { candidateId: activeCandidateId } : {}),
-        ...(activePredecessorCas !== null ? { predecessorCasVersion: activePredecessorCas } : {}),
-      };
-    })().catch((err) => {
-      warmActivationPromise = null;
-      throw err;
-    });
+    activeHandoverEpoch = handoverEpoch;
+    activeCandidateId = candidateId;
+    activePredecessorCas = predecessorCasVersion;
+    warmActivationPromise ??= activateLive();
     return await warmActivationPromise;
   };
 
@@ -2268,15 +2192,17 @@ async function assemblePaseoDaemon({
       );
       try {
         const raw = await readFile(manifestPath, "utf8");
-        const parsed = JSON.parse(raw) as { agentId?: unknown; status?: unknown };
-        return (
-          parsed.agentId === record.id &&
-          (parsed.status === "frozen" ||
-            parsed.status === "checkpointed" ||
-            parsed.status === "preparing")
-        );
-      } catch {
-        return false;
+        const parsed = JSON.parse(raw) as { agentId?: unknown; status?: unknown } | null;
+        if (
+          parsed?.agentId !== record.id ||
+          !["frozen", "checkpointed", "preparing"].includes(String(parsed.status))
+        ) {
+          throw new Error("Unknown freeze checkpoint manifest");
+        }
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw err;
       }
     },
   });
@@ -2306,14 +2232,16 @@ async function assemblePaseoDaemon({
   // Its pass runs Git in project directories and writes the registries, so both teardown paths
   // wait for it before they close the database and hand those directories back.
   let reconciliationDisposal: Promise<void> | null = null;
-  const disposeWorkspaceReconciliation = () =>
+  const stopWorkspaceReconciliation = () =>
     (reconciliationDisposal ??= withTimeout({
       promise: workspaceReconciliation.dispose(),
       timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
       label: "finish workspace reconciliation",
-    }).catch((error) =>
+    }));
+  const disposeWorkspaceReconciliation = () =>
+    stopWorkspaceReconciliation().catch((error) =>
       logger.warn({ err: error }, "Workspace reconciliation did not finish before shutdown"),
-    ));
+    );
 
   // All storage migrations, restart-recovery queueing, workspace registry writes, and
   // worktree/Git reconciliation run here. In warm-standby mode this entire block stays
@@ -3311,6 +3239,7 @@ async function assemblePaseoDaemon({
   logger.info({ elapsed: elapsed() }, "Bootstrap complete, ready to start listening");
 
   let stopping = false;
+  let scheduledStartup: Promise<void> | undefined;
 
   const start = async () => {
     let mainStarted = false;
@@ -3525,14 +3454,11 @@ async function assemblePaseoDaemon({
               await wsServer.initializeReceiptStores();
             }
             pluginRuntime.bindPaseoSessionHost(wsServer);
-            const [pluginStartResult] = await Promise.allSettled([
-              pluginRuntime.start(),
-              terminalWorkerReady,
-            ]);
-            if (pluginStartResult.status === "rejected") {
-              throw pluginStartResult.reason;
-            }
-            const pendingPluginStarts = pluginRuntime.pendingStarts;
+            const startPlugins = async () => {
+              const [result] = await Promise.allSettled([pluginRuntime.start(), terminalWorkerReady]);
+              if (result.status === "rejected") throw result.reason;
+            };
+            if (!warmStandby) await startPlugins();
             // Scheduled runs recover after takeover so kept agents are preserved, then start.
             const startSchedules = async () => {
               await scheduleService.recover();
@@ -3566,16 +3492,19 @@ async function assemblePaseoDaemon({
                   waitForResume: (agentId) =>
                     restartRecovery.waitForResume(agentId, new AbortController().signal),
                 });
+                await startPlugins();
                 await bindOwnerListener();
                 wsServer?.startLocalListeners();
               }
+              const pendingPluginStarts = pluginRuntime.pendingStarts;
               if (pendingPluginStarts) {
-                void (async () => {
+                scheduledStartup = (async () => {
                   await pendingPluginStarts;
-                  if (stopping) return;
+                  if (stopping || warmQuiescePromise) return;
                   restartRecovery.resumePending();
                   await startSchedules();
-                })().catch((error) => {
+                })();
+                void scheduledStartup.catch((error) => {
                   logger.error({ err: error }, "Failed to start schedules after plugins");
                 });
               } else {
@@ -3755,29 +3684,38 @@ async function assemblePaseoDaemon({
     }
     warmQuiescePromise ??= (async () => {
       config.onWarmQuiesced?.();
-      await daemonConfigStore.stopWatching().catch(() => undefined);
       restartRecovery.close();
       scriptHealthMonitor.stop();
-      void disposeWorkspaceReconciliation();
-      await Promise.allSettled([
-        wsServer?.broadcastHandoverAndPrepareShutdown({
+      const barriers = [
+        ["configuration watcher", () => daemonConfigStore.stopWatching()],
+        ["workspace reconciliation", stopWorkspaceReconciliation],
+        ["client sessions", () => wsServer?.broadcastHandoverAndPrepareShutdown({
           retryAfterMs: 0,
           reason: "warm_handover",
-        }) ?? Promise.resolve(),
-        mcpServer.stop().catch(() => undefined),
-        hubRelationships.stop().catch(() => undefined),
-        changeRequestWatches.close().catch(() => undefined),
-        agentSubscriptions.close().catch(() => undefined),
-        scheduleService.stop().catch(() => undefined),
-        relayRuntime.stop().catch(() => undefined),
-      ]);
-      if (lanServices) {
-        await Promise.allSettled([
-          lanServices.discovery.stop().catch(() => undefined),
-          lanServices.pairing.stop().catch(() => undefined),
-        ]);
-        lanServices = null;
-      }
+        })],
+        ["MCP", () => mcpServer.stop()],
+        ["hub relationships", () => hubRelationships.stop()],
+        ["change request watches", () => changeRequestWatches.close()],
+        ["agent subscriptions", () => agentSubscriptions.close()],
+        ["relay", () => relayRuntime.stop()],
+        ["extra listeners", () => listeners.stop()],
+        ["internal agent listener", () => loopbackAgentEndpoint?.stop()],
+        ["LAN discovery", () => lanServices?.discovery.stop()],
+        ["LAN pairing", () => lanServices?.pairing.stop()],
+        ["schedules", async () => {
+          await scheduledStartup;
+          await scheduleService.stop({ drain: true });
+        }],
+      ] as const;
+      const outcomes = await Promise.allSettled(barriers.map(async ([, stop]) => stop()));
+      const failures = outcomes.flatMap((outcome, index) =>
+        outcome.status === "rejected"
+          ? [`${barriers[index]![0]}: ${String(outcome.reason)}`]
+          : [],
+      );
+      if (failures.length > 0) throw new Error(failures.join("; "));
+      lanServices = null;
+      await wsServer?.agentMessages.close();
       agentManager.prepareForShutdown();
       await restartRecovery.captureRunningAgents();
       if (process.platform !== "win32") {
@@ -3788,15 +3726,13 @@ async function assemblePaseoDaemon({
           await agentProcesses.detachForHandover(preservedAgentIds);
         }
       }
+      await closeAllAgents(logger, agentManager, { strict: true });
+      await agentManager.flushForShutdown();
+      await pluginRuntime.drainEvents();
+      await pluginRuntime.stopAllPlugins();
       await agentStorage.flush();
-      try {
-        database.flush();
-      } catch (err) {
-        logger.debug({ err }, "WAL checkpoint skipped during warm handover quiesce");
-      }
-      await terminalManager.detach().catch((err) => {
-        logger.warn({ err }, "Terminal detach failed during warm handover quiesce");
-      });
+      database.flush();
+      await terminalManager.detach();
       await ownerListener?.close();
       ownerListener = null;
       if (requestedEpoch !== undefined) {
@@ -3818,10 +3754,7 @@ async function assemblePaseoDaemon({
           ? { predecessorCasVersion: quiescedPredecessorCas }
           : {}),
       };
-    })().catch((err) => {
-      warmQuiescePromise = null;
-      throw err;
-    });
+    })();
     return await warmQuiescePromise;
   };
 
@@ -3871,7 +3804,7 @@ async function assemblePaseoDaemon({
         logger.warn({ err: error }, "Agent message dispatches did not finish before shutdown"),
       );
       agentManager.prepareForShutdown();
-      if (warmActivated) {
+      if (warmActivated && !warmQuiesced) {
         await restartRecovery.captureRunningAgents();
       }
       let preservedServerPids: Set<number> | undefined;
@@ -4024,7 +3957,11 @@ async function assemblePaseoDaemon({
  */
 const AGENT_CLOSE_TIMEOUT_MS = 5_000;
 
-async function closeAllAgents(logger: Logger, agentManager: AgentManager): Promise<void> {
+async function closeAllAgents(
+  logger: Logger,
+  agentManager: AgentManager,
+  options?: { strict?: boolean },
+): Promise<void> {
   const agents = agentManager.listAgents({ includeInternal: true });
   await Promise.all(
     agents.map(async (agent) => {
@@ -4035,6 +3972,7 @@ async function closeAllAgents(logger: Logger, agentManager: AgentManager): Promi
           label: `close agent ${agent.id}`,
         });
       } catch (err) {
+        if (options?.strict) throw err;
         logger.error({ err, agentId: agent.id }, "Failed to close agent");
       }
     }),

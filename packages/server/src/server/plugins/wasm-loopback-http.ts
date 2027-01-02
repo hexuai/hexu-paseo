@@ -408,6 +408,7 @@ export class WasmLoopbackHttpController {
   private readonly activeControllers = new Set<AbortController>();
   private readonly requestTimestampsMs: number[] = [];
   private readonly tokenUsageLog: Array<{ atMs: number; tokens: number }> = [];
+  private reservedTokens = 0;
   private readonly caller: DaemonCaller;
   private warnedGuestEnvKeys = false;
   private closed = false;
@@ -587,50 +588,11 @@ export class WasmLoopbackHttpController {
       return;
     }
 
-    // Host-side Bearer authentication (fail-closed by default).
-    // Raw secrets are resolved and compared strictly on the host and never enter WASM memory.
-    let authenticated = false;
-    if (this.grant.requireAuth) {
-      const expectedToken = this.bridge.resolveBearerToken
-        ? await this.bridge.resolveBearerToken(this.grant)
-        : resolveHostSecretRef(this.grant.authSecretRef);
-      if (typeof expectedToken !== "string" || expectedToken.length === 0) {
-        res.writeHead(503, { "content-type": "application/json" });
-        res.end('{"error":"Loopback HTTP authentication secret is not configured on host"}');
-        return;
-      }
-      const authHeader =
-        typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
-      if (!verifyBearerHeader(authHeader, expectedToken)) {
-        res.writeHead(401, { "content-type": "application/json" });
-        res.end('{"error":"Unauthorized"}');
-        return;
-      }
-      authenticated = true;
-    }
-
-    // Enforce bounded concurrency and per-minute request rate BEFORE invoking WASM.
-    const now = this.nowMs();
-    this.pruneRateWindows(now);
     if (this.activeControllers.size >= this.grant.maxConcurrency) {
       res.writeHead(429, { "content-type": "application/json" });
       res.end('{"error":"Loopback HTTP concurrency limit exceeded"}');
       return;
     }
-    if (this.requestTimestampsMs.length >= this.grant.maxRequestsPerMinute) {
-      res.writeHead(429, { "content-type": "application/json" });
-      res.end('{"error":"Loopback HTTP request rate limit exceeded"}');
-      return;
-    }
-    this.requestTimestampsMs.push(now);
-
-    const body = await readBoundedBody(req);
-    if (body === null) {
-      res.writeHead(413, { "content-type": "application/json" });
-      res.end('{"error":"Request body too large"}');
-      return;
-    }
-
     const controller = new AbortController();
     this.activeControllers.add(controller);
     const requestId = randomUUID();
@@ -644,6 +606,45 @@ export class WasmLoopbackHttpController {
     res.on("close", onClose);
 
     try {
+      // Host-side Bearer authentication (fail-closed by default).
+      // Raw secrets are resolved and compared strictly on the host and never enter WASM memory.
+      let authenticated = false;
+      if (this.grant.requireAuth) {
+        const expectedToken = this.bridge.resolveBearerToken
+          ? await this.bridge.resolveBearerToken(this.grant)
+          : resolveHostSecretRef(this.grant.authSecretRef);
+        if (typeof expectedToken !== "string" || expectedToken.length === 0) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end('{"error":"Loopback HTTP authentication secret is not configured on host"}');
+          return;
+        }
+        const authHeader =
+          typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+        if (!verifyBearerHeader(authHeader, expectedToken)) {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end('{"error":"Unauthorized"}');
+          return;
+        }
+        authenticated = true;
+      }
+
+      if (controller.signal.aborted) return;
+      const now = this.nowMs();
+      this.pruneRateWindows(now);
+      if (this.requestTimestampsMs.length >= this.grant.maxRequestsPerMinute) {
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end('{"error":"Loopback HTTP request rate limit exceeded"}');
+        return;
+      }
+      this.requestTimestampsMs.push(now);
+
+      const body = await readBoundedBody(req);
+      if (body === null) {
+        res.writeHead(413, { "content-type": "application/json" });
+        res.end('{"error":"Request body too large"}');
+        return;
+      }
+
       const allProviders = this.bridge.listProviders
         ? await this.bridge.listProviders(controller.signal).catch(() => [])
         : [];
@@ -703,7 +704,17 @@ export class WasmLoopbackHttpController {
         const turnNow = this.nowMs();
         const estimatedInputTokens =
           estimateTokens(turnReq.prompt) + estimateTokens(turnReq.systemPrompt ?? "");
-        if (this.currentWindowTokens(turnNow) + estimatedInputTokens > this.grant.maxTokensPerMinute) {
+        const remainingOutputTokens =
+          this.grant.maxTokensPerMinute - this.currentWindowTokens(turnNow) -
+          this.reservedTokens - estimatedInputTokens;
+        const requestedMax = turnReq.params?.max_tokens;
+        const maxOutputTokens = Math.min(
+          remainingOutputTokens,
+          typeof requestedMax === "number" && Number.isSafeInteger(requestedMax) && requestedMax > 0
+            ? requestedMax
+            : 4096,
+        );
+        if (maxOutputTokens < 1) {
           const budgetStep = loopbackHttpStepSchema.parse(
             await this.callGuest(
               this.capability.continueMethod,
@@ -721,7 +732,6 @@ export class WasmLoopbackHttpController {
           step = budgetStep;
           continue;
         }
-        this.recordTokens(turnNow, estimatedInputTokens);
 
         if (!this.bridge.runProviderTurn) {
           const errStep = loopbackHttpStepSchema.parse(
@@ -744,7 +754,10 @@ export class WasmLoopbackHttpController {
 
         let nextStep: LoopbackHttpStep | null = null;
         let sawTerminalEvent = false;
-        let estimatedOutputTokens = 0;
+        let outputBytes = 0;
+        let reportedTotal: number | undefined;
+        const reservation = estimatedInputTokens + maxOutputTokens;
+        this.reservedTokens += reservation;
         const turnAbort = new AbortController();
         const abortTurn = () => turnAbort.abort(controller.signal.reason);
         controller.signal.addEventListener("abort", abortTurn, { once: true });
@@ -757,25 +770,28 @@ export class WasmLoopbackHttpController {
               prompt: turnReq.prompt,
               ...(turnReq.systemPrompt !== undefined ? { systemPrompt: turnReq.systemPrompt } : {}),
               stream: turnReq.stream,
-              ...(turnReq.params !== undefined ? { params: turnReq.params } : {}),
+              params: { ...turnReq.params, max_tokens: maxOutputTokens },
             },
             async (turnEvent) => {
               if (turnEvent.event === "delta") {
-                const deltaTokens = estimateTokens(turnEvent.text);
-                estimatedOutputTokens += deltaTokens;
-                this.recordTokens(this.nowMs(), deltaTokens);
+                outputBytes += Buffer.byteLength(turnEvent.text, "utf8");
               } else if (turnEvent.event === "complete") {
-                sawTerminalEvent = true;
-                const reportedTotal = turnEvent.usage?.totalTokens;
-                if (typeof reportedTotal === "number" && reportedTotal > 0) {
-                  const alreadyAccounted = estimatedInputTokens + estimatedOutputTokens;
-                  if (reportedTotal > alreadyAccounted) {
-                    this.recordTokens(this.nowMs(), reportedTotal - alreadyAccounted);
-                  }
-                }
-              } else if (turnEvent.event === "error") {
-                sawTerminalEvent = true;
+                const { totalTokens, promptTokens, completionTokens } = turnEvent.usage ?? {};
+                reportedTotal = totalTokens ??
+                  (completionTokens === undefined ? undefined : (promptTokens ?? estimatedInputTokens) + completionTokens);
+                outputBytes = Math.max(outputBytes, Buffer.byteLength(turnEvent.text ?? "", "utf8"));
               }
+              if (
+                Math.ceil(outputBytes / 4) > maxOutputTokens ||
+                (reportedTotal !== undefined && reportedTotal > reservation)
+              ) {
+                turnAbort.abort();
+                throw Object.assign(new Error("Loopback HTTP output token limit exceeded"), {
+                  status: 429,
+                  code: "token_budget_exceeded",
+                });
+              }
+              sawTerminalEvent ||= turnEvent.event !== "delta";
               const replyRaw = await this.callGuest(
                 this.capability.continueMethod,
                 { requestId, ...turnEvent },
@@ -813,6 +829,11 @@ export class WasmLoopbackHttpController {
             nextStep = parsed;
           }
         } finally {
+          this.reservedTokens -= reservation;
+          this.recordTokens(
+            this.nowMs(),
+            reportedTotal ?? estimatedInputTokens + Math.ceil(outputBytes / 4),
+          );
           controller.signal.removeEventListener("abort", abortTurn);
         }
 

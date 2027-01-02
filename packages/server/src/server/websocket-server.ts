@@ -1996,7 +1996,7 @@ export class VoiceAssistantWebSocketServer {
       closes.push(this.closeSocketForHandover(ws, reason));
     }
     await Promise.all(closes);
-    this.stopTp3UnixListener();
+    await this.stopTp3UnixListener({ strict: true });
   }
 
   private async closeSocketForHandover(ws: WebSocketLike, reason: string): Promise<void> {
@@ -2118,7 +2118,7 @@ export class VoiceAssistantWebSocketServer {
     this.sessions.clear();
     this.socketIdentities.clear();
     this.externalSessionsByKey.clear();
-    this.stopTp3UnixListener();
+    await this.stopTp3UnixListener();
     this.wss.close();
   }
 
@@ -2186,14 +2186,15 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  private stopTp3UnixListener(): void {
+  private async stopTp3UnixListener(options?: { strict?: boolean }): Promise<void> {
+    const errors: unknown[] = [];
     if (this.tp3JournalWal) {
       try {
         this.tpResumeJournal.flushWal();
         this.tpResumeJournal.setWalSink(undefined);
         this.tp3JournalWal.close();
-      } catch {
-        // Ignore shutdown WAL close errors
+      } catch (error) {
+        errors.push(error);
       }
       this.tp3JournalWal = null;
     }
@@ -2205,9 +2206,15 @@ export class VoiceAssistantWebSocketServer {
     this.tp3UnixSocketIdentity = null;
     if (srv) {
       try {
-        srv.close();
-      } catch {
-        // Ignore close errors during shutdown
+        if (options?.strict) {
+          await new Promise<void>((resolve, reject) =>
+            srv.close((error) => error ? reject(error) : resolve()),
+          );
+        } else {
+          srv.close();
+        }
+      } catch (error) {
+        errors.push(error);
       }
     }
     if (socketPath) {
@@ -2221,19 +2228,22 @@ export class VoiceAssistantWebSocketServer {
             unlinkSync(socketPath);
           }
         }
-      } catch {
-        // Ignore unlink errors during shutdown
+      } catch (error) {
+        errors.push(error);
       }
     }
     for (const shmPath of this.activeTp3ShmPaths) {
       try {
         if (existsSync(shmPath)) unlinkSync(shmPath);
         if (existsSync(`${shmPath}.bell`)) unlinkSync(`${shmPath}.bell`);
-      } catch {
-        // Ignore SHM cleanup errors during shutdown
+      } catch (error) {
+        errors.push(error);
       }
     }
     this.activeTp3ShmPaths.clear();
+    if (errors.length > 0 && options?.strict) {
+      throw new AggregateError(errors, `TP3 shutdown failed: ${errors.map(String).join("; ")}`);
+    }
   }
 
   private async attachLocalTp3Socket(adapter: Tp3UnixSocketAdapter): Promise<void> {
