@@ -1,4 +1,10 @@
 // New session subsystems live under `session/<domain>/`, not in this file.
+import {
+  workspaceScopeFromIds,
+  type DaemonEventBridge,
+  type DaemonEventBus,
+} from "./events/index.js";
+import { EventsSession, isEventsRequest } from "./session/events/events-session.js";
 import { SourceTransportClosedError } from "./websocket/source-transport-closed.js";
 import { managePluginStorage } from "./plugins/storage.js";
 import {
@@ -763,6 +769,8 @@ export interface SessionOptions {
   lanRuntime?: LanSessionRuntime;
   tunnelManager?: TunnelManager;
   mcpServer?: PaseoMcpServer;
+  eventBus?: DaemonEventBus;
+  eventBridge?: DaemonEventBridge;
   sourceId?: string;
   routed?: boolean;
   principalId?: string;
@@ -1304,6 +1312,9 @@ export class Session {
   private readonly agentConfigSession: AgentConfigSession;
   private readonly projectConfigSession: ProjectConfigSession;
   private readonly daemonSession: DaemonSession;
+  private readonly eventBus?: DaemonEventBus;
+  private readonly eventBridge?: DaemonEventBridge;
+  private readonly eventsSession?: EventsSession;
   private readonly getSourceLocalEndpoint?: (source: object) => string | undefined;
   private readonly isSourceOnRelay?: (source: object | undefined) => boolean;
   private readonly hubExecutionController: HubExecutionController | null;
@@ -1769,6 +1780,23 @@ export class Session {
     this.publishClipboardSync = publishClipboardSync;
     this.getSourceLocalEndpoint = options.getSourceLocalEndpoint;
     this.isSourceOnRelay = options.isSourceOnRelay;
+    this.eventBus = options.eventBus;
+    this.eventBridge = options.eventBridge;
+    if (this.eventBus) {
+      this.eventsSession = new EventsSession({
+        eventBus: this.eventBus,
+        delivery: this.delivery,
+        emit: (msg) => this.emit(msg),
+        emitForSource: (msg, source) => this.emitForSource(msg, source),
+        getPermissions: () => this.getPermissions(),
+        getPluginId: () => this.pluginId,
+        getPrincipalId: () => options.principalId ?? this.clientId,
+        getWorkspaceScope: () => {
+          const scope = this.authorization.getScope();
+          return workspaceScopeFromIds(scope?.workspaceIds ?? null);
+        },
+      });
+    }
     this.daemonSession = new DaemonSession({
       host: {
         emit: (msg) => this.emit(msg),
@@ -3470,8 +3498,29 @@ export class Session {
     source?: object,
   ): Promise<ForwardDispatchResult> {
     try {
-      if (isAuthenticationRequest(msg)) await this.authenticationSession.handle(msg, source);
-      else await this.dispatchInboundMessage(msg, source);
+      if (isEventsRequest(msg)) {
+        if (this.eventsSession) {
+          this.eventsSession.handle(msg, source);
+        } else {
+          this.emitForSource(
+            {
+              type: "rpc_error",
+              payload: {
+                requestId: msg.requestId,
+                requestType: msg.type,
+                error: "Event bus is unavailable on this daemon",
+                code: "unavailable",
+              },
+            },
+            source,
+          );
+          return { status: "error", errorCode: "unavailable" };
+        }
+      } else if (isAuthenticationRequest(msg)) {
+        await this.authenticationSession.handle(msg, source);
+      } else {
+        await this.dispatchInboundMessage(msg, source);
+      }
       if (this.trafficInspection?.isDisconnected?.(source) === true) {
         return { status: "disconnected" };
       }
@@ -3545,6 +3594,9 @@ export class Session {
     source?: object,
     payloadBytes = 0,
   ): Promise<void> {
+    const rpcStartedAt = this.eventBridge ? performance.now() : 0;
+    let rpcOk = true;
+    let rpcErrorCode: string | undefined;
     this.inflightRequests++;
     if (this.inflightRequests > this.peakInflightRequests) {
       this.peakInflightRequests = this.inflightRequests;
@@ -3561,6 +3613,8 @@ export class Session {
         );
       const accessCheck = this.authorization.checkInbound(msg);
       if (!accessCheck.allowed) {
+        rpcOk = false;
+        rpcErrorCode = msg.type.startsWith("hosts.") ? "permission_denied" : "access_denied";
         const requestId = sessionRequestId(msg);
         const errorCode = msg.type.startsWith("hosts.") ? "permission_denied" : "access_denied";
         this.emitAccessDenied({
@@ -3575,7 +3629,7 @@ export class Session {
               requestId,
               requestType: msg.type,
               error: `Session is not authorized for ${msg.type}`,
-              code: errorCode,
+              code: rpcErrorCode,
             },
           });
         }
@@ -3586,6 +3640,8 @@ export class Session {
         await this.scopeResolver.refresh();
         const scopeCheck = await checkInboundScope(msg, this.scopeResolver);
         if (!scopeCheck.allowed) {
+          rpcOk = false;
+          rpcErrorCode = "access_denied";
           this.emitAccessDenied({
             operation: msg.type,
             requirement: SCOPE_DENIAL_REQUIREMENT,
@@ -3618,20 +3674,42 @@ export class Session {
         await this.trafficInspection.inspector.dispatch({
           context: trafficCtx,
           message: msg,
-          forward: () => this.executeAuthorizedInboundMessage(msg, source),
+          forward: async () => {
+            const res = await this.executeAuthorizedInboundMessage(msg, source);
+            if (res.status !== "ok") {
+              rpcOk = false;
+              rpcErrorCode = res.status === "error" ? res.errorCode : res.status;
+            }
+            return res;
+          },
           reply: this.createTrafficReplySink(msg),
           isDisconnected: () => this.trafficInspection?.isDisconnected?.(source) === true,
         });
         return;
       }
-      await this.executeAuthorizedInboundMessage(msg, source);
+      const dispatchResult = await this.executeAuthorizedInboundMessage(msg, source);
+      if (dispatchResult.status !== "ok") {
+        rpcOk = false;
+        rpcErrorCode =
+          dispatchResult.status === "error" ? dispatchResult.errorCode : dispatchResult.status;
+      }
     } finally {
       this.inflightRequests--;
+      if (this.eventBridge) {
+        this.eventBridge.onRpcCompleted({
+          method: msg.type,
+          durationMs: performance.now() - rpcStartedAt,
+          ok: rpcOk,
+          ...(rpcErrorCode ? { errorCode: rpcErrorCode } : {}),
+          callerKind: this.pluginId ? "plugin" : "client",
+        });
+      }
     }
   }
 
   public setPermissions(permissions: readonly DaemonPermission[]): void {
     this.authorization.replacePermissions(permissions);
+    this.eventsSession?.revokeOnAuthChange();
     this.projectIcons.clear();
     this.connectedHostSession?.revoke();
     if (!this.authorization.allowsPermission("workspace.write")) {
@@ -3666,6 +3744,7 @@ export class Session {
   }
 
   public async applyScope(scope: SessionScope | null | undefined): Promise<void> {
+    this.eventsSession?.revokeOnAuthChange();
     // Mutate scope synchronously before the first await so in-flight checks observe it immediately.
     this.authorization.replaceScope(scope);
     this.projectIcons.clear();
@@ -12534,6 +12613,7 @@ export class Session {
   public async cleanup(): Promise<void> {
     this.sessionLogger.trace({}, "agent.session.lifecycle.cleanup");
     this.isCleanedUp = true;
+    this.eventsSession?.close();
     this.unsubscribeSetupObservation();
     await this.delivery.close();
     this.timelineSubscriptions.clear();

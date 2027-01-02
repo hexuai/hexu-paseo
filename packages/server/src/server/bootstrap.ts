@@ -1,6 +1,7 @@
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
 import { timingSafeEqual } from "node:crypto";
 import { createConnection } from "node:net";
+import { DaemonEventBus, createDaemonEventBridge } from "./events/index.js";
 import { cleanupPendingWorktreeCreations } from "../utils/worktree.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery, createResumeDispatch } from "./agent/restart-recovery/index.js";
@@ -915,6 +916,8 @@ async function assemblePaseoDaemon({
   });
   const browserToolsPolicy = new DaemonConfigBrowserToolsPolicy(daemonConfigStore);
   const browserToolsBroker = new BrowserToolsBroker({});
+  const eventBus = new DaemonEventBus();
+  const eventBridge = createDaemonEventBridge(eventBus);
   const tunnelManager = new TunnelManager({ logger });
   const warmStandby = config.warmStandby === true || process.env.HEXU_WARM_STANDBY === "1";
   const handoverToken =
@@ -1041,6 +1044,7 @@ async function assemblePaseoDaemon({
       });
     },
   });
+  pluginRuntime.bindEventBus(eventBus, (event) => eventBridge.onPluginLifecycle(event));
 
   const serverId = getOrCreateServerId(config.paseoHome, { logger });
   const workspaceSandboxConfig =
@@ -1742,6 +1746,7 @@ async function assemblePaseoDaemon({
   const workspaceRuntimeStore = createWorkspaceRuntimeStore();
   connectWorkspaceGitToRuntimeStore(workspaceGitService, workspaceRuntimeStore);
   workspaceRegistry.subscribeToMutations(async (mutation) => {
+    eventBridge.onWorkspaceMutation(mutation);
     if (mutation.kind === "remove" && mutation.workspace) {
       const cwd = path.resolve(mutation.workspace.cwd);
       const workspaceIds = await registeredWorkspaceIdsOnCheckout(workspaceRegistry, cwd);
@@ -1849,6 +1854,7 @@ async function assemblePaseoDaemon({
   });
   const runningAgentCwdById = new Map<string, string>();
   const unsubscribeRunningAgentInvalidation = agentManager.subscribe((event) => {
+    eventBridge.onAgentEvent(event);
     if (event.type === "agent_removed") {
       const previousCwd = runningAgentCwdById.get(event.agentId);
       runningAgentCwdById.delete(event.agentId);
@@ -1922,6 +1928,10 @@ async function assemblePaseoDaemon({
   agentManager.setPendingResumes(restartRecovery);
   await agentManager.reconcileArchivedParentChildren();
   await restartRecovery.prepareStartup();
+  const initialInterrupted = agentProcesses.interruptedAgentIds();
+  if (initialInterrupted.length > 0) {
+    eventBridge.onDaemonInterruptedChanged({ interruptedAgentIds: initialInterrupted });
+  }
   logger.info({ elapsed: elapsed() }, "Agent storage initialized");
   await bootstrapWorkspaceRegistries({
     serverId,
@@ -2445,6 +2455,7 @@ async function assemblePaseoDaemon({
   });
 
   agentManager.setAgentArchivedCallback(async (agentId, context) => {
+    eventBridge.onAgentArchived(agentId);
     wsServer?.agentQueue.evict({ agentId });
     wsServer?.evictAgentNotificationState(agentId);
     await agentSubscriptions
@@ -3063,6 +3074,8 @@ async function assemblePaseoDaemon({
                 workspaceFileObserver,
                 projectConfigStore,
                 workspaceSandbox,
+                eventBus,
+                eventBridge,
                 database,
               },
               workspaceAutoName,

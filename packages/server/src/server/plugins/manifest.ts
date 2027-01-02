@@ -1,11 +1,13 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { DaemonPermissionSchema } from "@getpaseo/protocol/daemon-permissions";
 import { PluginIdSchema, PluginRequirementsSchema } from "@getpaseo/protocol/plugin-config";
 import {
   assertPluginCompatibility,
   validatePluginRequirements,
 } from "@getpaseo/protocol/plugin-requirements";
+import { compileEventPattern, compilePluginPublishPatterns } from "../events/index.js";
 
 const MANIFEST_FILENAME = "paseo-plugin.json";
 const PluginBuildCommandSchema = z
@@ -33,6 +35,15 @@ const WasmManifest = z
     server: WasmPath.optional(),
   })
   .refine(({ ui, server }) => ui || server, "Missing WASM role");
+const PluginEventSubscriptionManifestSchema = z.strictObject({
+  pattern: z.string().min(1).max(128),
+  maxBatch: z.number().int().min(1).max(64).default(16),
+});
+const PluginEventsManifestSchema = z.strictObject({
+  publishes: z.array(z.string().min(1).max(128)).max(32).optional(),
+  subscribes: z.array(PluginEventSubscriptionManifestSchema).max(16).optional(),
+  permissions: z.array(DaemonPermissionSchema).max(16).optional(),
+});
 const PluginManifestSchema = z
   .object({
     id: PluginIdSchema,
@@ -46,12 +57,42 @@ const PluginManifestSchema = z
     requirements: PluginRequirementsSchema.strip().optional(),
     build: z.array(PluginBuildCommandSchema).min(1).optional(),
     wasm: WasmManifest.optional(),
+    events: PluginEventsManifestSchema.optional(),
     managerActions: z.unknown().optional(),
+    managerSummary: z.unknown().optional(),
   })
   .refine(
     (manifest) => !(manifest.wasm && manifest.build),
     "WASM plugins cannot run build commands",
-  );
+  )
+  .superRefine((manifest, ctx) => {
+    if (!manifest.events) return;
+    if (manifest.events.publishes) {
+      try {
+        compilePluginPublishPatterns(manifest.id, manifest.events.publishes);
+      } catch (error) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["events", "publishes"],
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (manifest.events.subscribes) {
+      for (let i = 0; i < manifest.events.subscribes.length; i++) {
+        const entry = manifest.events.subscribes[i];
+        try {
+          compileEventPattern(entry.pattern);
+        } catch (error) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["events", "subscribes", i, "pattern"],
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+  });
 
 const KNOWN_REQUIREMENT_KEYS = new Set(Object.keys(PluginRequirementsSchema.shape));
 

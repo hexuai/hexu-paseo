@@ -1,3 +1,4 @@
+import type { DaemonEventBridge, DaemonEventBus } from "./events/index.js";
 import { jsonStructurallyEqual } from "./sync/versioned-collection.js";
 import {
   FrameTransport,
@@ -434,6 +435,8 @@ interface WebSocketServerConfig {
   projectConfigStore: ProjectConfigStore;
   workspaceSandbox?: WorkspaceSandboxManager;
   trafficInspector?: TrafficInspector;
+  eventBus?: DaemonEventBus;
+  eventBridge?: DaemonEventBridge;
   /** Holds the creation and message receipts. Close it only after `closeReceiptStores`. */
   database: DaemonDatabase;
 }
@@ -1063,6 +1066,8 @@ export class VoiceAssistantWebSocketServer {
   private readonly archiveHeads: ArchiveHeads;
   private readonly liveHeartbeats: LiveHeartbeatsBackend;
   private readonly workspaceFileObserver: FileObserver;
+  private readonly eventBus?: DaemonEventBus;
+  private readonly eventBridge?: DaemonEventBridge;
   private readonly projectConfigStore: ProjectConfigStore;
   private readonly workspaceSandbox: WorkspaceSandboxManager | undefined;
   private readonly creationService: CreationService;
@@ -1233,6 +1238,8 @@ export class VoiceAssistantWebSocketServer {
     this.workspaceFileObserver = wsConfig.workspaceFileObserver;
     this.projectConfigStore = wsConfig.projectConfigStore;
     this.workspaceSandbox = wsConfig.workspaceSandbox;
+    this.eventBus = wsConfig.eventBus;
+    this.eventBridge = wsConfig.eventBridge;
     this.workspaceSetupRuntime = workspaceSetupRuntime;
     this.workspaceArchiveOperations = resolveWorkspaceArchiveOperations(workspaceArchiveOperations);
     this.advertiseDaemonStatusRpc = wsConfig.daemonStatusRpc !== false;
@@ -3481,6 +3488,8 @@ export class VoiceAssistantWebSocketServer {
       lanRuntime: this.lanRuntime,
       tunnelManager: this.tunnelManager ?? undefined,
       mcpServer: this.mcpServer,
+      eventBus: this.eventBus,
+      eventBridge: this.eventBridge,
       getSourceLocalEndpoint: (source) => this.socketLocalEndpoints.get(source),
       isSourceLocalClient: (source) => this.isSourceLocalClient(source),
       isSourceOnRelay: (source) => this.isSourceOnRelay(source),
@@ -4863,6 +4872,7 @@ export class VoiceAssistantWebSocketServer {
         agentBackgroundWork: true,
         // COMPAT(agentBackgroundWorkStop): added after v0.15.0, remove after 2027-05-03.
         agentBackgroundWorkStop: true,
+        eventsBus: Boolean(this.eventBus),
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain advertisement.
         projectedSubagentTimeline: true,
         wholeTurnTimeline: true,

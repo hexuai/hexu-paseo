@@ -4,6 +4,8 @@ import { open, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import type { EventEnvelope, EventLaggedFrame } from "@getpaseo/protocol/events";
+import { validateEventTopic } from "../events/topics.js";
 import { writeFileAtomic } from "../atomic-file.js";
 import { agentToolMetadataSchema, type AgentToolMetadata } from "./agent-tools.js";
 import type { PluginManifest } from "./manifest.js";
@@ -17,6 +19,32 @@ import {
 } from "./wasm-loopback-http.js";
 import type { PluginSettingsStore } from "./settings/index.js";
 import type { WasmReply, WasmRequest } from "./wasm-server-process.js";
+
+const wasmEventEmitSchema = z.object({
+  topic: z.string().min(1).max(128),
+  payload: z.unknown().optional(),
+  workspaceId: z.string().min(1).max(128).optional(),
+  agentId: z.string().min(1).max(128).optional(),
+  schemaVersion: z.number().int().positive().optional(),
+});
+
+const wasmEventEvalOutputSchema = z.object({
+  ackSeq: z.number().int().nonnegative().optional(),
+  emit: z.array(wasmEventEmitSchema).max(32).optional(),
+});
+
+export interface WasmEventEmitItem {
+  readonly topic: string;
+  readonly payload?: unknown;
+  readonly workspaceId?: string;
+  readonly agentId?: string;
+  readonly schemaVersion?: number;
+}
+
+export interface WasmEventEvalResult {
+  readonly ackSeq?: number;
+  readonly emit: readonly WasmEventEmitItem[];
+}
 
 const method = z
   .string()
@@ -233,10 +261,116 @@ export class WasmServerHost {
         }
       }
     }
-    if (!this.methods.size) throw new Error("Empty WASM manifest");
+    if (!this.methods.size && !manifest.events?.subscribes?.length) {
+      throw new Error("Empty WASM manifest");
+    }
     for (const [name, shape] of this.methods) {
       if (shape) this.validators.set(name, z.fromJSONSchema(shape));
     }
+  }
+
+  /**
+   * Pushes a micro-batch of matching event envelopes into `hexu_eval_v1` on the single serial
+   * lane (0.00 Hz idle, zero background threads), validates the 1-key `{ output: { ackSeq, emit } }`
+   * envelope BEFORE committing KV state, and enforces `ackSeq <= batchMaxSeq`.
+   */
+  async dispatchEvents(
+    subscriptionId: string,
+    events: readonly EventEnvelope[],
+    signal?: AbortSignal,
+  ): Promise<WasmEventEvalResult> {
+    if (events.length === 0) return { emit: [] };
+    if (this.stopped || this.queued >= 32) throw new Error("WASM plugin stopped or busy");
+    const batchMaxSeq = events[events.length - 1].seq;
+    const request = JSON.stringify({
+      kind: "event",
+      subscriptionId,
+      events,
+    });
+    if (Buffer.byteLength(request) > 512 * 1024) {
+      throw new Error("WASM event batch too large");
+    }
+    this.queued++;
+    const task = this.tail.then(async () => {
+      if (this.stopped) throw new Error("WASM plugin stopped");
+      signal?.throwIfAborted();
+      const reply = await this.exchange(request, signal);
+      // Validate response envelope, schema, ackSeq bounds, and emitted topics BEFORE committing KV.
+      const result = parseReply(reply);
+      if ("error" in result) throw new Error(result.error);
+      const parsed = wasmEventEvalOutputSchema.parse(result.output);
+      if (parsed.ackSeq !== undefined && parsed.ackSeq > batchMaxSeq) {
+        throw new Error(`WASM ackSeq ${parsed.ackSeq} exceeds batch max seq ${batchMaxSeq}`);
+      }
+      for (const emitted of parsed.emit ?? []) {
+        validateEventTopic(emitted.topic);
+      }
+      signal?.throwIfAborted();
+      if (reply.state && this.statePath && reply.state !== this.state) {
+        await writeFileAtomic(this.statePath, reply.state, {
+          open: (file) => open(file, "wx", 0o600),
+        });
+        this.state = reply.state;
+      }
+      return {
+        ...(parsed.ackSeq !== undefined ? { ackSeq: parsed.ackSeq } : {}),
+        emit: parsed.emit ?? [],
+      };
+    });
+    this.tail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task.finally(() => {
+      this.queued--;
+    });
+  }
+
+  /**
+   * Delivers an explicit lag control notification into `hexu_eval_v1` so a WASM plugin never
+   * misses a slow-consumer or overflow gap silently.
+   */
+  async dispatchLagControl(
+    subscriptionId: string,
+    lagged: EventLaggedFrame,
+    signal?: AbortSignal,
+  ): Promise<WasmEventEvalResult> {
+    if (this.stopped || this.queued >= 32) throw new Error("WASM plugin stopped or busy");
+    const request = JSON.stringify({
+      kind: "control",
+      subscriptionId,
+      control: lagged,
+    });
+    this.queued++;
+    const task = this.tail.then(async () => {
+      if (this.stopped) throw new Error("WASM plugin stopped");
+      signal?.throwIfAborted();
+      const reply = await this.exchange(request, signal);
+      const result = parseReply(reply);
+      if ("error" in result) throw new Error(result.error);
+      const parsed = wasmEventEvalOutputSchema.parse(result.output);
+      for (const emitted of parsed.emit ?? []) {
+        validateEventTopic(emitted.topic);
+      }
+      signal?.throwIfAborted();
+      if (reply.state && this.statePath && reply.state !== this.state) {
+        await writeFileAtomic(this.statePath, reply.state, {
+          open: (file) => open(file, "wx", 0o600),
+        });
+        this.state = reply.state;
+      }
+      return {
+        ...(parsed.ackSeq !== undefined ? { ackSeq: parsed.ackSeq } : {}),
+        emit: parsed.emit ?? [],
+      };
+    });
+    this.tail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task.finally(() => {
+      this.queued--;
+    });
   }
 
   async tool(name: string, input: unknown, signal?: AbortSignal) {

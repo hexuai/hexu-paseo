@@ -3904,6 +3904,147 @@ export class DaemonClientCore {
     );
   }
 
+  eventsCatalog(options?: {
+    requestId?: string;
+    signal?: AbortSignal;
+    timeout?: number;
+  }): Promise<CorrelatedResponsePayload<"events.catalog.response">> {
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: { type: "events.catalog.request" },
+      responseType: "events.catalog.response",
+      timeout: options?.timeout,
+      signal: options?.signal,
+    });
+  }
+
+  eventsList(options?: {
+    pattern?: string;
+    sinceSeq?: number;
+    afterSeq?: number;
+    busEpoch?: string;
+    scopeFilterFingerprint?: string;
+    cursor?: {
+      busEpoch: string;
+      generation?: number;
+      scopeFilterFingerprint: string;
+      deliveredSeq: number;
+    };
+    limit?: number;
+    workspaceId?: string;
+    agentId?: string;
+    requestId?: string;
+    signal?: AbortSignal;
+    timeout?: number;
+  }): Promise<CorrelatedResponsePayload<"events.list.response">> {
+    const { requestId, signal, timeout, ...query } = options ?? {};
+    return this.sendCorrelatedSessionRequest({
+      requestId,
+      message: { type: "events.list.request", ...query },
+      responseType: "events.list.response",
+      timeout,
+      signal,
+    });
+  }
+
+  observeEventBus(
+    options: {
+      pattern?: string;
+      patterns?: string[];
+      sinceSeq?: number;
+      afterSeq?: number;
+      busEpoch?: string;
+      scopeFilterFingerprint?: string;
+      cursor?: {
+        busEpoch: string;
+        generation?: number;
+        scopeFilterFingerprint: string;
+        deliveredSeq: number;
+      };
+      workspaceId?: string;
+      agentId?: string;
+      signal?: AbortSignal;
+    } = {},
+  ): OwnedSubscription<CorrelatedResponsePayload<"events.subscribe.response">> {
+    const { signal, ...query } = options;
+    return this.observe(
+      "events.subscribe.response",
+      {
+        type: "events.subscribe.request",
+        ...query,
+      },
+      { signal },
+    );
+  }
+
+  eventsUnsubscribe(
+    subscriptionId: string,
+    options?: { requestId?: string; signal?: AbortSignal; timeout?: number },
+  ): Promise<CorrelatedResponsePayload<"events.unsubscribe.response">> {
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: { type: "events.unsubscribe.request", subscriptionId },
+      responseType: "events.unsubscribe.response",
+      timeout: options?.timeout,
+      signal: options?.signal,
+    });
+  }
+
+  eventsAck(
+    input: {
+      subscriptionId: string;
+      busEpoch: string;
+      generation?: number;
+      scopeFilterFingerprint?: string;
+      deliveredSeq: number;
+      resyncComplete?: boolean;
+      resyncToken?: string;
+    },
+    options?: { requestId?: string; signal?: AbortSignal; timeout?: number },
+  ): Promise<CorrelatedResponsePayload<"events.ack.response">> {
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: {
+        type: "events.ack.request",
+        subscriptionId: input.subscriptionId,
+        busEpoch: input.busEpoch,
+        ...(input.generation !== undefined ? { generation: input.generation } : {}),
+        ...(input.scopeFilterFingerprint !== undefined
+          ? { scopeFilterFingerprint: input.scopeFilterFingerprint }
+          : {}),
+        deliveredSeq: input.deliveredSeq,
+        ...(input.resyncComplete !== undefined ? { resyncComplete: input.resyncComplete } : {}),
+        ...(input.resyncToken !== undefined ? { resyncToken: input.resyncToken } : {}),
+      },
+      responseType: "events.ack.response",
+      timeout: options?.timeout,
+      signal: options?.signal,
+    });
+  }
+
+  eventsEmit(
+    input: {
+      topic: string;
+      payload?: unknown;
+      workspaceId?: string;
+      agentId?: string;
+      schemaVersion?: number;
+      correlationId?: string;
+    },
+    options?: { requestId?: string; signal?: AbortSignal; timeout?: number },
+  ): Promise<CorrelatedResponsePayload<"events.emit.response">> {
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: {
+        type: "events.emit.request",
+        ...input,
+      },
+      responseType: "events.emit.response",
+      timeout: options?.timeout,
+      signal: options?.signal,
+    });
+  }
+
   observeAgents(
     options: Omit<FetchAgentsOptions, "subscribe"> = {},
   ): OwnedSubscription<FetchAgentsPayload> {

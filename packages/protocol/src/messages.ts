@@ -156,6 +156,23 @@ export {
   type NotificationPreferences,
   type NotificationPreferencesInput,
 } from "./notification-preferences.js";
+import {
+  EventsAckRequestSchema,
+  EventsAckResponseSchema,
+  EventsCatalogRequestSchema,
+  EventsCatalogResponseSchema,
+  EventsControlMessageSchema,
+  EventsEmitRequestSchema,
+  EventsEmitResponseSchema,
+  EventsEventMessageSchema,
+  EventsListRequestSchema,
+  EventsListResponseSchema,
+  EventsSubscribeRequestSchema,
+  EventsSubscribeResponseSchema,
+  EventsUnsubscribeRequestSchema,
+  EventsUnsubscribeResponseSchema,
+} from "./events.js";
+export * from "./events.js";
 import { z } from "zod";
 import { defineSyncCollectionSchemas } from "./sync/schemas.js";
 import { TerminalActivitySchema } from "./terminal-activity.js";
@@ -4935,6 +4952,12 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   LoopInspectRequestSchema,
   LoopLogsRequestSchema,
   LoopStopRequestSchema,
+  EventsCatalogRequestSchema,
+  EventsListRequestSchema,
+  EventsSubscribeRequestSchema,
+  EventsUnsubscribeRequestSchema,
+  EventsAckRequestSchema,
+  EventsEmitRequestSchema,
 ]);
 
 export type SessionInboundMessage = z.infer<typeof SessionInboundMessageSchema>;
@@ -5270,6 +5293,8 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(usageReportUpdates): added in v0.18.2, remove gate after 2027-05-27.
         // Older hosts reject the `status.usage_report_changed` subscription, so subscribe only here.
         usageReportUpdates: z.boolean().optional(),
+        // Progressive enhancement flag for first-class events.bus v1 / events.subscriptions v1 RPCs.
+        eventsBus: z.boolean().optional(),
         // COMPAT(skillManagement): added in v0.4.0, remove gate after 2027-08-16.
         skillManagement: z.boolean().optional(),
         // COMPAT(idleRuntimeCleanupSetting): added in v0.13.0, remove gate after 2027-04-26.
@@ -10023,6 +10048,14 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   DaemonUpdateProgressMessageSchema,
   DaemonUpdateResponseSchema,
   ClipboardSyncUpdateMessageSchema,
+  EventsCatalogResponseSchema,
+  EventsListResponseSchema,
+  EventsSubscribeResponseSchema,
+  EventsUnsubscribeResponseSchema,
+  EventsAckResponseSchema,
+  EventsEmitResponseSchema,
+  EventsEventMessageSchema,
+  EventsControlMessageSchema,
 ]);
 
 export type SessionOutboundMessage = z.infer<typeof SessionOutboundMessageSchema>;
