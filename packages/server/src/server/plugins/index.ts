@@ -78,6 +78,7 @@ interface PluginRuntimePort {
   removeWorktree?: PluginWorktreeManagerRuntime["removeWorktree"];
   restoreWorktree?: PluginWorktreeManagerRuntime["restoreWorktree"];
   catalog: PluginRuntime["catalog"];
+  getContextStats?: PluginRuntime["getContextStats"];
   invokeWithPermissions: PluginRuntime["invokeWithPermissions"];
   observe: PluginRuntime["observe"];
   getLogs(pluginId: string): PluginLogEntry[];
@@ -574,6 +575,7 @@ export class PluginService {
           id,
           path: source.path,
           enabled,
+          contextStats: this.runtime.getContextStats?.(id),
           required: source.required === true,
           status: resolvePluginStatus({
             enabled,
