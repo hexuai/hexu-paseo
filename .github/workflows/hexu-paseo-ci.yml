@@ -210,6 +210,7 @@ jobs:
           src/server/session/agent-updates/agent-updates-service.test.ts
           src/server/session/daemon/daemon-session.test.ts
           src/server/session.workspaces.test.ts
+          src/server/session.workspace-git-watch.test.ts
           src/utils/project-icon.test.ts
       - name: Run CLI unit tests
         run: npm run test:unit --workspace=@getpaseo/cli
