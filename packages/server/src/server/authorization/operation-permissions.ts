@@ -618,6 +618,7 @@ const OUTBOUND_PERMISSION = {
   read_project_config_response: "workspace.read",
   refresh_providers_snapshot_response: ["daemon.read", "hub.execute"],
   rpc_error: null,
+  protocol_diagnostic: null,
   "schedule/create/response": "automation.manage",
   "schedule/delete/response": "automation.manage",
   "schedule/inspect/response": "automation.manage",

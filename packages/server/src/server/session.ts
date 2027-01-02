@@ -84,7 +84,11 @@ import {
 } from "./agent/background-work/index.js";
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
 import { ensureDirectory } from "./ensure-directory.js";
-import { SessionDelivery, type OwnedSubscription } from "./session/owned-subscriptions/index.js";
+import {
+  SessionDelivery,
+  type OwnedSubscription,
+  type RequestTrafficSource,
+} from "./session/owned-subscriptions/index.js";
 import {
   createAgentQueueBackend,
   toQueuedAgentMessagePayload,
@@ -966,7 +970,7 @@ export interface SessionOptions {
 
 export interface SessionTrafficInspection {
   readonly inspector: TrafficInspector;
-  readonly getSessionEpoch: () => number;
+  readonly isCurrentEpoch: (sessionEpoch: number) => boolean;
   readonly resolveContext: (
     source: object | undefined,
     meta: {
@@ -1160,17 +1164,7 @@ export class Session {
     this.routed = routed;
   }
   readonly delivery = new SessionDelivery(
-    (source, message) => {
-      if (!this.authorization.allowsOutbound(message)) return;
-      if (this.trafficInspection) {
-        const epoch = this.trafficInspection.getSessionEpoch();
-        if (epoch > 0) {
-          this.trafficInspection.inspector.observeOutboundFrame(epoch, message);
-        }
-      }
-      if (this.onMessageToSource) return this.onMessageToSource(source, message);
-      this.onMessage(message);
-    },
+    (source, message) => this.sendOwnedMessage(source, message),
     (source, frame) => {
       if (this.onBinaryMessageToSource) {
         return this.onBinaryMessageToSource(source, frame);
@@ -3446,7 +3440,19 @@ export class Session {
     source?: object,
     payloadBytes = 0,
   ): Promise<void> {
-    return this.delivery.request(source, msg, () => this.handleRequest(msg, source, payloadBytes));
+    const trafficCtx = this.resolveTrafficContext(source, {
+      method: msg.type,
+      requestId: sessionRequestId(msg) ?? undefined,
+      workspaceId: extractMessageWorkspaceId(msg),
+      payloadBytes,
+    });
+    const trafficSource = trafficCtx ? { sessionEpoch: trafficCtx.sessionEpoch } : undefined;
+    return this.delivery.request(
+      source,
+      msg,
+      () => this.handleRequest(msg, source, trafficCtx, trafficSource),
+      trafficSource,
+    );
   }
 
   private resolveTrafficContext(
@@ -3471,7 +3477,11 @@ export class Session {
     const requestId = sessionRequestId(msg);
     return {
       send: (message) => {
-        this.emit(message);
+        if (message.type === "protocol_diagnostic") {
+          this.delivery.sendRequestDiagnostic(message);
+        } else {
+          this.emit(message);
+        }
       },
       sendError: (error, code = "interceptor_error") => {
         if (requestId) {
@@ -3500,24 +3510,17 @@ export class Session {
     };
   }
 
-  private recordTrafficAuthorizationRejection(
-    msg: SessionInboundMessage,
-    source: object | undefined,
-    payloadBytes: number,
+  private rejectTrafficRequest(
+    context: AuthenticatedTrafficContext | null,
+    reply: TrafficInterceptorReplySink,
+    reason: string,
     code: string,
-  ): void {
-    if (!this.trafficInspection) {
-      return;
-    }
-    const trafficCtx = this.resolveTrafficContext(source, {
-      method: msg.type,
-      requestId: sessionRequestId(msg) ?? undefined,
-      workspaceId: extractMessageWorkspaceId(msg),
-      payloadBytes,
-    });
-    if (trafficCtx) {
-      this.trafficInspection.inspector.recordTerminalRejection(trafficCtx, code);
-    }
+  ): string {
+    const inspector = this.trafficInspection?.inspector;
+    if (context && inspector?.rejectDuplicate(context, reply)) return "duplicate_request_id";
+    reply.sendError(reason, code);
+    if (context) inspector?.recordTerminalRejection(context, code);
+    return code;
   }
 
   private async executeAuthorizedInboundMessage(
@@ -3618,8 +3621,9 @@ export class Session {
 
   private async handleRequest(
     msg: SessionInboundMessage,
-    source?: object,
-    payloadBytes = 0,
+    source: object | undefined,
+    trafficCtx: AuthenticatedTrafficContext | null,
+    trafficSource: RequestTrafficSource | undefined,
   ): Promise<void> {
     const rpcStartedAt = this.eventBridge ? performance.now() : 0;
     let rpcOk = true;
@@ -3638,83 +3642,65 @@ export class Session {
           },
           "agent.session.inbound",
         );
+      const inspector = this.trafficInspection?.inspector;
+      const reply = this.createTrafficReplySink(msg);
       const accessCheck = this.authorization.checkInbound(msg);
       if (!accessCheck.allowed) {
         rpcOk = false;
-        rpcErrorCode = msg.type.startsWith("hosts.") ? "permission_denied" : "access_denied";
-        const requestId = sessionRequestId(msg);
         const errorCode = msg.type.startsWith("hosts.") ? "permission_denied" : "access_denied";
         this.emitAccessDenied({
           operation: msg.type,
           requirement: requirementFromPermissionRequirement(accessCheck.requirement),
           reason: `Session is not authorized for ${msg.type}`,
         });
-        if (requestId) {
-          this.emit({
-            type: "rpc_error",
-            payload: {
-              requestId,
-              requestType: msg.type,
-              error: `Session is not authorized for ${msg.type}`,
-              code: rpcErrorCode,
-            },
-          });
-        }
-        this.recordTrafficAuthorizationRejection(msg, source, payloadBytes, errorCode);
+        rpcErrorCode = this.rejectTrafficRequest(
+          trafficCtx,
+          reply,
+          `Session is not authorized for ${msg.type}`,
+          errorCode,
+        );
         return;
       }
       if (this.authorization.hasScope() && needsScopeCheck(msg)) {
         await this.scopeResolver.refresh();
         const scopeCheck = await checkInboundScope(msg, this.scopeResolver);
+        if (trafficCtx && !this.trafficInspection?.isCurrentEpoch(trafficCtx.sessionEpoch)) {
+          rpcOk = false;
+          rpcErrorCode = "disconnected";
+          return;
+        }
         if (!scopeCheck.allowed) {
           rpcOk = false;
-          rpcErrorCode = "access_denied";
           this.emitAccessDenied({
             operation: msg.type,
             requirement: SCOPE_DENIAL_REQUIREMENT,
             reason: scopeCheck.reason,
           });
-          const requestId = sessionRequestId(msg);
-          if (requestId) {
-            this.emit({
-              type: "rpc_error",
-              payload: {
-                requestId,
-                requestType: msg.type,
-                error: scopeCheck.reason,
-                code: "access_denied",
-              },
-            });
-          }
-          this.recordTrafficAuthorizationRejection(msg, source, payloadBytes, "access_denied");
+          rpcErrorCode = this.rejectTrafficRequest(
+            trafficCtx,
+            reply,
+            scopeCheck.reason,
+            "access_denied",
+          );
           return;
         }
       }
       // Post-hello, post-auth, post-per-message-permission, and post-workspace-scope dispatch seam.
-      const trafficCtx = this.resolveTrafficContext(source, {
-        method: msg.type,
-        requestId: sessionRequestId(msg) ?? undefined,
-        workspaceId: extractMessageWorkspaceId(msg),
-        payloadBytes,
-      });
-      if (trafficCtx && this.trafficInspection) {
-        await this.trafficInspection.inspector.dispatch({
-          context: trafficCtx,
-          message: msg,
-          forward: async () => {
-            const res = await this.executeAuthorizedInboundMessage(msg, source);
-            if (res.status !== "ok") {
-              rpcOk = false;
-              rpcErrorCode = res.status === "error" ? res.errorCode : res.status;
-            }
-            return res;
-          },
-          reply: this.createTrafficReplySink(msg),
-          isDisconnected: () => this.trafficInspection?.isDisconnected?.(source) === true,
-        });
-        return;
-      }
-      const dispatchResult = await this.executeAuthorizedInboundMessage(msg, source);
+      const dispatchResult =
+        trafficCtx && inspector && trafficSource
+          ? await inspector.dispatch({
+              context: trafficCtx,
+              message: msg,
+              forward: () => this.executeAuthorizedInboundMessage(msg, source),
+              reply,
+              onReserved: (attemptToken) => {
+                trafficSource.attemptToken = attemptToken;
+              },
+              isDisconnected: () =>
+                !this.trafficInspection?.isCurrentEpoch(trafficCtx.sessionEpoch) ||
+                this.trafficInspection.isDisconnected?.(source) === true,
+            })
+          : await this.executeAuthorizedInboundMessage(msg, source);
       if (dispatchResult.status !== "ok") {
         rpcOk = false;
         rpcErrorCode =
@@ -12702,10 +12688,30 @@ export class Session {
     return pending;
   }
 
+  private sendOwnedMessage(source: object, message: SessionOutboundMessage): void | Promise<void> {
+    if (!this.authorization.allowsOutbound(message)) return;
+    const request = this.delivery.replyTrafficSource(message);
+    if (request && this.trafficInspection) {
+      const { inspector, isCurrentEpoch } = this.trafficInspection;
+      const current = isCurrentEpoch(request.sessionEpoch);
+      if (request.attemptToken !== undefined || !current) {
+        const kind = inspector.observeOutboundFrame(
+          request.sessionEpoch,
+          message,
+          request.attemptToken,
+          current,
+        );
+        if (kind === "stale_reply") return;
+      }
+    }
+    if (this.onMessageToSource) return this.onMessageToSource(source, message);
+    this.onMessage(message);
+  }
+
   private emitForSource(msg: SessionOutboundMessage, source?: object): void {
     if (source && this.onMessageToSource) {
       const authorized = this.delivery.authorizeReply(msg, source);
-      if (authorized) this.onMessageToSource(source, authorized);
+      if (authorized) this.sendOwnedMessage(source, authorized);
       return;
     }
     this.emit(msg);

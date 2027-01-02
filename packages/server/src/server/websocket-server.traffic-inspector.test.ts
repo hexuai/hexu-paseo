@@ -1,3 +1,4 @@
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { EventEmitter } from "node:events";
 import type { Server as HTTPServer } from "node:http";
 import type { SessionOutboundMessage, WSOutboundMessage } from "@getpaseo/protocol/messages";
@@ -8,6 +9,7 @@ import type { AgentStorage } from "./agent/agent-storage.js";
 import type { DaemonPermission } from "./authorization/index.js";
 import type { CheckoutDiffManager } from "./checkout-diff-manager.js";
 import type { DaemonConfigStore } from "./daemon-config-store.js";
+import type { DaemonEventBridge } from "./events/index.js";
 import type { DownloadTokenStore } from "./file-download/token-store.js";
 import { asInternals, createStub } from "./test-utils/class-mocks.js";
 import {
@@ -16,7 +18,7 @@ import {
   createTestServerAuth,
   createTestServerResources,
 } from "./test-utils/session-stubs.js";
-import { TrafficInspector } from "./traffic-inspector.js";
+import { TrafficInspector, type TrafficInterceptor } from "./traffic-inspector.js";
 import { VoiceAssistantWebSocketServer, type WebSocketLike } from "./websocket-server.js";
 import type { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
@@ -47,6 +49,7 @@ class FakeSocket extends EventEmitter implements WebSocketLike {
 
   send(data: string | Uint8Array | ArrayBuffer, callback?: (error?: Error) => void): void {
     this.sentRaw.push(data);
+    this.emit("outbound", data, typeof data !== "string");
     callback?.();
   }
 
@@ -89,7 +92,7 @@ async function flushAsync(ticks = 6): Promise<void> {
   }
 }
 
-function createHarness(trafficInspector?: TrafficInspector) {
+function createHarness(trafficInspector?: TrafficInspector, eventBridge?: DaemonEventBridge) {
   const logger = pino({ level: "silent" });
   const agentManager = {
     subscribe: vi.fn(() => () => {}),
@@ -123,6 +126,7 @@ function createHarness(trafficInspector?: TrafficInspector) {
       allowedOrigins: new Set(),
       deferLocalListeners: true,
       ...serverResources,
+      eventBridge,
       ...(trafficInspector ? { trafficInspector } : {}),
     } as never,
     createStub<WorkspaceAutoName>({
@@ -421,6 +425,171 @@ describe("VoiceAssistantWebSocketServer traffic inspection seam", () => {
     expect(scopedErr).toBeDefined();
     if (scopedErr?.type === "rpc_error") {
       expect(scopedErr.payload.code).toBe("access_denied");
+    }
+  });
+
+  it("leaves the pending client promise intact and reports duplicate completion as failed", async () => {
+    const inspector = new TrafficInspector({
+      classifier: (ctx) => (ctx.method === "ping" ? "Intercept" : "InspectAndForward"),
+    });
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const intercept = vi.fn<TrafficInterceptor["intercept"]>(async (ctx, _message, reply) => {
+      await promise;
+      reply.send({
+        type: "pong",
+        payload: {
+          requestId: ctx.requestId,
+          clientSentAt: 1,
+          serverReceivedAt: 2,
+          serverSentAt: 3,
+        },
+      });
+    });
+    inspector.registerInterceptor({ id: "paused-ping", intercept });
+    const onRpcCompleted = vi.fn();
+    const { server } = createHarness(inspector, createStub<DaemonEventBridge>({ onRpcCompleted }));
+    servers.push(server);
+    const socket = new FakeSocket();
+    await server.attachExternalSocket(
+      socket,
+      { transport: "direct" },
+      {
+        principalId: "duplicate-test",
+        permissions: ["daemon.read"],
+        authMethod: "device_key",
+      },
+    );
+    const client = new DaemonClient({
+      url: "ws://localhost",
+      clientId: "client-duplicate",
+      reconnect: { enabled: false },
+      transportFactory: () => ({
+        send: (data) => {
+          socket.emit("message", data, typeof data !== "string");
+        },
+        close: () => socket.close(),
+        onOpen: (handler) => {
+          queueMicrotask(handler);
+          return () => {};
+        },
+        onMessage: (handler) => {
+          socket.on("outbound", handler);
+          return () => {
+            socket.off("outbound", handler);
+          };
+        },
+        onClose: () => () => {},
+        onError: () => () => {},
+      }),
+    });
+
+    try {
+      await client.connect();
+      const complete = vi.fn();
+      const ping = client.ping({ requestId: "shared" }).then(
+        (result) => {
+          complete(result);
+          return result;
+        },
+        (error) => {
+          complete(error);
+          return error;
+        },
+      );
+      await flushAsync();
+      socket.receiveJson({ type: "session", message: { type: "ping", requestId: "shared" } });
+      await flushAsync();
+      expect(intercept).toHaveBeenCalledTimes(1);
+      expect(socket.sessionMessages()).toContainEqual({
+        type: "protocol_diagnostic",
+        payload: { code: "duplicate_request_id", duplicateRequestId: "shared" },
+      });
+      expect(complete).not.toHaveBeenCalled();
+      expect(onRpcCompleted).toHaveBeenCalledTimes(1);
+      expect(onRpcCompleted).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "ping",
+          ok: false,
+          errorCode: "duplicate_request_id",
+        }),
+      );
+
+      resolve();
+      await expect(ping).resolves.toMatchObject({ requestId: "shared", serverSentAt: 3 });
+      await flushAsync();
+      expect(onRpcCompleted).toHaveBeenLastCalledWith(
+        expect.objectContaining({ method: "ping", ok: true }),
+      );
+    } finally {
+      resolve();
+      await client.close();
+    }
+  });
+
+  it("drops an old source reply when the resumed epoch uses the same request ID", async () => {
+    const inspector = new TrafficInspector({ classifier: () => "Intercept" });
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const epochs: number[] = [];
+    inspector.registerInterceptor({
+      id: "resumed-ping",
+      async intercept(ctx, _message, reply) {
+        epochs.push(ctx.sessionEpoch);
+        if (epochs.length === 1) {
+          await first.promise;
+          reply.sendError("Outdated reply", "handler_error");
+        } else {
+          await second.promise;
+          reply.send({
+            type: "pong",
+            payload: {
+              requestId: ctx.requestId,
+              clientSentAt: 1,
+              serverReceivedAt: 2,
+              serverSentAt: 3,
+            },
+          });
+        }
+      },
+    });
+    const { server } = createHarness(inspector);
+    servers.push(server);
+    const original = new FakeSocket();
+    const resumed = new FakeSocket();
+    const hello = { clientId: "client-resumed", transport: "relay" } as const;
+    const request = { type: "session", message: { type: "ping", requestId: "shared" } };
+    try {
+      await attachAndHello(server, original, hello);
+      original.receiveJson(request);
+      await flushAsync();
+      await attachAndHello(server, resumed, hello);
+      resumed.receiveJson(request);
+      await flushAsync();
+      expect(epochs).toHaveLength(2);
+      expect(epochs[1]).toBeGreaterThan(epochs[0]!);
+
+      first.resolve();
+      await flushAsync();
+      expect(inspector.getStats().staleReplyCount).toBe(1);
+      expect(original.sessionMessages().some((message) => message.type === "rpc_error")).toBe(
+        false,
+      );
+      expect(resumed.sessionMessages().some((message) => message.type === "rpc_error")).toBe(false);
+      expect(inspector.isInFlight(epochs[1]!, "inbound", "shared")).toBe(true);
+
+      second.resolve();
+      await flushAsync();
+      expect(resumed.sessionMessages()).toContainEqual({
+        type: "pong",
+        payload: { requestId: "shared", clientSentAt: 1, serverReceivedAt: 2, serverSentAt: 3 },
+      });
+      expect(inspector.getRecent().entries).toEqual([
+        expect.objectContaining({ sessionEpoch: epochs[0], status: "disconnected" }),
+        expect.objectContaining({ sessionEpoch: epochs[1], status: "ok" }),
+      ]);
+    } finally {
+      first.resolve();
+      second.resolve();
     }
   });
 

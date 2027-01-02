@@ -5773,6 +5773,14 @@ export const RpcErrorMessageSchema = z.object({
   }),
 });
 
+const ProtocolDiagnosticMessageSchema = z.object({
+  type: z.literal("protocol_diagnostic"),
+  payload: z.object({
+    code: z.literal("duplicate_request_id"),
+    duplicateRequestId: z.string(),
+  }),
+});
+
 const AgentStatusWithRequestSchema = z.object({
   agentId: z.string(),
   requestId: z.string(),
@@ -7674,6 +7682,7 @@ export const GatewayTrafficStatsPayloadSchema = z.object({
   ringSize: z.number().int().nonnegative(),
   observerQueueCapacity: z.number().int().positive(),
   observerQueueSize: z.number().int().nonnegative(),
+  staleReplyCount: z.number().int().nonnegative().optional(),
   activeInflightCount: z.number().int().nonnegative(),
   registeredInterceptors: z.number().int().nonnegative(),
 });
@@ -10030,6 +10039,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   PongMessageSchema,
   PushUnregisterResponseSchema,
   RpcErrorMessageSchema,
+  ProtocolDiagnosticMessageSchema,
   ArtifactMessageSchema,
   AgentUpdateMessageSchema,
   WorkspaceUpdateMessageSchema,
