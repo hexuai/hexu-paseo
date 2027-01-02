@@ -1,4 +1,6 @@
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
+import { timingSafeEqual } from "node:crypto";
+import { createConnection } from "node:net";
 import { cleanupPendingWorktreeCreations } from "../utils/worktree.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery, createResumeDispatch } from "./agent/restart-recovery/index.js";
@@ -503,6 +505,16 @@ export interface PaseoDaemonConfig {
   onLifecycleIntent?: (intent: DaemonLifecycleIntent) => void;
   pushNotifications?: PushNotifications;
   managedProcesses?: ManagedProcessRegistry;
+  /** Boot in warm-standby mode (defer ownership/sockets/schedules until activate() is called). */
+  warmStandby?: boolean;
+  /** Ephemeral loopback secret authenticating /api/internal/warm-* control requests. */
+  handoverToken?: string;
+  /** Optional local Unix socket path or host:port to receive a single-shot warm-readiness event. */
+  warmReadyEndpoint?: string;
+  /** Invoked once a warm-standby daemon completes activation and owns local endpoints. */
+  onWarmActivated?: () => Promise<void> | void;
+  /** Invoked when a live daemon quiesces for warm handover so supervisor keeps terminals/agents. */
+  onWarmQuiesced?: () => void;
   configReload?: {
     env: NodeJS.ProcessEnv;
     cli?: CliConfigOverrides;
@@ -531,6 +543,24 @@ export interface PaseoDaemon {
   getListenTarget(): ListenTarget | null;
   getOwnerEndpoint(): string | undefined;
   getServerId(): string;
+  isStandby(): boolean;
+  getWarmStatus(): {
+    ready: boolean;
+    standby: boolean;
+    activated: boolean;
+    fatal: boolean;
+    error?: string;
+    pid: number;
+    plugins: ReturnType<PluginService["getWarmReadiness"]>;
+  };
+  activate(): Promise<{
+    activated: boolean;
+    pid: number;
+    listen: string | null;
+    serverId: string;
+    ownerEndpoint?: string;
+  }>;
+  quiesceForHandover(): Promise<{ quiesced: boolean; pid: number }>;
 }
 
 export interface PaseoDaemonDependencies {
@@ -886,7 +916,23 @@ async function assemblePaseoDaemon({
   const browserToolsPolicy = new DaemonConfigBrowserToolsPolicy(daemonConfigStore);
   const browserToolsBroker = new BrowserToolsBroker({});
   const tunnelManager = new TunnelManager({ logger });
+  const warmStandby = config.warmStandby === true || process.env.HEXU_WARM_STANDBY === "1";
+  const handoverToken =
+    config.handoverToken ??
+    (process.env.HEXU_HANDOVER_TOKEN && process.env.HEXU_HANDOVER_TOKEN.length > 0
+      ? process.env.HEXU_HANDOVER_TOKEN
+      : undefined);
+  const warmReadyEndpoint =
+    config.warmReadyEndpoint ??
+    (process.env.HEXU_WARM_READY_ENDPOINT && process.env.HEXU_WARM_READY_ENDPOINT.length > 0
+      ? process.env.HEXU_WARM_READY_ENDPOINT
+      : undefined);
+  delete process.env.HEXU_WARM_STANDBY;
+  delete process.env.HEXU_HANDOVER_TOKEN;
+  delete process.env.HEXU_WARM_READY_ENDPOINT;
+
   const pluginRuntime: PluginService = new PluginService(logger, daemonConfigStore, daemonVersion, {
+    ...(warmStandby ? { startupGraceMs: 0 } : {}),
     tunnelManager,
     authenticationOptions: dependencies.authenticationOptions,
     usageAgents: {
@@ -1053,17 +1099,22 @@ async function assemblePaseoDaemon({
   const terminalManager = terminalManagerResult.value;
   const managedProcesses = createBootstrapManagedProcessRegistry(config, logger);
   const agentProcesses = new AgentProcessStore({ paseoHome: config.paseoHome, logger });
-  await agentProcesses.collect();
-  // Reconcile the helper-process ledger in the background so it never blocks the
-  // daemon from coming up; terminating a live leftover can take a few seconds.
-  // Best-effort, so a failure is logged here rather than crashing startup.
-  void reconcileManagedProcessLedger(
-    managedProcesses,
-    agentProcesses.interruptedServers(),
-    logger,
-  ).catch((error) => {
-    logger.warn({ err: error }, "Failed to reconcile managed helper process ledger");
-  });
+  const collectAndReconcileAgentProcesses = async () => {
+    await agentProcesses.collect();
+    // Reconcile the helper-process ledger in the background so it never blocks the
+    // daemon from coming up; terminating a live leftover can take a few seconds.
+    // Best-effort, so a failure is logged here rather than crashing startup.
+    void reconcileManagedProcessLedger(
+      managedProcesses,
+      agentProcesses.interruptedServers(),
+      logger,
+    ).catch((error) => {
+      logger.warn({ err: error }, "Failed to reconcile managed helper process ledger");
+    });
+  };
+  if (!warmStandby) {
+    await collectAndReconcileAgentProcesses();
+  }
   const relaySecurityLogger = logger.child({ module: "relay-security" });
   const relayRuntime = createRelayRuntime({
     config: resolveRelayRuntimeConfig(daemonConfigStore.get().relay ?? {}),
@@ -1237,6 +1288,212 @@ async function assemblePaseoDaemon({
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.setHeader("Content-Length", String(json.length));
     res.end(req.method === "HEAD" ? undefined : json);
+  });
+
+  const verifyHandoverRequest = (req: express.Request, res: express.Response): boolean => {
+    if (!handoverToken) {
+      res.status(404).json({ error: "Not found" });
+      return false;
+    }
+    if (!isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+      res.status(403).json({ error: "Forbidden" });
+      return false;
+    }
+    const provided = req.header("x-hexu-handover-token") ?? "";
+    const expectedBuf = Buffer.from(handoverToken, "utf8");
+    const providedBuf = Buffer.from(provided, "utf8");
+    if (
+      expectedBuf.length !== providedBuf.length ||
+      !timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      res.status(401).json({ error: "Unauthorized" });
+      return false;
+    }
+    return true;
+  };
+
+  let warmActivated = !warmStandby;
+  let warmActivationPromise: Promise<{
+    activated: boolean;
+    pid: number;
+    listen: string | null;
+    serverId: string;
+    ownerEndpoint?: string;
+  }> | null = null;
+  let warmQuiesced = false;
+  let warmQuiescePromise: Promise<{ quiesced: boolean; pid: number }> | null = null;
+  let activateLiveFn: (() => Promise<void>) | null = null;
+  let resolveWsServerReady!: () => void;
+  const wsServerReady = new Promise<void>((resolve) => {
+    resolveWsServerReady = resolve;
+  });
+
+  const getWarmStatus = () => {
+    const plugins = pluginRuntime.getWarmReadiness();
+    const ready = !stopping && wsServer !== null && plugins.ready;
+    return {
+      ready,
+      standby: !warmActivated,
+      activated: warmActivated,
+      fatal: plugins.fatal,
+      ...(plugins.error ? { error: plugins.error } : {}),
+      pid: process.pid,
+      plugins,
+    };
+  };
+
+  const waitForWarmStatus = async (timeoutMs: number, signal?: AbortSignal) => {
+    const deadlineMs = Date.now() + timeoutMs;
+    if (wsServer === null && !stopping && !signal?.aborted) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        wsServerReady,
+        new Promise<void>((resolve) => {
+          const onAbort = () => resolve();
+          signal?.addEventListener("abort", onAbort, { once: true });
+          timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, Math.max(0, deadlineMs - Date.now()));
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    if (!stopping && !signal?.aborted) {
+      const remaining = Math.max(0, deadlineMs - Date.now());
+      await pluginRuntime.waitForWarmReady({ timeoutMs: remaining, signal });
+    }
+    return getWarmStatus();
+  };
+
+  const notifyWarmReadyEndpoint = (
+    endpoint: string,
+    token: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> =>
+    new Promise((resolve) => {
+      const connectOpts = (() => {
+        if (process.platform === "win32" || !endpoint.startsWith("/")) {
+          const colon = endpoint.lastIndexOf(":");
+          const port = colon > 0 ? Number(endpoint.slice(colon + 1)) : Number.NaN;
+          if (Number.isInteger(port) && port > 0 && port <= 65535) {
+            const host = endpoint.slice(0, colon).replace(/^\[|\]$/g, "") || "127.0.0.1";
+            return { host, port };
+          }
+        }
+        return { path: endpoint };
+      })();
+      const socket = createConnection(connectOpts);
+      const done = () => {
+        socket.removeAllListeners();
+        resolve();
+      };
+      socket.once("error", (err) => {
+        logger.debug({ err, endpoint }, "Single-shot warm-readiness notification skipped");
+        done();
+      });
+      socket.once("close", done);
+      socket.once("connect", () => {
+        const line = `${JSON.stringify({ token, ...payload })}\n`;
+        socket.end(line);
+      });
+      socket.setTimeout(5000, () => {
+        socket.destroy();
+        done();
+      });
+    });
+
+  const activate = async () => {
+    if (warmActivated) {
+      return {
+        activated: true,
+        pid: process.pid,
+        listen: boundListenTarget ? formatListenTarget(boundListenTarget) : null,
+        serverId,
+        ...(ownerListener?.endpoint ? { ownerEndpoint: ownerListener.endpoint } : {}),
+      };
+    }
+    warmActivationPromise ??= (async () => {
+      if (!activateLiveFn) {
+        throw new Error("Warm-standby daemon has not finished initializing");
+      }
+      await activateLiveFn();
+      warmActivated = true;
+      await config.onWarmActivated?.();
+      return {
+        activated: true,
+        pid: process.pid,
+        listen: boundListenTarget ? formatListenTarget(boundListenTarget) : null,
+        serverId,
+        ...(ownerListener?.endpoint ? { ownerEndpoint: ownerListener.endpoint } : {}),
+      };
+    })().catch((err) => {
+      warmActivationPromise = null;
+      throw err;
+    });
+    return await warmActivationPromise;
+  };
+
+  app.get("/api/internal/warm-status", (req, res) => {
+    if (!verifyHandoverRequest(req, res)) return;
+    const status = getWarmStatus();
+    res.status(status.fatal ? 503 : 200).json(status);
+  });
+
+  app.get("/api/internal/warm-ready", (req, res) => {
+    if (!verifyHandoverRequest(req, res)) return;
+    const rawTimeout = Number(req.query.timeoutMs);
+    const timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout >= 0
+        ? Math.min(rawTimeout, 600_000)
+        : 60_000;
+    const controller = new AbortController();
+    req.once("close", () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    void waitForWarmStatus(timeoutMs, controller.signal).then(
+      (status) => {
+        if (res.writableEnded) return;
+        let code = 408;
+        if (status.fatal) code = 503;
+        else if (status.ready) code = 200;
+        res.status(code).json(status);
+      },
+      (err: unknown) => {
+        if (res.writableEnded) return;
+        const message = err instanceof Error ? err.message : String(err);
+        res.status(500).json({ ready: false, fatal: true, error: message });
+      },
+    );
+  });
+
+  app.post("/api/internal/warm-activate", (req, res) => {
+    if (!verifyHandoverRequest(req, res)) return;
+    void activate().then(
+      (result) => {
+        res.status(200).json(result);
+      },
+      (err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        logger.error({ err }, "Warm handover activation failed");
+        res.status(500).json({ activated: false, error: message });
+      },
+    );
+  });
+
+  app.post("/api/internal/warm-quiesce", (req, res) => {
+    if (!verifyHandoverRequest(req, res)) return;
+    void quiesceForHandover().then(
+      (result) => {
+        res.status(200).json(result);
+      },
+      (err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        logger.error({ err }, "Warm handover quiesce failed");
+        res.status(500).json({ quiesced: false, error: message });
+      },
+    );
   });
 
   const handleTerminalActivityRequest = createTerminalActivityRouteHandler(terminalManager);
@@ -2674,22 +2931,28 @@ async function assemblePaseoDaemon({
       const startOwner = dependencies.startOwnerListener ?? startOwnerListener;
       const ownerIsSoleListener =
         listenTarget.type === "socket" && isUnixOwnerEndpoint(config.paseoHome, listenTarget.path);
-      try {
-        ownerListener = await startOwner(config.paseoHome, httpServer);
-      } catch (error) {
-        if (ownerIsSoleListener) {
-          throw error;
+      const bindOwnerListener = async () => {
+        if (ownerListener) return;
+        try {
+          ownerListener = await startOwner(config.paseoHome, httpServer);
+        } catch (error) {
+          if (ownerIsSoleListener) {
+            throw error;
+          }
+          logger.warn(
+            { err: error },
+            "Failed to start local owner IPC listener; continuing without local owner IPC",
+          );
+          ownerListener = null;
         }
-        logger.warn(
-          { err: error },
-          "Failed to start local owner IPC listener; continuing without local owner IPC",
-        );
-        ownerListener = null;
-      }
-      if (!ownerListener && ownerIsSoleListener) {
-        throw new Error(
-          "Local owner IPC listener is unavailable and no network listener is configured",
-        );
+        if (!ownerListener && ownerIsSoleListener) {
+          throw new Error(
+            "Local owner IPC listener is unavailable and no network listener is configured",
+          );
+        }
+      };
+      if (!warmStandby) {
+        await bindOwnerListener();
       }
 
       const sharedEndpoint =
@@ -2796,6 +3059,7 @@ async function assemblePaseoDaemon({
                 daemonStatusRpc: dependencies.serverFeatureOverrides?.daemonStatusRpc,
                 relayConfig: dependencies.serverFeatureOverrides?.relayConfig,
                 startPaused: true,
+                deferLocalListeners: warmStandby,
                 workspaceFileObserver,
                 projectConfigStore,
                 workspaceSandbox,
@@ -2881,50 +3145,83 @@ async function assemblePaseoDaemon({
               waitForResume: (agentId) =>
                 restartRecovery.waitForResume(agentId, new AbortController().signal),
             });
-            if (pendingPluginStarts) {
-              void (async () => {
-                await pendingPluginStarts;
-                if (stopping) return;
+
+            const startLiveServices = async () => {
+              if (warmStandby) {
+                await Promise.all([
+                  agentStorage.reloadActiveFromDatabase(),
+                  workspaceRegistry?.reloadActiveFromDatabase() ?? Promise.resolve(),
+                  projectRegistry.reloadFromStorage(),
+                ]);
+                await collectAndReconcileAgentProcesses();
+                await bindOwnerListener();
+                wsServer?.startLocalListeners();
+              }
+              if (pendingPluginStarts) {
+                void (async () => {
+                  await pendingPluginStarts;
+                  if (stopping) return;
+                  restartRecovery.resumePending();
+                  await startSchedules();
+                })().catch((error) => {
+                  logger.error({ err: error }, "Failed to start schedules after plugins");
+                });
+              } else {
                 restartRecovery.resumePending();
                 await startSchedules();
-              })().catch((error) => {
-                logger.error({ err: error }, "Failed to start schedules after plugins");
+              }
+              // Restore PR watches before subscriptions evaluate whether targets have settled.
+              await changeRequestWatches.start();
+              await agentSubscriptions.start();
+              await mcpServer.start().catch((error) => {
+                logger.error({ err: error }, "MCP Server failed to start");
               });
-            } else {
-              restartRecovery.resumePending();
-              await startSchedules();
-            }
-            // Restore PR watches before subscriptions evaluate whether targets have settled.
-            await changeRequestWatches.start();
-            await agentSubscriptions.start();
-            await mcpServer.start().catch((error) => {
-              logger.error({ err: error }, "MCP Server failed to start");
-            });
-            await listeners.apply(config.listen);
-            wsServer.beginAcceptingConnections();
-            relayRuntime.start();
-            await hubRelationships.start();
+              await listeners.apply(config.listen);
+              wsServer?.beginAcceptingConnections();
+              relayRuntime.start();
+              await hubRelationships.start();
 
-            if (config.lanPairingEnabled) {
-              lanServices = await startLanPairing({
-                env: process.env,
-                paseoHome: config.paseoHome,
-                serverId,
-                daemonKeyPair: daemonKeyPair.keyPair,
-                daemonPublicKeyB64: daemonKeyPair.publicKeyB64,
-                getLabel: () => getHostName(),
-                getMachineKind: () => getCachedHostMachineKind(),
-                version: daemonVersion,
-                accessService,
-                connectedHosts: wsServer.getConnectedHosts(),
-                relayControl,
-                appBaseUrl,
-                attachLanSocket: async (ws, metadata) => {
-                  await wsServer?.attachExternalSocket(ws, metadata);
-                },
-                logger,
-              });
-              if (lanServices) wsServer.setLanRuntime(lanServices);
+              if (config.lanPairingEnabled) {
+                lanServices = await startLanPairing({
+                  env: process.env,
+                  paseoHome: config.paseoHome,
+                  serverId,
+                  daemonKeyPair: daemonKeyPair.keyPair,
+                  daemonPublicKeyB64: daemonKeyPair.publicKeyB64,
+                  getLabel: () => getHostName(),
+                  getMachineKind: () => getCachedHostMachineKind(),
+                  version: daemonVersion,
+                  accessService,
+                  connectedHosts: wsServer!.getConnectedHosts(),
+                  relayControl,
+                  appBaseUrl,
+                  attachLanSocket: async (ws, metadata) => {
+                    await wsServer?.attachExternalSocket(ws, metadata);
+                  },
+                  logger,
+                });
+                if (lanServices) wsServer?.setLanRuntime(lanServices);
+              }
+              if (warmStandby) {
+                speechService.start();
+                scriptHealthMonitor.start();
+                daemonConfigStore.startWatching();
+              }
+            };
+
+            activateLiveFn = startLiveServices;
+            resolveWsServerReady();
+            if (!warmStandby) {
+              await startLiveServices();
+            } else {
+              logger.info({ elapsed: elapsed() }, "Warm-standby daemon initialized; awaiting handover activation");
+              if (warmReadyEndpoint && handoverToken) {
+                void waitForWarmStatus(600_000)
+                  .then((status) => notifyWarmReadyEndpoint(warmReadyEndpoint, handoverToken, status))
+                  .catch((err) => {
+                    logger.debug({ err }, "Warm-standby readiness notification failed");
+                  });
+              }
             }
           };
 
@@ -2946,11 +3243,14 @@ async function assemblePaseoDaemon({
 
       // Start speech service after listening so synchronous Sherpa native
       // model loading doesn't block the server from accepting connections.
-      speechService.start();
-      scriptHealthMonitor.start();
-      daemonConfigStore.startWatching();
+      if (!warmStandby) {
+        speechService.start();
+        scriptHealthMonitor.start();
+        daemonConfigStore.startWatching();
+      }
     } catch (error) {
       stopping = true;
+      resolveWsServerReady();
       // First, as in stop(): the resumes not yet started stay owed to the next start.
       restartRecovery.close();
       await disposeWorkspaceReconciliation();
@@ -2995,14 +3295,71 @@ async function assemblePaseoDaemon({
     }
   };
 
+  const quiesceForHandover = async (): Promise<{ quiesced: boolean; pid: number }> => {
+    if (warmQuiesced) {
+      return { quiesced: true, pid: process.pid };
+    }
+    warmQuiescePromise ??= (async () => {
+      config.onWarmQuiesced?.();
+      await daemonConfigStore.stopWatching().catch(() => undefined);
+      restartRecovery.close();
+      scriptHealthMonitor.stop();
+      void disposeWorkspaceReconciliation();
+      await Promise.allSettled([
+        wsServer?.broadcastHandoverAndPrepareShutdown({
+          retryAfterMs: 0,
+          reason: "warm_handover",
+        }) ?? Promise.resolve(),
+        mcpServer.stop().catch(() => undefined),
+        hubRelationships.stop().catch(() => undefined),
+        changeRequestWatches.close().catch(() => undefined),
+        agentSubscriptions.close().catch(() => undefined),
+        scheduleService.stop().catch(() => undefined),
+        relayRuntime.stop().catch(() => undefined),
+      ]);
+      if (lanServices) {
+        await Promise.allSettled([
+          lanServices.discovery.stop().catch(() => undefined),
+          lanServices.pairing.stop().catch(() => undefined),
+        ]);
+        lanServices = null;
+      }
+      agentManager.prepareForShutdown();
+      await restartRecovery.captureRunningAgents();
+      if (process.platform !== "win32") {
+        const preservedAgentIds = agentProcesses.handoverEligibleAgentIds();
+        if (preservedAgentIds.size > 0) {
+          await agentManager.detachAgentsForHandover(preservedAgentIds);
+          await agentStorage.flush().catch(() => undefined);
+          await agentProcesses.detachForHandover(preservedAgentIds);
+        }
+      }
+      await agentStorage.flush().catch(() => undefined);
+      try {
+        database.flush();
+      } catch (err) {
+        logger.debug({ err }, "WAL flush skipped during warm handover quiesce");
+      }
+      await terminalManager.detach().catch((err) => {
+        logger.warn({ err }, "Terminal detach failed during warm handover quiesce");
+      });
+      await ownerListener?.close().catch(() => undefined);
+      ownerListener = null;
+      warmQuiesced = true;
+      return { quiesced: true, pid: process.pid };
+    })();
+    return await warmQuiescePromise;
+  };
+
   const stop = async (options?: { keepTerminals?: boolean; keepAgents?: boolean }) => {
     stopping = true;
     try {
       await daemonConfigStore.stopWatching();
       // First, so nothing below starts another resume or releases messages waiting for one.
       restartRecovery.close();
-      const keepTerminals = options?.keepTerminals === true;
-      const keepAgents = options?.keepAgents === true && process.platform !== "win32";
+      const keepTerminals = options?.keepTerminals === true || warmQuiesced;
+      const keepAgents =
+        (options?.keepAgents === true || warmQuiesced) && process.platform !== "win32";
       let terminalShutdownError: unknown = null;
       agentMcpTokens.clear();
       // Stop tracking plugin provider registrations before anything tears plugins
@@ -3171,6 +3528,10 @@ async function assemblePaseoDaemon({
     getListenTarget: () => boundListenTarget,
     getOwnerEndpoint: () => ownerListener?.endpoint,
     getServerId: () => serverId,
+    isStandby: () => !warmActivated,
+    getWarmStatus,
+    activate,
+    quiesceForHandover,
   };
 }
 

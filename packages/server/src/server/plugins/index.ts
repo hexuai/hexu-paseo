@@ -1,6 +1,7 @@
 import type { PluginSessionsRuntime } from "./agent-tools.js";
 import type { PluginLifecycle } from "./lifecycle/index.js";
 import path from "node:path";
+import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import type pino from "pino";
 import type { ProviderInstallation, ProviderRegistration } from "@getpaseo/plugin/server/provider";
@@ -140,6 +141,18 @@ interface PluginServiceDependencies {
 
 /** Cached native plugins start in 1 to 3 s; compiling one takes about a minute. */
 const NATIVE_STARTUP_GRACE_MS = 15_000;
+const DEFAULT_WARM_SLOW_PLUGIN_GRACE_MS = 5_000;
+
+export interface WarmReadinessStatus {
+  ready: boolean;
+  allReady: boolean;
+  fatal: boolean;
+  error?: string;
+  readyPlugins: string[];
+  starting: string[];
+  coreStarting: string[];
+  failedRequired: string[];
+}
 
 function resolvePluginStatus(input: {
   enabled: boolean;
@@ -167,6 +180,7 @@ export class PluginService {
   /** Restarts of required plugins in progress; pre-launch hooks wait so launches never skip a required plugin. */
   private readonly requiredRestarts = new Set<Promise<void>>();
   private readonly listeners = new Set<(pluginId: string) => void>();
+  private readonly warmReadinessListeners = new Set<() => void>();
   private readonly providers = new Map<string, HostedProviderRegistration>();
   private readonly usageSources: UsageSourceRegistry;
   private readonly usageSourceIdsByPlugin = new Map<string, string[]>();
@@ -184,6 +198,7 @@ export class PluginService {
   private startupComplete = false;
   /** Plugins from startup that have not started or failed yet. */
   private readonly startingPlugins = new Set<string>();
+  private coreSettledAtMs: number | null = null;
   private lateStarts: Promise<void> | null = null;
   private requestStop: () => void = () => undefined;
   private readonly stopRequested = new Promise<void>((resolve) => {
@@ -479,6 +494,232 @@ export class PluginService {
   }
 
   /**
+   * Reports whether plugins are ready for a warm handover cutover.
+   *
+   * Required, built-in, and bundled/prebuilt plugins always gate readiness. Slow-compiling
+   * third-party user plugins get a bounded grace window once core plugins have settled so a
+   * single uncompiled user plugin cannot stall a server update indefinitely.
+   */
+  getWarmReadiness(options?: {
+    slowPluginGraceMs?: number;
+    requiredPlugins?: readonly string[];
+    waitAll?: boolean;
+    nowMs?: number;
+  }): WarmReadinessStatus {
+    const config = this.configStore.get();
+    const running = this.runtime
+      .catalog()
+      .map((plugin) => plugin.id)
+      .sort((a, b) => a.localeCompare(b));
+    if (config.pluginsEnabled !== true) {
+      return {
+        ready: this.startupComplete,
+        allReady: this.startupComplete,
+        fatal: false,
+        readyPlugins: running,
+        starting: [],
+        coreStarting: [],
+        failedRequired: [],
+      };
+    }
+
+    const runningSet = new Set(running);
+    const starting = [...this.startingPlugins].sort((a, b) => a.localeCompare(b));
+    const explicitRequired = new Set(options?.requiredPlugins ?? []);
+    const envRequired = process.env.HEXU_WARM_REQUIRED_PLUGINS;
+    if (envRequired) {
+      for (const id of envRequired.split(",")) {
+        const trimmed = id.trim();
+        if (trimmed) explicitRequired.add(trimmed);
+      }
+    }
+    const waitAll = options?.waitAll ?? process.env.HEXU_WARM_WAIT_ALL_PLUGINS === "1";
+    const parsedGrace = Number(process.env.HEXU_WARM_SLOW_PLUGIN_GRACE_MS);
+    const slowPluginGraceMs =
+      options?.slowPluginGraceMs ??
+      (Number.isFinite(parsedGrace) && parsedGrace >= 0
+        ? parsedGrace
+        : DEFAULT_WARM_SLOW_PLUGIN_GRACE_MS);
+
+    const enabledEntries = Object.entries(config.plugins ?? {}).filter(
+      ([, source]) => source.enabled !== false,
+    );
+    const failedRequired: string[] = [];
+    for (const [pluginId, source] of enabledEntries) {
+      const mustSucceed = source.required === true || explicitRequired.has(pluginId);
+      if (mustSucceed && !runningSet.has(pluginId) && !this.startingPlugins.has(pluginId)) {
+        if (this.startupComplete || this.errors.has(pluginId)) {
+          failedRequired.push(pluginId);
+        }
+      }
+    }
+    failedRequired.sort((a, b) => a.localeCompare(b));
+
+    if (failedRequired.length > 0) {
+      const details = failedRequired
+        .map((id) => `${id} (${this.errors.get(id) ?? "plugin did not start"})`)
+        .join("; ");
+      return {
+        ready: false,
+        allReady: false,
+        fatal: true,
+        error: `Required plugins failed during warm-up: ${details}`,
+        readyPlugins: running,
+        starting,
+        coreStarting: [],
+        failedRequired,
+      };
+    }
+
+    if (!this.started) {
+      return {
+        ready: false,
+        allReady: false,
+        fatal: false,
+        readyPlugins: running,
+        starting,
+        coreStarting: starting,
+        failedRequired: [],
+      };
+    }
+
+    const coreStarting = starting.filter((pluginId) => {
+      if (waitAll) return true;
+      if (this.builtinPluginIds.has(pluginId) || explicitRequired.has(pluginId)) return true;
+      const source = config.plugins?.[pluginId];
+      if (!source) return false;
+      if (source.required === true) return true;
+      return this.isFastCorePlugin(source.path);
+    });
+
+    const allReady = this.startupComplete && starting.length === 0;
+    const nowMs = options?.nowMs ?? Date.now();
+    if (this.startupComplete && coreStarting.length === 0) {
+      this.coreSettledAtMs ??= nowMs;
+    } else {
+      this.coreSettledAtMs = null;
+    }
+
+    const graceElapsed =
+      this.coreSettledAtMs !== null && nowMs - this.coreSettledAtMs >= slowPluginGraceMs;
+    const ready = allReady || (this.startupComplete && coreStarting.length === 0 && graceElapsed);
+
+    return {
+      ready,
+      allReady,
+      fatal: false,
+      readyPlugins: running,
+      starting,
+      coreStarting,
+      failedRequired: [],
+    };
+  }
+
+  /**
+   * Event-driven single-shot wait for warm-handover readiness (zero polling).
+   * Resolves immediately once required/core plugins are ready (plus any bounded
+   * slow-plugin grace window), a required plugin fails fatally, or timeoutMs elapses.
+   */
+  waitForWarmReady(options?: {
+    timeoutMs?: number;
+    slowPluginGraceMs?: number;
+    requiredPlugins?: readonly string[];
+    waitAll?: boolean;
+    signal?: AbortSignal;
+  }): Promise<WarmReadinessStatus> {
+    const initial = this.getWarmReadiness(options);
+    if (initial.ready || initial.fatal || options?.signal?.aborted) {
+      return Promise.resolve(initial);
+    }
+
+    const parsedGrace = Number(process.env.HEXU_WARM_SLOW_PLUGIN_GRACE_MS);
+    const slowPluginGraceMs =
+      options?.slowPluginGraceMs ??
+      (Number.isFinite(parsedGrace) && parsedGrace >= 0
+        ? parsedGrace
+        : DEFAULT_WARM_SLOW_PLUGIN_GRACE_MS);
+
+    return new Promise<WarmReadinessStatus>((resolve) => {
+      let settled = false;
+      let graceTimer: ReturnType<typeof setTimeout> | null = null;
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanup = () => {
+        this.warmReadinessListeners.delete(check);
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        options?.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const finish = (status: WarmReadinessStatus) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(status);
+      };
+
+      const onAbort = () => {
+        finish(this.getWarmReadiness(options));
+      };
+
+      const check = () => {
+        if (settled) return;
+        const status = this.getWarmReadiness(options);
+        if (status.ready || status.fatal) {
+          finish(status);
+          return;
+        }
+        if (
+          this.startupComplete &&
+          status.coreStarting.length === 0 &&
+          this.coreSettledAtMs !== null &&
+          graceTimer === null
+        ) {
+          const remainingGrace = Math.max(
+            0,
+            this.coreSettledAtMs + slowPluginGraceMs - Date.now(),
+          );
+          graceTimer = setTimeout(() => {
+            graceTimer = null;
+            check();
+          }, remainingGrace);
+          graceTimer.unref?.();
+        }
+      };
+
+      this.warmReadinessListeners.add(check);
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
+
+      const timeoutMs = options?.timeoutMs;
+      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs >= 0) {
+        timeoutTimer = setTimeout(() => {
+          finish(this.getWarmReadiness(options));
+        }, timeoutMs);
+        timeoutTimer.unref?.();
+      }
+
+      check();
+    });
+  }
+
+  private isFastCorePlugin(rawPath: string): boolean {
+    if (!isNativeBuild()) return true;
+    const resolved = path.resolve(expandTilde(rawPath));
+    const execDir = path.dirname(process.execPath);
+    if (resolved.startsWith(`${execDir}${path.sep}`)) return true;
+    for (const marker of ["plugin.wasm", "dist", "prebuilt"]) {
+      if (existsSync(path.join(resolved, marker))) return true;
+    }
+    return false;
+  }
+
+  /**
    * Starts all plugins. Rejects if a required plugin fails. Other plugins may still be starting
    * when this returns, see `pendingStarts`; they are published like plugins enabled at runtime.
    */
@@ -530,6 +771,7 @@ export class PluginService {
       }
     }
     this.startupComplete = true;
+    this.notifyWarmReadiness();
     this.configStore.onFieldChange("pluginsEnabled", (value) => {
       this.usageSources.invalidateDiscovery();
       this.handleGlobalSwitch(value === true);
@@ -1660,6 +1902,11 @@ export class PluginService {
 
   private notify(pluginId: string): void {
     for (const listener of this.listeners) listener(pluginId);
+    this.notifyWarmReadiness();
+  }
+
+  private notifyWarmReadiness(): void {
+    for (const listener of this.warmReadinessListeners) listener();
   }
 
   private isPluginRunning(pluginId: string): boolean {
