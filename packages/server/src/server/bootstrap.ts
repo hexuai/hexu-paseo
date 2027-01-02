@@ -2883,9 +2883,9 @@ async function assemblePaseoDaemon({
       scriptHealthMonitor.start();
     } catch (error) {
       stopping = true;
-      await llmProxy?.stop();
       // First, as in stop(): the resumes not yet started stay owed to the next start.
       restartRecovery.close();
+      await llmProxy?.stop();
       await disposeWorkspaceReconciliation();
       await scheduleService.stop().catch(() => undefined);
       if (lanServices) {
@@ -2931,9 +2931,9 @@ async function assemblePaseoDaemon({
   const stop = async (options?: { keepTerminals?: boolean; keepAgents?: boolean }) => {
     stopping = true;
     try {
-      await llmProxy?.stop();
       // First, so nothing below starts another resume or releases messages waiting for one.
       restartRecovery.close();
+      await llmProxy?.stop();
       const keepTerminals = options?.keepTerminals === true;
       const keepAgents = options?.keepAgents === true && process.platform !== "win32";
       let terminalShutdownError: unknown = null;
