@@ -8480,6 +8480,43 @@ test("detachAgent removes relationship lifecycle labels from a stored-only agent
   expect((await storage.get(child.id))?.labels).toEqual({ role: "reviewer" });
 });
 
+test("a workspace move that fails half way puts every agent back and removes the workspace", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-move-rollback-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient() },
+    registry: storage,
+    logger,
+  });
+  const create = (title: string, labels?: Record<string, string>) =>
+    manager.createAgent({ provider: "codex", cwd: workdir, title }, undefined, {
+      workspaceId: "ws-old",
+      labels,
+    });
+  const parent = await create("Parent");
+  const child = await create("Child", { [PARENT_AGENT_ID_LABEL]: parent.id });
+  await create("Other");
+  const applySnapshot = storage.applySnapshot.bind(storage);
+  vi.spyOn(storage, "applySnapshot").mockImplementation(async (agent, options) => {
+    if (agent.id === child.id && agent.workspaceId === "ws-new") throw new Error("disk full");
+    await applySnapshot(agent, options);
+  });
+  const remove = vi.fn(async () => undefined);
+
+  await expect(
+    manager.moveAgentToNewWorkspace(parent.id, {
+      create: async () => ({ workspaceId: "ws-new" }),
+      remove,
+    }),
+  ).rejects.toThrow("disk full");
+
+  expect(remove).toHaveBeenCalledOnce();
+  for (const { id } of [parent, child]) {
+    expect(manager.getAgent(id)?.workspaceId).toBe("ws-old");
+    expect((await storage.get(id))?.workspaceId).toBe("ws-old");
+  }
+});
+
 test("archiveAgent does not cascade to a detached former child", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-detach-cascade-"));
   const storagePath = join(workdir, "agents");

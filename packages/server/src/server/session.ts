@@ -4639,6 +4639,8 @@ export class Session {
     switch (msg.type) {
       case "agent.detach.request":
         return this.handleDetachAgentRequest(msg.agentId, msg.requestId);
+      case "agent.workspace.move.request":
+        return this.handleAgentWorkspaceMoveRequest(msg.agentId, msg.requestId);
       default:
         return undefined;
     }
@@ -5628,6 +5630,49 @@ export class Session {
         },
       });
     }
+  }
+
+  private async handleAgentWorkspaceMoveRequest(agentId: string, requestId: string): Promise<void> {
+    const respond = (workspace: WorkspaceDescriptorPayload | null, error: string | null) =>
+      this.emit({
+        type: "agent.workspace.move.response",
+        payload: { requestId, agentId, workspace, error },
+      });
+    try {
+      const workspace = await this.moveAgentToNewWorkspace(agentId);
+      respond(await this.describeWorkspaceRecord(workspace), null);
+    } catch (error) {
+      this.sessionLogger.error({ err: error, agentId, requestId }, "Failed to move agent");
+      respond(null, getErrorMessageOr(error, "Failed to move agent"));
+    }
+  }
+
+  private async moveAgentToNewWorkspace(agentId: string): Promise<PersistedWorkspaceRecord> {
+    const sourceId = (await this.agentStorage.get(agentId))?.workspaceId;
+    if (!sourceId) throw new Error(`Agent not found in a workspace: ${agentId}`);
+    // The checkout gate keeps an archive of the old workspace from running half way through: it would
+    // archive the agent, or delete the directory before the new workspace holds on to it.
+    return this.withWorkspaceCheckout(sourceId, async () => {
+      const source = await this.workspaceRegistry.get(sourceId);
+      if (!source || source.archivedAt) throw new Error(`Workspace not found: ${sourceId}`);
+      if (source.background) throw new Error("An agent in a background workspace cannot be moved");
+      const created = await this.agentManager.moveAgentToNewWorkspace(agentId, {
+        create: async (agent) => {
+          if (agent.workspaceId !== sourceId) throw new Error("The agent changed workspace");
+          return this.workspaceProvisioning.createWorkspaceForDirectory(
+            source.cwd,
+            agent.title,
+            source.projectId ?? undefined,
+            { caller: this.currentCaller() },
+          );
+        },
+        remove: ({ workspaceId }) => this.workspaceRegistry.remove(workspaceId),
+      });
+      this.workspaceObservation.touchWorkspace(created.workspaceId);
+      await this.agentUpdates.flushAgentUpdates(agentId);
+      await this.publishWorkspaceArchiveUpdates([sourceId, created.workspaceId]);
+      return created;
+    });
   }
 
   private async handleCloseItemsRequest(msg: CloseItemsRequest): Promise<void> {

@@ -4989,6 +4989,20 @@ export class DaemonClientCore {
     }
   }
 
+  async moveAgentToNewWorkspace(agentId: string): Promise<FetchWorkspacesEntry> {
+    const payload =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.workspace.move.response">({
+        message: {
+          type: "agent.workspace.move.request",
+          agentId,
+        },
+      });
+    if (!payload.workspace) {
+      throw new Error(payload.error ?? "moveAgentToNewWorkspace rejected");
+    }
+    return payload.workspace;
+  }
+
   async updateAgent(
     agentId: string,
     updates: { name?: string; labels?: Record<string, string> },
