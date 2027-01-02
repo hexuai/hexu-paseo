@@ -8285,7 +8285,11 @@ test.each(["live", "closed"] as const)(
   "repeated identical metadata patches skip writes and updates (%s)",
   async (state) => {
     const cwd = mkdtempSync(join(tmpdir(), "agent-metadata-noop-"));
-    const database = openDaemonDatabase({ path: ":memory:", modules: [agentStorageSchema], logger });
+    const database = openDaemonDatabase({
+      path: ":memory:",
+      modules: [agentStorageSchema],
+      logger,
+    });
     let writes = 0;
     const storage = new AgentStorage(join(cwd, "agents"), logger, {
       database: interceptDatabase(database, { beforeWrite: () => writes++ }),

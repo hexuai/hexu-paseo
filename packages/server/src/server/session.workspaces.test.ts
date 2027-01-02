@@ -149,6 +149,10 @@ afterEach(async () => {
 });
 
 interface SessionTestAccess {
+  workspaceObservation: {
+    reconcileNow(): Promise<void>;
+    touchWorkspace(workspaceId: string): void;
+  };
   projectRegistry: {
     list(...args: unknown[]): Promise<unknown[]>;
     archive(projectId: string, archivedAt: string): Promise<void>;
@@ -10922,6 +10926,7 @@ async function createSessionWithTerminalManager(options: {
     subscribe: { subscriptionId: "sub-workspaces" },
   });
 
+  await session.workspaceObservation.reconcileNow();
   return { session, terminalManager };
 }
 
@@ -13616,7 +13621,7 @@ test("reconcileWorkspaceGitObservers live-watches only active workspaces and one
     });
 
     // Mode 1 (live watch): only foreground running workspace; background and idle stay unwatched.
-    expect(registerOrder).toEqual(["running-mid"]);
+    await expect.poll(() => registerOrder).toEqual(["running-mid"]);
 
     // Mode 2 (one-shot refresh): all remaining foreground workspaces hydrate in exact priority order.
     await vi.waitFor(() =>
