@@ -1606,6 +1606,9 @@ async function assemblePaseoDaemon({
         statusCode: 409,
       });
     }
+    if (receipt?.status === "aborted") {
+      throw Object.assign(new Error("Durable handover receipt was aborted"), { statusCode: 409 });
+    }
     if (
       receipt?.status !== "committed" ||
       receipt.handoverEpoch !== handoverEpoch ||

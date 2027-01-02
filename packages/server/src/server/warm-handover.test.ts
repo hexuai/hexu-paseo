@@ -344,13 +344,13 @@ describe("warm handover primitives", () => {
       ).rejects.toThrow(/aborted/i);
       expect(standby.isStandby()).toBe(true);
 
-      // Candidate B winning CAS blocks candidate A from activating on the same epoch.
+      // A different committed owner blocks activation on the same epoch.
       await writeFile(
         path.join(paseoHome, "handover-commit.json"),
         JSON.stringify({
           protocol: 1,
           casVersion: 2,
-          status: "claiming",
+          status: "committed",
           handoverEpoch: 5,
           candidateId: "cand-winner-B",
           predecessorCasVersion: 1,
@@ -363,16 +363,16 @@ describe("warm handover primitives", () => {
           candidateId: "cand-epoch-5",
           predecessorCasVersion: 1,
         }),
-      ).rejects.toThrow(/cand-winner-B/);
+      ).rejects.toThrow(/does not match activation tuple/);
       expect(standby.isStandby()).toBe(true);
 
-      // Write matching durable claiming receipt for cand-epoch-5 and activate cleanly.
+      // Write matching durable committed receipt for cand-epoch-5 and activate cleanly.
       await writeFile(
         path.join(paseoHome, "handover-commit.json"),
         JSON.stringify({
           protocol: 1,
           casVersion: 3,
-          status: "claiming",
+          status: "committed",
           handoverEpoch: 5,
           candidateId: "cand-epoch-5",
           predecessorCasVersion: 2,
@@ -389,6 +389,7 @@ describe("warm handover primitives", () => {
       expect(activated.activated).toBe(true);
       expect(activated.handoverEpoch).toBe(5);
       expect(activated.candidateId).toBe("cand-epoch-5");
+      expect(activated.casVersion).toBe(3);
       expect(standby.isStandby()).toBe(false);
       expect(standby.getWarmStatus()).toMatchObject({
         standby: false,
@@ -399,11 +400,11 @@ describe("warm handover primitives", () => {
 
       // Stale epoch or conflicting candidateId at same epoch is rejected monotonically.
       await expect(
-        standby.activate({ handoverEpoch: 4, candidateId: "cand-stale" }),
-      ).rejects.toThrow(/Stale handoverEpoch/);
+        standby.activate({ handoverEpoch: 4, candidateId: "cand-stale", predecessorCasVersion: 2 }),
+      ).rejects.toThrow(/does not match activation tuple/);
       await expect(
-        standby.activate({ handoverEpoch: 5, candidateId: "cand-other" }),
-      ).rejects.toThrow(/Conflicting candidateId/);
+        standby.activate({ handoverEpoch: 5, candidateId: "cand-other", predecessorCasVersion: 2 }),
+      ).rejects.toThrow(/does not match activation tuple/);
 
       // Post-activation storage must reflect post-flush state:
       // - ag_live_finishes_during_warmup stayed idle and was NOT repaired/queued as stale running
