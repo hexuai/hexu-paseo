@@ -84,6 +84,7 @@ interface SupportedMutableConfigPatch {
   plugins?: MutableDaemonConfig["plugins"];
   features?: SpeechSettingsPatch;
   workspaceSandbox?: MutableDaemonConfigPatch["workspaceSandbox"];
+  agentIsolation?: MutableDaemonConfigPatch["agentIsolation"];
 }
 
 const SPEECH_PERSISTED_PATHS = ["features.dictation", "features.voiceMode"];
@@ -621,6 +622,7 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
     ...(patch.plugins !== undefined ? { plugins: patch.plugins } : {}),
     ...(patch.features !== undefined ? { features: patch.features } : {}),
     ...(patch.workspaceSandbox !== undefined ? { workspaceSandbox: patch.workspaceSandbox } : {}),
+    ...(patch.agentIsolation !== undefined ? { agentIsolation: patch.agentIsolation } : {}),
   };
 }
 
@@ -687,6 +689,13 @@ export interface DaemonWorkspaceSandboxReloadOwner {
   getWireConfig(): NonNullable<MutableDaemonConfig["workspaceSandbox"]>;
 }
 
+export interface DaemonAgentIsolationReloadOwner {
+  reloadFromPersisted(
+    persisted: NonNullable<PersistedConfig["daemon"]>["agentIsolation"],
+  ): Promise<{ changed: boolean }>;
+  getWireConfig(): NonNullable<MutableDaemonConfig["agentIsolation"]>;
+}
+
 export class DaemonConfigStore {
   private mutations: Promise<unknown> = Promise.resolve();
   private current: MutableDaemonConfig;
@@ -701,6 +710,7 @@ export class DaemonConfigStore {
   private readonly speechOwner: SpeechSettingsOwner | undefined;
   private passwordOwner?: DaemonPasswordReloadOwner;
   private workspaceSandboxOwner?: DaemonWorkspaceSandboxReloadOwner;
+  private agentIsolationOwner?: DaemonAgentIsolationReloadOwner;
   private listeners?: ReturnType<typeof createDaemonListeners>;
   private lastKnownPersisted: PersistedConfig;
   private stopConfigWatch?: () => Promise<void>;
@@ -731,6 +741,7 @@ export class DaemonConfigStore {
       worktrees: this.readWorktrees(this.startupPersisted.worktrees?.root),
       ...this.readSpeech(this.startupPersisted),
       workspaceSandbox: this.readWorkspaceSandbox(this.startupPersisted),
+      agentIsolation: this.readAgentIsolation(this.startupPersisted),
     });
   }
 
@@ -784,6 +795,7 @@ export class DaemonConfigStore {
       providers: providersPatch,
       worktrees,
       workspaceSandbox,
+      agentIsolation,
       ...configPatch
     } = patch;
     const merged = deepMerge(this.current, configPatch);
@@ -799,6 +811,31 @@ export class DaemonConfigStore {
         ...(workspaceSandbox.swap !== undefined ? { swap: workspaceSandbox.swap } : {}),
         ...(workspaceSandbox.cpu !== undefined ? { cpu: workspaceSandbox.cpu } : {}),
         ...(workspaceSandbox.tasks !== undefined ? { tasks: workspaceSandbox.tasks } : {}),
+      };
+    }
+    if (agentIsolation !== undefined) {
+      const currentIso = this.current.agentIsolation ?? { mode: "off" as const };
+      merged.agentIsolation = {
+        ...currentIso,
+        ...(agentIsolation.mode !== undefined ? { mode: agentIsolation.mode } : {}),
+        ...(agentIsolation.egressAudit !== undefined
+          ? { egressAudit: agentIsolation.egressAudit }
+          : {}),
+        ...(agentIsolation.allowFallback !== undefined
+          ? { allowFallback: agentIsolation.allowFallback }
+          : {}),
+        ...(agentIsolation.extraAllowedPaths !== undefined
+          ? { extraAllowedPaths: agentIsolation.extraAllowedPaths }
+          : {}),
+        ...(agentIsolation.extraAllowedEnv !== undefined
+          ? { extraAllowedEnv: agentIsolation.extraAllowedEnv }
+          : {}),
+        ...(agentIsolation.allowedDomains !== undefined
+          ? { allowedDomains: agentIsolation.allowedDomains }
+          : {}),
+        ...(agentIsolation.blockedDomains !== undefined
+          ? { blockedDomains: agentIsolation.blockedDomains }
+          : {}),
       };
     }
     if (providersPatch !== undefined) {
@@ -870,6 +907,22 @@ export class DaemonConfigStore {
         throw error;
       }
     }
+    if (patch.agentIsolation !== undefined && this.agentIsolationOwner) {
+      try {
+        await this.agentIsolationOwner.reloadFromPersisted(
+          this.lastKnownPersisted.daemon?.agentIsolation,
+        );
+        this.current = MutableDaemonConfigSchema.parse({
+          ...this.current,
+          agentIsolation: this.agentIsolationOwner.getWireConfig(),
+        });
+      } catch (error) {
+        await savePersistedConfigAsync(this.paseoHome, knownBefore, this.logger).catch(() => {});
+        this.lastKnownPersisted = knownBefore;
+        this.applyReplacement(previousCurrent, { removedProviders: [] });
+        throw error;
+      }
+    }
     if (this.speechPersistedChanged(knownBefore, this.lastKnownPersisted)) {
       this.speechOwner?.apply(this.lastKnownPersisted);
     }
@@ -890,6 +943,25 @@ export class DaemonConfigStore {
       swap: ws?.swap ?? null,
       cpu: ws?.cpu ?? null,
       tasks: ws?.tasks ?? null,
+    };
+  }
+
+  private readAgentIsolation(
+    persisted: PersistedConfig,
+  ): NonNullable<MutableDaemonConfig["agentIsolation"]> {
+    if (this.agentIsolationOwner) {
+      return this.agentIsolationOwner.getWireConfig();
+    }
+    const iso = persisted.daemon?.agentIsolation;
+    const mode = iso?.mode ?? "off";
+    return {
+      mode,
+      egressAudit: mode === "strict" ? true : iso?.egressAudit === true,
+      allowFallback: iso?.allowFallback === true,
+      extraAllowedPaths: iso?.extraAllowedPaths ?? [],
+      extraAllowedEnv: iso?.extraAllowedEnv ?? [],
+      allowedDomains: iso?.allowedDomains ?? [],
+      blockedDomains: iso?.blockedDomains ?? [],
     };
   }
 
@@ -935,6 +1007,14 @@ export class DaemonConfigStore {
     this.current = MutableDaemonConfigSchema.parse({
       ...this.current,
       workspaceSandbox: owner.getWireConfig(),
+    });
+  }
+
+  public attachAgentIsolationOwner(owner: DaemonAgentIsolationReloadOwner): void {
+    this.agentIsolationOwner = owner;
+    this.current = MutableDaemonConfigSchema.parse({
+      ...this.current,
+      agentIsolation: owner.getWireConfig(),
     });
   }
 
@@ -1115,6 +1195,7 @@ export class DaemonConfigStore {
       worktrees: this.readWorktrees(persisted.worktrees?.root),
       ...this.readSpeech(persisted),
       workspaceSandbox: this.readWorkspaceSandbox(persisted),
+      agentIsolation: this.readAgentIsolation(persisted),
     });
     assertPluginsDisableAllowed(desired);
     const changedSinceLastApply = diffPaths(this.lastKnownPersisted, persisted);
@@ -1163,12 +1244,22 @@ export class DaemonConfigStore {
       desired.workspaceSandbox = sandboxReload.config;
       appliedPaths.push(...sandboxReload.appliedPaths);
     }
+    const isolationReload = await this.reloadAgentIsolation(
+      persisted,
+      changedSinceLastApply,
+      resolved.overrideControlledPaths,
+    );
+    if (isolationReload) {
+      desired.agentIsolation = isolationReload.config;
+      appliedPaths.push(...isolationReload.appliedPaths);
+    }
     const restartRequiredPaths = compactOwnedPaths(
       diffPaths(this.startupPersisted, persisted).filter((path) => {
         if (path === "daemon.listen" && listenChange) return false;
         if (this.passwordOwner && pathBelongsTo(path, "daemon.auth.password")) return false;
         if (this.workspaceSandboxOwner && pathBelongsTo(path, "daemon.workspaceSandbox"))
           return false;
+        if (this.agentIsolationOwner && pathBelongsTo(path, "daemon.agentIsolation")) return false;
         if (path === "$schema" || path === "version") return false;
         if (RELOADABLE_PATHS.some((owner) => pathBelongsTo(path, owner))) return false;
         if (this.speechOwner && SPEECH_PERSISTED_PATHS.some((owner) => pathBelongsTo(path, owner)))
@@ -1222,6 +1313,29 @@ export class DaemonConfigStore {
     if (!result.changed) return null;
     return {
       config: this.workspaceSandboxOwner.getWireConfig(),
+      appliedPaths: changed.filter(
+        (path) => !overrideControlledPaths.some((owner) => pathBelongsTo(path, owner)),
+      ),
+    };
+  }
+
+  /** Null when the agent isolation settings did not change. */
+  private async reloadAgentIsolation(
+    persisted: PersistedConfig,
+    changedPaths: readonly string[],
+    overrideControlledPaths: readonly string[],
+  ): Promise<{
+    config: MutableDaemonConfig["agentIsolation"];
+    appliedPaths: string[];
+  } | null> {
+    const changed = changedPaths.filter((path) => pathBelongsTo(path, "daemon.agentIsolation"));
+    if (!this.agentIsolationOwner || changed.length === 0) return null;
+    const result = await this.agentIsolationOwner.reloadFromPersisted(
+      persisted.daemon?.agentIsolation,
+    );
+    if (!result.changed) return null;
+    return {
+      config: this.agentIsolationOwner.getWireConfig(),
       appliedPaths: changed.filter(
         (path) => !overrideControlledPaths.some((owner) => pathBelongsTo(path, owner)),
       ),
@@ -1585,6 +1699,39 @@ function mergeWorkspaceSandboxDaemonPatch(
   else delete next.workspaceSandbox;
 }
 
+function mergeAgentIsolationDaemonPatch(
+  next: NonNullable<PersistedConfig["daemon"]>,
+  patch: SupportedMutableConfigPatch["agentIsolation"],
+): void {
+  if (patch === undefined) return;
+  const merged: NonNullable<typeof next.agentIsolation> = { ...next.agentIsolation };
+  if (patch.mode !== undefined) {
+    if (patch.mode === "off") delete merged.mode;
+    else merged.mode = patch.mode;
+  }
+  if (patch.egressAudit !== undefined) {
+    if (!patch.egressAudit) delete merged.egressAudit;
+    else merged.egressAudit = true;
+  }
+  if (patch.allowFallback !== undefined) {
+    if (!patch.allowFallback) delete merged.allowFallback;
+    else merged.allowFallback = true;
+  }
+  for (const key of [
+    "extraAllowedPaths",
+    "extraAllowedEnv",
+    "allowedDomains",
+    "blockedDomains",
+  ] as const) {
+    if (patch[key] === undefined) continue;
+    const cleaned = patch[key].map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+    if (cleaned.length === 0) delete merged[key];
+    else merged[key] = cleaned;
+  }
+  if (Object.keys(merged).length > 0) next.agentIsolation = merged;
+  else delete next.agentIsolation;
+}
+
 function mergeMutableDaemonPatch(
   persistedDaemon: PersistedConfig["daemon"],
   patch: Omit<SupportedMutableConfigPatch, "removeProviders">,
@@ -1613,6 +1760,7 @@ function mergeMutableDaemonPatch(
   if (patch.terminalProfiles !== undefined) next.terminalProfiles = patch.terminalProfiles;
   if (patch.agentProfiles !== undefined) next.agentProfiles = patch.agentProfiles;
   mergeWorkspaceSandboxDaemonPatch(next, patch.workspaceSandbox);
+  mergeAgentIsolationDaemonPatch(next, patch.agentIsolation);
   return Object.keys(next).length > 0 ? next : undefined;
 }
 

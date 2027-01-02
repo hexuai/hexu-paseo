@@ -23,6 +23,10 @@ import pLimit from "p-limit";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { WorkspaceSandboxManager } from "./workspace-sandbox/index.js";
 import {
+  AGENT_ISOLATION_METADATA_KEY,
+  type AgentIsolationManager,
+} from "./agent/isolation/index.js";
+import {
   projectAgentMessageReceipt,
   type AgentPromptSource,
   type AgentMessageBehavior,
@@ -835,6 +839,7 @@ export interface SessionOptions {
   workspaceRuntimeStore: WorkspaceRuntimeStore;
   workspaceAutoName: WorkspaceAutoName;
   workspaceSandbox?: WorkspaceSandboxManager;
+  agentIsolation?: AgentIsolationManager;
   daemonConfigStore: DaemonConfigStore;
   pluginRuntime?: {
     wait: import("./plugins/lifecycle/index.js").PluginLifecycle["wait"];
@@ -1232,6 +1237,7 @@ export class Session {
   private readonly workspaceRuntimeStore: WorkspaceRuntimeStore;
   private readonly workspaceAutoName: WorkspaceAutoName;
   private readonly workspaceSandbox: WorkspaceSandboxManager | undefined;
+  private readonly agentIsolation: AgentIsolationManager | undefined;
   private readonly gitMutation: GitMutationService;
   private readonly workspaceProvisioning: WorkspaceProvisioningService;
   private readonly workspaceRecovery: WorkspaceRecoveryService;
@@ -1846,6 +1852,7 @@ export class Session {
       getPermissions: () => this.getPermissions(),
       hubRelationships: options.hubRelationships,
       reloadConfig: () => daemonConfigStore.reload(),
+      getAgentIsolationStatus: () => options.agentIsolation?.getStatus() ?? null,
       compactDatabase: options.compactDatabase,
     });
     this.hubExecutionController = options.hubExecutionAgents
@@ -1858,6 +1865,7 @@ export class Session {
       : null;
     this.daemonConfigStore = daemonConfigStore;
     this.workspaceSandbox = options.workspaceSandbox;
+    this.agentIsolation = options.agentIsolation;
     this.terminalManager = terminalManager;
     this.terminalController = new TerminalSessionController({
       terminalManager,
@@ -3274,6 +3282,21 @@ export class Session {
       payload.backgroundWork = this.agentManager.getAgentBackgroundWorkSummary(payload.id);
       payload.waitingOn = this.agentManager.getAgentWaitingOn(payload.id);
       payload.localWaitingOn = this.agentManager.getAgentLocalWaitingOn(payload.id);
+      const isolation = this.agentIsolation?.getAgentIsolationStatus(payload.id);
+      if (isolation) {
+        payload.metadata = {
+          ...(payload.metadata ?? {}),
+          [AGENT_ISOLATION_METADATA_KEY]: {
+            mode: isolation.mode,
+            backend: isolation.backend,
+            fallback: isolation.fallback,
+            egressAuditEnabled: isolation.egressAuditEnabled,
+            egressDomainCount: isolation.egressDomains.length,
+            totalEgressAllowed: isolation.totalEgressAllowed,
+            totalEgressBlocked: isolation.totalEgressBlocked,
+          },
+        };
+      }
     }
     return payload;
   }
@@ -4325,13 +4348,7 @@ export class Session {
       const caller = this.getPluginRpcCaller;
       if (!caller) throw new Error("Missing plugin RPC caller identity");
       return this.pluginRuntime
-        .invokePluginRpc(
-          msg.pluginId,
-          msg.method,
-          msg.input,
-          caller,
-          this.delivery.requestSignal,
-        )
+        .invokePluginRpc(msg.pluginId, msg.method, msg.input, caller, this.delivery.requestSignal)
         .then(({ output, requiredPermissions }) =>
           this.replyPluginRpc(msg, output, requiredPermissions),
         );
@@ -4812,6 +4829,8 @@ export class Session {
         return this.agentConfigSession.handleSetAgentThinkingRequest(msg);
       case "agent.config.apply.request":
         return this.agentConfigSession.handleAgentConfigApplyRequest(msg);
+      case "agent.isolation.get.request":
+        return this.handleAgentIsolationGetRequest(msg);
       case "get_daemon_config_request":
         this.emit({
           type: "get_daemon_config_response",
@@ -4843,6 +4862,23 @@ export class Session {
       default:
         return this.dispatchDaemonMessage(msg, source);
     }
+  }
+
+  private async handleAgentIsolationGetRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.isolation.get.request" }>,
+  ): Promise<void> {
+    const resolved = await this.resolveAgentIdentifier(msg.agentId);
+    const agentId = resolved.ok ? resolved.agentId : msg.agentId;
+    const isolation = this.agentIsolation?.getAgentIsolationStatus(agentId) ?? null;
+    this.emit({
+      type: "agent.isolation.get.response",
+      payload: {
+        requestId: msg.requestId,
+        agentId,
+        isolation,
+        error: null,
+      },
+    });
   }
 
   private dispatchDaemonMessage(
