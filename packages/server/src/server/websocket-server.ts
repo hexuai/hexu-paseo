@@ -31,6 +31,7 @@ import {
   type Tp3UnixSocketAdapter,
 } from "@getpaseo/protocol/turbopaseo-node";
 import { chmodSync, existsSync, lstatSync, renameSync, unlinkSync } from "node:fs";
+import { lstat, rm } from "node:fs/promises";
 import type { Server as NetServer } from "node:net";
 import { dirname } from "node:path";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
@@ -2000,7 +2001,7 @@ export class VoiceAssistantWebSocketServer {
       closes.push(this.closeSocketForHandover(ws, reason));
     }
     await Promise.all(closes);
-    this.stopTp3UnixListener();
+    await this.stopTp3UnixListener({ strict: true });
   }
 
   private async closeSocketForHandover(ws: WebSocketLike, reason: string): Promise<void> {
@@ -2122,7 +2123,7 @@ export class VoiceAssistantWebSocketServer {
     this.sessions.clear();
     this.socketIdentities.clear();
     this.externalSessionsByKey.clear();
-    this.stopTp3UnixListener();
+    await this.stopTp3UnixListener();
     this.wss.close();
   }
 
@@ -2190,14 +2191,15 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  private stopTp3UnixListener(): void {
+  private async stopTp3UnixListener(options?: { strict?: boolean }): Promise<void> {
+    const errors: unknown[] = [];
     if (this.tp3JournalWal) {
       try {
         this.tpResumeJournal.flushWal();
         this.tpResumeJournal.setWalSink(undefined);
         this.tp3JournalWal.close();
-      } catch {
-        // Ignore shutdown WAL close errors
+      } catch (error) {
+        errors.push(error);
       }
       this.tp3JournalWal = null;
     }
@@ -2209,35 +2211,42 @@ export class VoiceAssistantWebSocketServer {
     this.tp3UnixSocketIdentity = null;
     if (srv) {
       try {
-        srv.close();
-      } catch {
-        // Ignore close errors during shutdown
+        await new Promise<void>((resolve, reject) => {
+          srv.close((error) => {
+            if (error) {
+              reject(error);
+              return;
+            }
+            resolve();
+          });
+        });
+      } catch (error) {
+        errors.push(error);
       }
     }
     if (socketPath) {
       try {
-        if (existsSync(socketPath)) {
-          const st = lstatSync(socketPath);
-          const sameSocket =
-            socketIdentity === null ||
-            (st.dev === socketIdentity.dev && st.ino === socketIdentity.ino);
-          if (st.isSocket() && sameSocket) {
-            unlinkSync(socketPath);
-          }
-        }
-      } catch {
-        // Ignore unlink errors during shutdown
+        const stat = await lstat(socketPath);
+        const sameSocket =
+          socketIdentity === null ||
+          (stat.dev === socketIdentity.dev && stat.ino === socketIdentity.ino);
+        if (stat.isSocket() && sameSocket) await rm(socketPath, { force: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") errors.push(error);
       }
     }
     for (const shmPath of this.activeTp3ShmPaths) {
       try {
-        if (existsSync(shmPath)) unlinkSync(shmPath);
-        if (existsSync(`${shmPath}.bell`)) unlinkSync(`${shmPath}.bell`);
-      } catch {
-        // Ignore SHM cleanup errors during shutdown
+        await rm(shmPath, { force: true });
+        await rm(`${shmPath}.bell`, { force: true });
+      } catch (error) {
+        errors.push(error);
       }
     }
     this.activeTp3ShmPaths.clear();
+    if (errors.length > 0 && options?.strict) {
+      throw new AggregateError(errors, `TP3 shutdown failed: ${errors.map(String).join("; ")}`);
+    }
   }
 
   private async attachLocalTp3Socket(adapter: Tp3UnixSocketAdapter): Promise<void> {

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import pLimit from "p-limit";
+import { z } from "zod";
 import type { Logger } from "pino";
 import {
   InterruptedSessionsBatchSchema,
+  InterruptedSessionSummarySchema,
   normalizeResumeOnStartup,
   type AgentsResolveInterruptedFailure,
   type InterruptedSessionsBatch,
@@ -70,6 +72,9 @@ export interface RestartRecoveryController {
 
 export const DEFAULT_RESOLVE_INTERRUPTED_PROMPT = "Continue where you left off.";
 export const MAX_INTERRUPTED_SESSIONS = 100;
+const persistedBatchSchema = InterruptedSessionsBatchSchema.extend({
+  sessions: z.array(InterruptedSessionSummarySchema),
+});
 const MAX_TITLE_CHARS = 160;
 const MAX_SUMMARY_CHARS = 240;
 const MAX_ERROR_CHARS = 200;
@@ -137,6 +142,10 @@ function cloneBatch(batch: InterruptedSessionsBatch): InterruptedSessionsBatch {
     interruptedAt: batch.interruptedAt,
     sessions: batch.sessions.map(cloneSummary),
   };
+}
+
+function visibleBatch(batch: InterruptedSessionsBatch): InterruptedSessionsBatch {
+  return cloneBatch({ ...batch, sessions: batch.sessions.slice(0, MAX_INTERRUPTED_SESSIONS) });
 }
 
 function resolveMode(settings: RestartRecoverySettings): ResumeOnStartupMode {
@@ -303,7 +312,7 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
     if (!deps.stateFile) return emptyBatch();
     try {
       const raw = await readFile(deps.stateFile, "utf8");
-      const parsed = InterruptedSessionsBatchSchema.safeParse(JSON.parse(raw));
+      const parsed = persistedBatchSchema.safeParse(JSON.parse(raw));
       if (!parsed.success) return emptyBatch();
       if (parsed.data.sessions.length === 0) return emptyBatch();
       return {
@@ -312,7 +321,7 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
           parsed.data.interruptedAt ??
           parsed.data.sessions[0]?.interruptedAt ??
           now().toISOString(),
-        sessions: parsed.data.sessions.slice(0, MAX_INTERRUPTED_SESSIONS).map((entry) => ({
+        sessions: parsed.data.sessions.map((entry) => ({
           id: entry.id || entry.agentId,
           agentId: entry.agentId || entry.id,
           title: sanitizeInterruptedText(entry.title, MAX_TITLE_CHARS),
@@ -343,7 +352,7 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
   function notifyBatchChanged(): void {
     if (!deps.onInterruptedChanged) return;
     try {
-      deps.onInterruptedChanged(cloneBatch(interruptedBatch));
+      deps.onInterruptedChanged(visibleBatch(interruptedBatch));
     } catch (error) {
       deps.report("interrupted-batch", error);
     }
@@ -354,8 +363,9 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
     if (!deps.isFrozen) return false;
     try {
       return await deps.isFrozen(record);
-    } catch {
-      return false;
+    } catch (error) {
+      deps.report("freeze-checkpoint", error);
+      return true;
     }
   };
   const eligible = async (record: StoredAgentRecord) =>
@@ -408,7 +418,6 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
         title: sanitizeInterruptedText(record.title, MAX_TITLE_CHARS) ?? entry.title,
         workspaceId: record.workspaceId ?? entry.workspaceId,
       });
-      if (valid.length >= MAX_INTERRUPTED_SESSIONS) break;
     }
     return valid;
   }
@@ -418,10 +427,7 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
       if (interruptedBatch.sessions.some((entry) => entry.agentId === record.id)) return;
       const timestamp = now().toISOString();
       const summary = await buildSummary(record, timestamp);
-      const nextSessions = [summary, ...interruptedBatch.sessions].slice(
-        0,
-        MAX_INTERRUPTED_SESSIONS,
-      );
+      const nextSessions = [summary, ...interruptedBatch.sessions];
       await persistBatch({
         batchId: interruptedBatch.batchId ?? randomUUID(),
         interruptedAt: interruptedBatch.interruptedAt ?? timestamp,
@@ -474,6 +480,8 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
     // A shutdown or a takeover can arrive during any of these awaits.
     const dropped = () => closed || pending.get(agentId) !== resume;
     if (dropped()) return;
+    const initial = await deps.storage.get(agentId);
+    if (!initial || (await isFrozenAgent(initial)) || dropped()) return;
     const continued = await takeOver(agentId);
     if (dropped()) return;
     // Cleared only now that the resume has a slot, so a shutdown leaves queued agents marked.
@@ -581,20 +589,19 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
           merged.push(entry);
         }
       }
-      const bounded = merged.slice(0, MAX_INTERRUPTED_SESSIONS);
-      if (bounded.length === 0) {
+      if (merged.length === 0) {
         await persistBatch(emptyBatch());
       } else if (newlyInterrupted.length > 0) {
         await persistBatch({
           batchId: randomUUID(),
           interruptedAt: timestamp,
-          sessions: bounded,
+          sessions: merged,
         });
       } else {
         await persistBatch({
           batchId: previous.batchId ?? randomUUID(),
           interruptedAt: previous.interruptedAt ?? timestamp,
-          sessions: bounded,
+          sessions: merged,
         });
       }
     });
@@ -742,7 +749,7 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
           await persistBatch(next);
           notifyBatchChanged();
         }
-        return cloneBatch(interruptedBatch);
+        return visibleBatch(interruptedBatch);
       });
     },
     async resolveInterrupted(input: ResolveInterruptedInput): Promise<ResolveInterruptedResult> {
@@ -756,7 +763,7 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
           input.batchId !== interruptedBatch.batchId
         ) {
           return {
-            ...cloneBatch(interruptedBatch),
+            ...visibleBatch(interruptedBatch),
             restoredIds: [],
             dismissedIds: [],
             failed: [],
@@ -786,7 +793,7 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
 
         if (restoreList.length === 0 && dismissSet.size === 0) {
           return {
-            ...cloneBatch(interruptedBatch),
+            ...visibleBatch(interruptedBatch),
             restoredIds: [],
             dismissedIds: [],
             failed: [],
@@ -840,7 +847,7 @@ export function createRestartRecovery(deps: Dependencies): RestartRecoveryContro
         notifyBatchChanged();
 
         return {
-          ...cloneBatch(interruptedBatch),
+          ...visibleBatch(interruptedBatch),
           restoredIds,
           dismissedIds,
           failed,

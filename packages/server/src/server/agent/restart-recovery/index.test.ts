@@ -14,6 +14,7 @@ import {
   withHomeAgentStorage,
 } from "../../test-utils/agent-storage.js";
 import { buildArchivedAgentRecord } from "../agent-archive.js";
+import { createTempDir, removeTempDir } from "../../../test-utils/temp-dir.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { createTestAgentMessages } from "../../test-utils/agent-messages.js";
 import { createMemoryAgentMessageQueueStore } from "../agent-messages/index.js";
@@ -1528,3 +1529,88 @@ test("explicitly frozen and checkpointed agents survive reboot untouched across 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("keeps candidate 101 across reboot and reveals it when a visible session is resolved", async () => {
+  const root = await createTempDir("restart-recovery-overflow-", { cleanup: "manual" });
+  try {
+    const storage = new AgentStorage(root, createTestLogger());
+    const timestamp = "2027-01-02T05:00:00.000Z";
+    for (let index = 0; index < 101; index += 1) {
+      await storage.upsert(
+        parseStoredAgentRecord({
+          id: `session-${String(index).padStart(3, "0")}`,
+          provider: "test-provider",
+          cwd: root,
+          lastStatus: "running",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }),
+      );
+    }
+    const boot = () =>
+      createRestartRecovery({
+        storage,
+        stateFile: join(root, "interrupted-sessions.json"),
+        settings: () => ({ mode: "prompt", prompt: "" }),
+        eligible: async () => true,
+        dispatch: async () => {},
+        report: () => {},
+      });
+    const first = boot();
+    await first.prepareStartup();
+    const page = await first.listInterrupted();
+    expect(page.sessions).toHaveLength(100);
+    const visible = new Set(page.sessions.map((entry) => entry.agentId));
+    first.close();
+    const reboot = boot();
+    await reboot.prepareStartup();
+    const next = await reboot.resolveInterrupted({ dismissIds: [page.sessions[0]!.agentId] });
+    expect(next.sessions).toHaveLength(100);
+    expect(next.sessions.some((entry) => !visible.has(entry.agentId))).toBe(true);
+  } finally {
+    await removeTempDir(root);
+  }
+});
+
+test.each(["corrupt", "unreadable"])(
+  "quarantines a %s external freeze checkpoint",
+  async (mode) => {
+    const root = await createTempDir("restart-recovery-unknown-freeze-", { cleanup: "manual" });
+    try {
+      const storage = new AgentStorage(root, createTestLogger());
+      const timestamp = "2027-01-02T05:00:00.000Z";
+      const record = parseStoredAgentRecord({
+        id: "unknown",
+        provider: "test-provider",
+        cwd: root,
+        lastStatus: "running",
+        resumeOnStartup: true,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      });
+      await storage.upsert(record);
+      const dispatch = vi.fn();
+      const recovery = createRestartRecovery({
+        storage,
+        settings: () => ({ mode: "auto", prompt: "" }),
+        eligible: async () => true,
+        isFrozen: async () => {
+          if (mode === "corrupt") JSON.parse("{");
+          throw Object.assign(new Error("cannot read manifest"), { code: "EACCES" });
+        },
+        dispatch,
+        report: () => {},
+      });
+      await recovery.prepareStartup();
+      recovery.resumePending();
+      expect(recovery.hasPending(record.id)).toBe(false);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(await storage.get(record.id)).toMatchObject({
+        lastStatus: "running",
+        resumeOnStartup: true,
+      });
+    } finally {
+      await removeTempDir(root);
+    }
+  },
+);
