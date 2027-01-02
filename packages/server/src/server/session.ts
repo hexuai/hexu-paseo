@@ -2,6 +2,13 @@
 import { SourceTransportClosedError } from "./websocket/source-transport-closed.js";
 import { managePluginStorage } from "./plugins/storage.js";
 import {
+  DEFAULT_TRAFFIC_RECENT_LIMIT,
+  type AuthenticatedTrafficContext,
+  type ForwardDispatchResult,
+  type TrafficInspector,
+  type TrafficInterceptorReplySink,
+} from "./traffic-inspector.js";
+import {
   findCheckoutWorkspace,
   listCheckoutCandidates,
 } from "./session/workspace-checkout/index.js";
@@ -939,6 +946,23 @@ export interface SessionOptions {
     currentPassword?: string;
   }) => Promise<DaemonPasswordChangeOutcome>;
   compactDatabase?: DaemonSessionOptions["compactDatabase"];
+  trafficInspection?: SessionTrafficInspection;
+}
+
+export interface SessionTrafficInspection {
+  readonly inspector: TrafficInspector;
+  readonly getSessionEpoch: () => number;
+  readonly resolveContext: (
+    source: object | undefined,
+    meta: {
+      readonly method: string;
+      readonly requestId?: string;
+      readonly workspaceId?: string;
+      readonly payloadBytes: number;
+      readonly getLivePermissions: () => readonly DaemonPermission[];
+    },
+  ) => AuthenticatedTrafficContext | null;
+  readonly isDisconnected?: (source: object | undefined) => boolean;
 }
 
 export type SessionLifecycleIntent =
@@ -989,6 +1013,27 @@ function sessionRequestId(message: SessionInboundMessage): string | null {
     return message.payload.requestId;
   }
   return null;
+}
+
+function extractMessageWorkspaceId(message: SessionInboundMessage): string | undefined {
+  if (
+    "workspaceId" in message &&
+    typeof message.workspaceId === "string" &&
+    message.workspaceId.length > 0
+  ) {
+    return message.workspaceId;
+  }
+  if (
+    "payload" in message &&
+    typeof message.payload === "object" &&
+    message.payload !== null &&
+    "workspaceId" in message.payload &&
+    typeof message.payload.workspaceId === "string" &&
+    message.payload.workspaceId.length > 0
+  ) {
+    return message.payload.workspaceId;
+  }
+  return undefined;
 }
 
 type RegistryTransition = "created" | "unarchived" | "existing";
@@ -1102,6 +1147,12 @@ export class Session {
   readonly delivery = new SessionDelivery(
     (source, message) => {
       if (!this.authorization.allowsOutbound(message)) return;
+      if (this.trafficInspection) {
+        const epoch = this.trafficInspection.getSessionEpoch();
+        if (epoch > 0) {
+          this.trafficInspection.inspector.observeOutboundFrame(epoch, message);
+        }
+      }
       if (this.onMessageToSource) return this.onMessageToSource(source, message);
       this.onMessage(message);
     },
@@ -1154,6 +1205,7 @@ export class Session {
   private readonly projectIcons: ProjectIconReader;
   private readonly worktreesRoot: string | undefined;
   private readonly daemonState: DaemonStateGuard;
+  private readonly trafficInspection: SessionTrafficInspection | null;
   private readonly rewindInitiators = new Map<string, object | undefined>();
   private readonly historySearches = new WeakMap<object, Map<string, AbortController>>();
 
@@ -1398,6 +1450,7 @@ export class Session {
     });
     this.pluginRuntime = pluginRuntime;
     this.orchestrationSkills = orchestrationSkills;
+    this.trafficInspection = options.trafficInspection ?? null;
     this.sessionLogger = logger.child({
       module: "session",
       clientId: this.clientId,
@@ -3333,11 +3386,165 @@ export class Session {
   /**
    * Main entry point for processing session messages
    */
-  public async handleMessage(msg: SessionInboundMessage, source?: object): Promise<void> {
-    return this.delivery.request(source, msg, () => this.handleRequest(msg, source));
+  public async handleMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+    payloadBytes = 0,
+  ): Promise<void> {
+    return this.delivery.request(source, msg, () => this.handleRequest(msg, source, payloadBytes));
   }
 
-  private async handleRequest(msg: SessionInboundMessage, source?: object): Promise<void> {
+  private resolveTrafficContext(
+    source: object | undefined,
+    meta: {
+      readonly method: string;
+      readonly requestId?: string;
+      readonly workspaceId?: string;
+      readonly payloadBytes: number;
+    },
+  ): AuthenticatedTrafficContext | null {
+    if (!this.trafficInspection) {
+      return null;
+    }
+    return this.trafficInspection.resolveContext(source, {
+      ...meta,
+      getLivePermissions: () => this.authorization.listPermissions(),
+    });
+  }
+
+  private createTrafficReplySink(msg: SessionInboundMessage): TrafficInterceptorReplySink {
+    const requestId = sessionRequestId(msg);
+    return {
+      send: (message) => {
+        this.emit(message);
+      },
+      sendError: (error, code = "interceptor_error") => {
+        if (requestId) {
+          this.emit({
+            type: "rpc_error",
+            payload: {
+              requestId,
+              requestType: msg.type,
+              error,
+              code,
+            },
+          });
+        }
+      },
+    };
+  }
+
+  private createBinaryTrafficReplySink(): TrafficInterceptorReplySink {
+    return {
+      send: (message) => {
+        this.emit(message);
+      },
+      sendError: () => {
+        // Binary frames carry no correlated JSON requestId reply envelope.
+      },
+    };
+  }
+
+  private recordTrafficAuthorizationRejection(
+    msg: SessionInboundMessage,
+    source: object | undefined,
+    payloadBytes: number,
+    code: string,
+  ): void {
+    if (!this.trafficInspection) {
+      return;
+    }
+    const trafficCtx = this.resolveTrafficContext(source, {
+      method: msg.type,
+      requestId: sessionRequestId(msg) ?? undefined,
+      workspaceId: extractMessageWorkspaceId(msg),
+      payloadBytes,
+    });
+    if (trafficCtx) {
+      this.trafficInspection.inspector.recordTerminalRejection(trafficCtx, code);
+    }
+  }
+
+  private async executeAuthorizedInboundMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<ForwardDispatchResult> {
+    try {
+      if (isAuthenticationRequest(msg)) await this.authenticationSession.handle(msg, source);
+      else await this.dispatchInboundMessage(msg, source);
+      if (this.trafficInspection?.isDisconnected?.(source) === true) {
+        return { status: "disconnected" };
+      }
+      if (this.delivery.requestSignal.aborted) {
+        return { status: "cancelled" };
+      }
+      return { status: "ok" };
+    } catch (error) {
+      if (error instanceof PluginAccessDeniedError) {
+        this.emitAccessDenied({
+          operation: `plugin.rpc:${error.pluginId}.${error.method}`,
+          requirement: { kind: "any_permission", permissions: error.requiredPermissions },
+          reason: error.message,
+        });
+        const requestId = sessionRequestId(msg);
+        if (requestId) {
+          this.emit({
+            type: "rpc_error",
+            payload: {
+              requestId,
+              requestType: msg.type,
+              error: error.message,
+              code: error.code,
+            },
+          });
+        }
+        return { status: "error", errorCode: error.code };
+      }
+      const err = error instanceof Error ? error : new Error(String(error));
+      this.sessionLogger.error({ err }, "Error handling message");
+
+      const requestId =
+        "requestId" in msg && typeof msg.requestId === "string" ? msg.requestId : undefined;
+      if (typeof requestId === "string") {
+        try {
+          this.emit({
+            type: "rpc_error",
+            payload: {
+              requestId,
+              requestType: msg.type,
+              error: `Request failed: ${err.message}`,
+              code: "handler_error",
+            },
+          });
+        } catch (emitError) {
+          this.sessionLogger.error({ err: emitError }, "Failed to emit rpc_error");
+        }
+      }
+
+      this.emit({
+        type: "activity_log",
+        payload: {
+          id: uuidv4(),
+          timestamp: new Date(),
+          type: "error",
+          content: `Error: ${err.message}`,
+        },
+      });
+      if (this.trafficInspection?.isDisconnected?.(source) === true) {
+        return { status: "disconnected" };
+      }
+      if (err.name === "AbortError") {
+        return { status: "cancelled" };
+      }
+      return { status: "error", errorCode: "handler_error" };
+    }
+  }
+
+  private async handleRequest(
+    msg: SessionInboundMessage,
+    source?: object,
+    payloadBytes = 0,
+  ): Promise<void> {
     this.inflightRequests++;
     if (this.inflightRequests > this.peakInflightRequests) {
       this.peakInflightRequests = this.inflightRequests;
@@ -3355,6 +3562,7 @@ export class Session {
       const accessCheck = this.authorization.checkInbound(msg);
       if (!accessCheck.allowed) {
         const requestId = sessionRequestId(msg);
+        const errorCode = msg.type.startsWith("hosts.") ? "permission_denied" : "access_denied";
         this.emitAccessDenied({
           operation: msg.type,
           requirement: requirementFromPermissionRequirement(accessCheck.requirement),
@@ -3367,10 +3575,11 @@ export class Session {
               requestId,
               requestType: msg.type,
               error: `Session is not authorized for ${msg.type}`,
-              code: msg.type.startsWith("hosts.") ? "permission_denied" : "access_denied",
+              code: errorCode,
             },
           });
         }
+        this.recordTrafficAuthorizationRejection(msg, source, payloadBytes, errorCode);
         return;
       }
       if (this.authorization.hasScope() && needsScopeCheck(msg)) {
@@ -3394,64 +3603,28 @@ export class Session {
               },
             });
           }
+          this.recordTrafficAuthorizationRejection(msg, source, payloadBytes, "access_denied");
           return;
         }
       }
-      try {
-        if (isAuthenticationRequest(msg)) await this.authenticationSession.handle(msg, source);
-        else await this.dispatchInboundMessage(msg, source);
-      } catch (error) {
-        if (error instanceof PluginAccessDeniedError) {
-          this.emitAccessDenied({
-            operation: `plugin.rpc:${error.pluginId}.${error.method}`,
-            requirement: { kind: "any_permission", permissions: error.requiredPermissions },
-            reason: error.message,
-          });
-          const requestId = sessionRequestId(msg);
-          if (requestId) {
-            this.emit({
-              type: "rpc_error",
-              payload: {
-                requestId,
-                requestType: msg.type,
-                error: error.message,
-                code: error.code,
-              },
-            });
-          }
-          return;
-        }
-        const err = error instanceof Error ? error : new Error(String(error));
-        this.sessionLogger.error({ err }, "Error handling message");
-
-        const requestId =
-          "requestId" in msg && typeof msg.requestId === "string" ? msg.requestId : undefined;
-        if (typeof requestId === "string") {
-          try {
-            this.emit({
-              type: "rpc_error",
-              payload: {
-                requestId,
-                requestType: msg.type,
-                error: `Request failed: ${err.message}`,
-                code: "handler_error",
-              },
-            });
-          } catch (emitError) {
-            this.sessionLogger.error({ err: emitError }, "Failed to emit rpc_error");
-          }
-        }
-
-        this.emit({
-          type: "activity_log",
-          payload: {
-            id: uuidv4(),
-            timestamp: new Date(),
-            type: "error",
-            content: `Error: ${err.message}`,
-          },
+      // Post-hello, post-auth, post-per-message-permission, and post-workspace-scope dispatch seam.
+      const trafficCtx = this.resolveTrafficContext(source, {
+        method: msg.type,
+        requestId: sessionRequestId(msg) ?? undefined,
+        workspaceId: extractMessageWorkspaceId(msg),
+        payloadBytes,
+      });
+      if (trafficCtx && this.trafficInspection) {
+        await this.trafficInspection.inspector.dispatch({
+          context: trafficCtx,
+          message: msg,
+          forward: () => this.executeAuthorizedInboundMessage(msg, source),
+          reply: this.createTrafficReplySink(msg),
+          isDisconnected: () => this.trafficInspection?.isDisconnected?.(source) === true,
         });
+        return;
       }
+      await this.executeAuthorizedInboundMessage(msg, source);
     } finally {
       this.inflightRequests--;
     }
@@ -4620,6 +4793,10 @@ export class Session {
         return this.daemonSession.handleDiagnosticsRequest(msg);
       case "resources.snapshot.request":
         return this.daemonSession.handleResourcesSnapshotRequest(msg);
+      case "gateway.traffic.stats.request":
+      case "gateway.traffic.recent.request":
+        this.handleGatewayTrafficRequest(msg);
+        return undefined;
       case "daemon.update.request":
         return this.daemonSession.handleUpdateRequest(msg);
       case "clipboard.sync.publish":
@@ -4628,6 +4805,44 @@ export class Session {
       default:
         return undefined;
     }
+  }
+
+  private handleGatewayTrafficRequest(
+    msg: Extract<
+      SessionInboundMessage,
+      { type: "gateway.traffic.stats.request" | "gateway.traffic.recent.request" }
+    >,
+  ): void {
+    const inspector = this.trafficInspection?.inspector;
+    if (!inspector) {
+      this.emit({
+        type: "rpc_error",
+        payload: {
+          requestId: msg.requestId,
+          requestType: msg.type,
+          error: "Traffic inspector is unavailable",
+          code: "traffic_inspector_unavailable",
+        },
+      });
+      return;
+    }
+    if (msg.type === "gateway.traffic.stats.request") {
+      this.emit({
+        type: "gateway.traffic.stats.response",
+        payload: {
+          requestId: msg.requestId,
+          ...inspector.getStats(),
+        },
+      });
+      return;
+    }
+    this.emit({
+      type: "gateway.traffic.recent.response",
+      payload: {
+        requestId: msg.requestId,
+        ...inspector.getRecent(msg.limit ?? DEFAULT_TRAFFIC_RECENT_LIMIT),
+      },
+    });
   }
 
   private handleClipboardSyncPublish(msg: ClipboardSyncPublishMessage, source?: object): void {
@@ -4980,6 +5195,7 @@ export class Session {
   public async handleBinaryFrame(
     binaryFrame: Exclude<BinaryFrame, { kind: "plugin" }>,
     source: object,
+    payloadBytes = 0,
   ): Promise<void> {
     if (binaryFrame.kind === "host_route") {
       this.connectedHostSession?.binary(binaryFrame.frame, source);
@@ -4988,13 +5204,29 @@ export class Session {
     if (!this.authorization.allowsPermission("workspace.write")) {
       return;
     }
-    if (binaryFrame.kind === "file_transfer") {
-      await this.workspaceFilesSession.handleFileTransferFrame(binaryFrame.frame, source);
+    const runBinary = async (): Promise<void> => {
+      if (binaryFrame.kind === "file_transfer") {
+        await this.workspaceFilesSession.handleFileTransferFrame(binaryFrame.frame, source);
+        return;
+      }
+      if (binaryFrame.kind === "terminal") {
+        this.terminalController.handleBinaryFrame(binaryFrame.frame, source);
+      }
+    };
+    const trafficCtx = this.resolveTrafficContext(source, {
+      method: `binary.${binaryFrame.kind}`,
+      payloadBytes,
+    });
+    if (trafficCtx && this.trafficInspection) {
+      await this.trafficInspection.inspector.dispatch({
+        context: trafficCtx,
+        forward: runBinary,
+        reply: this.createBinaryTrafficReplySink(),
+        isDisconnected: () => this.trafficInspection?.isDisconnected?.(source) === true,
+      });
       return;
     }
-    if (binaryFrame.kind === "terminal") {
-      this.terminalController.handleBinaryFrame(binaryFrame.frame, source);
-    }
+    await runBinary();
   }
 
   private async handleRestartServerRequest(
