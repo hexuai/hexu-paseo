@@ -727,6 +727,10 @@ function areServerCapabilitiesEqual(
   return jsonStructurallyEqual(current ?? null, next ?? null);
 }
 
+// Validate the canonical heartbeat once. Other payloads use the normal decoder.
+const PING_JSON = '{"type":"ping"}';
+const PING_MESSAGE = Object.freeze(WSInboundMessageSchema.parse(JSON.parse(PING_JSON)));
+
 function inboundJsonText(data: unknown): string | undefined {
   // Preserve the UTF-8 round trip's replacement of unpaired surrogates.
   return typeof data === "string" && data.startsWith("{") ? data.toWellFormed() : undefined;
@@ -5958,6 +5962,18 @@ export class VoiceAssistantWebSocketServer {
     activeConnection: SessionConnection | undefined,
     log: pino.Logger,
   ): void {
+    if (text === PING_JSON && activeConnection) {
+      this.dispatchValidatedInboundMessage({
+        ws,
+        data,
+        message: PING_MESSAGE,
+        pendingConnection,
+        activeConnection,
+        log,
+      });
+      return;
+    }
+
     const parsed = JSON.parse(text);
     const parsedMessage = safeParseSkippingUnknownVariants(WSInboundMessageSchema, parsed);
     if (!parsedMessage.success) {
