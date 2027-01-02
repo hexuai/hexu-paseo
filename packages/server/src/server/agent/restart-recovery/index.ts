@@ -190,6 +190,17 @@ export function createRestartRecovery(deps: Dependencies) {
   return {
     /** Choose candidates before anything else reads or repairs persisted running status. */
     async prepareStartup() {
+      if (closed) return;
+      // Rebuild cleanly from current storage and detached process state so any
+      // post-flush cache reload during warm-standby activation never carries
+      // stale pre-flush candidates.
+      running.clear();
+      for (const [agentId, resume] of pending) {
+        if (!resume.sent) {
+          pending.delete(agentId);
+          resume.settle();
+        }
+      }
       if (deps.processes) await selectRunning(deps.processes);
       // Startup recovery repairs persisted running status once before agents are restored.
       const records = [

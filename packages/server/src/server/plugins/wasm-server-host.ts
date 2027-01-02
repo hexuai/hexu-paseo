@@ -8,7 +8,7 @@ import type { EventEnvelope, EventLaggedFrame } from "@getpaseo/protocol/events"
 import { validateEventTopic } from "../events/topics.js";
 import { writeFileAtomic } from "../atomic-file.js";
 import { agentToolMetadataSchema, type AgentToolMetadata } from "./agent-tools.js";
-import type { PluginManifest } from "./manifest.js";
+import { hasLoopbackHttpManifestPermission, type PluginManifest } from "./manifest.js";
 import { isNativeBuild } from "./native-sidecar.js";
 import { spawnWasmHelper } from "./wasm-native.js";
 import { stringMap, registerMap } from "./wasm-settings.js";
@@ -191,7 +191,7 @@ export class WasmServerHost {
       }
       const reply = await host.exchange('{"method":"hexu.manifest"}');
       host.register(manifest, reply, settings);
-      await host.registerCapabilities(loopbackHttp);
+      await host.registerCapabilities(manifest, loopbackHttp);
       return host;
     } catch (error) {
       await host.loopbackHttpController?.close().catch(() => undefined);
@@ -200,7 +200,10 @@ export class WasmServerHost {
     }
   }
 
-  private async registerCapabilities(loopbackHttp?: WasmLoopbackHttpBridge) {
+  private async registerCapabilities(
+    manifest: PluginManifest,
+    loopbackHttp?: WasmLoopbackHttpBridge,
+  ) {
     const reply = await this.exchange('{"method":"hexu.capabilities"}').catch(() => undefined);
     if (!reply) return;
     let parsed: ReturnType<typeof parseReply>;
@@ -217,9 +220,27 @@ export class WasmServerHost {
         throw new Error(`WASM loopbackHttp references unregistered method: ${requiredMethod}`);
       }
     }
+    // Fail-closed dual capability gate: require BOTH explicit manifest permission declaration
+    // ("loopback_http" or "network") AND an explicit host-side daemon config grant.
+    if (!hasLoopbackHttpManifestPermission(manifest)) {
+      this.log(
+        2,
+        `Denied loopbackHttp capability for WASM plugin "${manifest.id}": manifest.permissions does not declare "loopback_http" or "network"`,
+      );
+      return;
+    }
     if (!loopbackHttp) return;
+    const grant = loopbackHttp.resolveGrant?.(manifest.id) ?? null;
+    if (!grant || !grant.enabled) {
+      this.log(
+        2,
+        `Denied loopbackHttp capability for WASM plugin "${manifest.id}": no explicit host grant enabled in daemon config`,
+      );
+      return;
+    }
     this.loopbackHttpController = new WasmLoopbackHttpController(
       cap,
+      grant,
       (name, input, signal) => this.invokeGuest(name, input, signal),
       loopbackHttp,
       this.log,

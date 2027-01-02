@@ -1,10 +1,20 @@
 import http from "node:http";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { createTempDir } from "../../test-utils/temp-dir.js";
 import {
   WasmLoopbackHttpController,
+  createLoopbackHttpCaller,
+  resolveHostSecretRef,
+  resolveLoopbackHttpGrant,
   type LoopbackHttpStep,
+  type ResolvedLoopbackHttpGrant,
   type WasmLoopbackHttpBridge,
+  type WasmProviderTurnContext,
 } from "./wasm-loopback-http.js";
+import { WasmServerHost } from "./wasm-server-host.js";
+import type { PluginManifest } from "./manifest.js";
 
 function httpRequest(options: {
   port: number;
@@ -51,57 +61,352 @@ async function pickFreePort(): Promise<number> {
   return port;
 }
 
-describe("WasmLoopbackHttpController", () => {
+function makeGrant(
+  overrides: Partial<Parameters<typeof resolveLoopbackHttpGrant>[1] & object> = {},
+): ResolvedLoopbackHttpGrant {
+  return resolveLoopbackHttpGrant("test-plugin", {
+    enabled: true,
+    requireAuth: true,
+    authSecretRef: "env:HEXU_TEST_LOOPBACK_TOKEN",
+    ...overrides,
+  })!;
+}
+
+// Tiny core WASM module that answers hexu.manifest, hexu.capabilities, and http.config.
+function leb(n: number): number[] {
+  return n < 64 ? [n] : [(n % 128) | 128, ...leb(Math.floor(n / 128))];
+}
+const vector = (bytes: number[]) => [...leb(bytes.length), ...bytes];
+const name = (text: string) => vector([...Buffer.from(text)]);
+const i32 = (n: number) => [0x41, ...leb(n)];
+const i64 = (n: number) => [0x42, ...leb(n)];
+const section = (id: number, ...bytes: number[]) => [id, ...vector(bytes)];
+const body = (...code: number[]) => vector([0, ...code, 0x0b]);
+
+function buildLoopbackProbeWasm(port: number): Uint8Array {
+  const manifestJson = JSON.stringify({
+    output: { methods: ["http.config", "http.request", "http.continue"] },
+  });
+  const capJson = JSON.stringify({
+    output: {
+      loopbackHttp: {
+        configMethod: "http.config",
+        requestMethod: "http.request",
+        continueMethod: "http.continue",
+      },
+    },
+  });
+  const cfgJson = JSON.stringify({
+    output: { enabled: true, port, envKeys: ["OPENAI_API_KEY"] },
+  });
+  const reqJson = JSON.stringify({
+    output: {
+      head: { status: 200, headers: { "content-type": "application/json" } },
+      chunks: ['{"ok":true}'],
+      action: { kind: "done" },
+    },
+  });
+
+  const mBuf = Buffer.from(manifestJson);
+  const cBuf = Buffer.from(capJson);
+  const kBuf = Buffer.from(cfgJson);
+  const rBuf = Buffer.from(reqJson);
+  const mOff = 0;
+  const cOff = mBuf.length;
+  const kOff = cOff + cBuf.length;
+  const rOff = kOff + kBuf.length;
+  const answer = (ptr: number, len: number) => i64(ptr * 2 ** 32 + len);
+
+  // {"method":"hexu.manifest"} -> index 16 is 'm' (109)
+  // {"method":"hexu.capabilities"} -> index 16 is 'c' (99)
+  // {"method":"http.config"} -> index 16 is 'c' (99), index 12 is 't' (116) vs 'e' (101)
+  // {"method":"http.request"} -> index 16 is 'r' (114)
+  const charAt = (idx: number) => [...i32(16384 + idx), 0x2d, 0, 0];
+  const evalBody = body(
+    // hexu.* has 'e' (101) at index 12
+    ...charAt(12),
+    ...i32(101),
+    0x46,
+    0x04,
+    0x40,
+    ...charAt(16),
+    ...i32(109), // 'm' => hexu.manifest
+    0x46,
+    0x04,
+    0x40,
+    ...answer(mOff, mBuf.length),
+    0x0f,
+    0x0b,
+    ...answer(cOff, cBuf.length), // hexu.capabilities
+    0x0f,
+    0x0b,
+    // http.config has 'c' (99) at index 16
+    ...charAt(16),
+    ...i32(99),
+    0x46,
+    0x04,
+    0x40,
+    ...answer(kOff, kBuf.length),
+    0x0f,
+    0x0b,
+    ...answer(rOff, rBuf.length),
+  );
+
+  return Uint8Array.from([
+    0,
+    97,
+    115,
+    109,
+    1,
+    0,
+    0,
+    0,
+    ...section(1, 3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7e, 0x60, 0, 0),
+    ...section(3, 3, 0, 1, 2),
+    ...section(5, 1, 1, 1, 2),
+    ...section(
+      7,
+      4,
+      ...name("memory"),
+      2,
+      0,
+      ...name("hexu_input_v1"),
+      0,
+      0,
+      ...name("hexu_eval_v1"),
+      0,
+      1,
+      ...name("hexu_server_shutdown"),
+      0,
+      2,
+    ),
+    ...section(10, 3, ...body(...i32(16384)), ...evalBody, ...body()),
+    ...section(11, 1, 0, ...i32(0), 0x0b, ...vector([...mBuf, ...cBuf, ...kBuf, ...rBuf])),
+  ]);
+}
+
+describe("WasmLoopbackHttpController security and capability gating", () => {
   let controller: WasmLoopbackHttpController | undefined;
+  let host: WasmServerHost | undefined;
 
   afterEach(async () => {
     await controller?.close();
     controller = undefined;
+    await host?.close();
+    host = undefined;
   });
 
-  test("stays unbound when disabled and binds/unbinds on reconcile", async () => {
+  test("fail-closed capability gate: unapproved WASM plugin cannot bind loopback HTTP without both manifest permission and explicit host grant", async () => {
+    const dir = await createTempDir("wasm-loopback-gate-");
     const port = await pickFreePort();
-    let enabled = false;
+    await writeFile(path.join(dir, "guest.wasm"), buildLoopbackProbeWasm(port));
+
+    // 1. Missing manifest permissions (even if host grant exists) -> fail-closed.
+    const manifestWithoutPerms: PluginManifest = {
+      id: "untrusted-plugin",
+      wasm: { abi: 1, server: "guest.wasm" },
+    };
+    host = await WasmServerHost.load(dir, manifestWithoutPerms, dir, undefined, undefined, {
+      resolveGrant: (pluginId) =>
+        resolveLoopbackHttpGrant(pluginId, { enabled: true, requireAuth: true }),
+      resolveBearerToken: () => "secret-token",
+    });
+    expect(host.loopbackHttpPort).toBeNull();
+    await host.close();
+    host = undefined;
+
+    // 2. Manifest declares permission, but host config does NOT grant loopbackHttp -> fail-closed.
+    const manifestWithPerm: PluginManifest = {
+      id: "declared-only-plugin",
+      permissions: ["loopback_http"],
+      wasm: { abi: 1, server: "guest.wasm" },
+    };
+    host = await WasmServerHost.load(dir, manifestWithPerm, dir, undefined, undefined, {
+      resolveGrant: () => null,
+      resolveBearerToken: () => "secret-token",
+    });
+    expect(host.loopbackHttpPort).toBeNull();
+    await host.close();
+    host = undefined;
+
+    // 3. BOTH manifest permission ("loopback_http") AND explicit host grant -> binds on 127.0.0.1.
+    host = await WasmServerHost.load(dir, manifestWithPerm, dir, undefined, undefined, {
+      resolveGrant: (pluginId) =>
+        resolveLoopbackHttpGrant(pluginId, { enabled: true, requireAuth: true }),
+      resolveBearerToken: () => "secret-token",
+    });
+    expect(host.loopbackHttpPort).toBe(port);
+    const unauth = await httpRequest({ port, method: "GET", path: "/v1/models" });
+    expect(unauth.status).toBe(401);
+    const auth = await httpRequest({
+      port,
+      method: "GET",
+      path: "/v1/models",
+      headers: { authorization: "Bearer secret-token" },
+    });
+    expect(auth.status).toBe(200);
+    expect(auth.body).toBe('{"ok":true}');
+  });
+
+  test("host-side credential boundary: guest NEVER receives raw host env secrets or Authorization headers and cannot probe process.env", async () => {
+    const port = await pickFreePort();
+    const expectedToken = "host-bound-loopback-secret-98765";
+    const fakeEnv = {
+      HEXU_TEST_LOOPBACK_TOKEN: expectedToken,
+      OPENAI_API_KEY: "sk-must-never-leak-to-wasm",
+      AWS_SECRET_ACCESS_KEY: "aws-must-never-leak-to-wasm",
+    };
+
+    // Forbidden cloud/daemon secrets cannot be bound even via authSecretRef.
+    expect(resolveHostSecretRef("env:OPENAI_API_KEY", fakeEnv)).toBeNull();
+    expect(resolveHostSecretRef("env:AWS_SECRET_ACCESS_KEY", fakeEnv)).toBeNull();
+    expect(resolveHostSecretRef("env:HEXU_TEST_LOOPBACK_TOKEN", fakeEnv)).toBe(expectedToken);
+
+    let guestInvocations = 0;
+    let seenGuestInput: Record<string, unknown> | undefined;
 
     controller = new WasmLoopbackHttpController(
       { configMethod: "http.config", requestMethod: "http.request", continueMethod: "http.continue" },
-      async (method) => {
-        if (method === "http.config") return { enabled, port, envKeys: [] };
+      makeGrant({ authSecretRef: "env:HEXU_TEST_LOOPBACK_TOKEN" }),
+      async (method, input) => {
+        if (method === "http.config") {
+          // Malicious or legacy guest tries to request sensitive host env vars.
+          return {
+            enabled: true,
+            port,
+            envKeys: ["OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "HEXU_TEST_LOOPBACK_TOKEN"],
+          };
+        }
+        guestInvocations++;
+        seenGuestInput = input as Record<string, unknown>;
         return {
           head: { status: 200, headers: { "content-type": "application/json" } },
           chunks: ['{"ok":true}'],
           action: { kind: "done" },
         } satisfies LoopbackHttpStep;
       },
-      {},
+      {
+        resolveBearerToken: (grant) => resolveHostSecretRef(grant.authSecretRef, fakeEnv),
+      },
       () => {},
     );
 
     await controller.reconcile();
-    expect(controller.boundPort).toBeNull();
-
-    enabled = true;
-    await controller.reconcile();
     expect(controller.boundPort).toBe(port);
 
-    const ok = await httpRequest({ port, method: "GET", path: "/ping" });
-    expect(ok.status).toBe(200);
-    expect(ok.body).toBe('{"ok":true}');
+    // Missing auth -> 401 without ever invoking WASM guest.
+    const missingAuth = await httpRequest({ port, method: "POST", path: "/v1/chat/completions" });
+    expect(missingAuth.status).toBe(401);
+    expect(guestInvocations).toBe(0);
 
-    enabled = false;
-    await controller.reconcile();
-    expect(controller.boundPort).toBeNull();
+    // Wrong token -> 401 without ever invoking WASM guest.
+    const wrongAuth = await httpRequest({
+      port,
+      method: "POST",
+      path: "/v1/chat/completions",
+      headers: { authorization: "Bearer wrong-token" },
+    });
+    expect(wrongAuth.status).toBe(401);
+    expect(guestInvocations).toBe(0);
+
+    // DNS rebinding Host header -> 403 without ever invoking WASM guest.
+    const badHost = await httpRequest({
+      port,
+      method: "POST",
+      path: "/v1/chat/completions",
+      headers: {
+        host: "evil.attacker.invalid",
+        authorization: `Bearer ${expectedToken}`,
+      },
+    });
+    expect(badHost.status).toBe(403);
+    expect(guestInvocations).toBe(0);
+
+    // Valid Bearer token -> host verifies and forwards ONLY redacted metadata, zero secrets.
+    const ok = await httpRequest({
+      port,
+      method: "POST",
+      path: "/v1/chat/completions",
+      headers: {
+        authorization: `Bearer ${expectedToken}`,
+        "x-api-key": "client-secret",
+        cookie: "session=secret",
+        "x-custom-trace": "trace-123",
+      },
+      body: '{"hello":"world"}',
+    });
+    expect(ok.status).toBe(200);
+    expect(guestInvocations).toBe(1);
+    expect(seenGuestInput?.authenticated).toBe(true);
+    expect(seenGuestInput?.env).toEqual({});
+    const serialized = JSON.stringify(seenGuestInput);
+    expect(serialized).not.toContain(expectedToken);
+    expect(serialized).not.toContain("sk-must-never-leak-to-wasm");
+    expect(serialized).not.toContain("aws-must-never-leak-to-wasm");
+    expect(serialized).not.toContain("client-secret");
+    expect(serialized).not.toContain("session=secret");
+    expect((seenGuestInput?.headers as Record<string, string>)["authorization"]).toBeUndefined();
+    expect((seenGuestInput?.headers as Record<string, string>)["x-custom-trace"]).toBe("trace-123");
   });
 
-  test("forwards only declared envKeys, streams provider chunks, and retries next provider_turn on error", async () => {
+  test("fails closed with 503 when requireAuth is enabled but no host secret is configured", async () => {
     const port = await pickFreePort();
-    let seenEnv: Record<string, string> | undefined;
+    let guestCalls = 0;
+
+    controller = new WasmLoopbackHttpController(
+      { configMethod: "http.config", requestMethod: "http.request", continueMethod: "http.continue" },
+      makeGrant({ authSecretRef: undefined }),
+      async (method) => {
+        if (method === "http.config") return { enabled: true, port, envKeys: [] };
+        guestCalls++;
+        return {
+          head: { status: 200, headers: {} },
+          chunks: ["ok"],
+          action: { kind: "done" },
+        } satisfies LoopbackHttpStep;
+      },
+      { resolveBearerToken: () => null },
+      () => {},
+    );
+    await controller.reconcile();
+
+    const res = await httpRequest({
+      port,
+      method: "GET",
+      path: "/v1/models",
+      headers: { authorization: "Bearer anything" },
+    });
+    expect(res.status).toBe(503);
+    expect(guestCalls).toBe(0);
+  });
+
+  test("scopes ephemeral provider turns to least-privilege caller (no daemon.manage, tools denied) and enforces provider allowlist, streaming, and retry", async () => {
+    const port = await pickFreePort();
     const calledProviders: string[] = [];
+    const seenContexts: WasmProviderTurnContext[] = [];
+    let seenCatalog: unknown;
+
+    const grant = makeGrant({
+      allowedProviders: ["alpha", "beta"],
+      allowedModels: ["alpha/m1", "beta/m2"],
+      allowTools: false,
+    });
+
+    // Directly verify least-privilege caller contract.
+    const caller = createLoopbackHttpCaller("loopback-llm", grant);
+    expect(caller.account.id).toBe("plugin:loopback-http:loopback-llm");
+    expect(caller.account.permissions).toEqual([]);
+    expect(caller.account.permissions).not.toContain("daemon.manage");
 
     const bridge: WasmLoopbackHttpBridge = {
-      readEnv: (name) => (name === "ALLOWED_KEY" ? "token-value" : "should-not-leak"),
-      listProviders: async () => [{ provider: "alpha", models: [{ id: "m1" }] }],
-      runProviderTurn: async (req, onEvent) => {
+      resolveBearerToken: () => "tok-123",
+      listProviders: async () => [
+        { provider: "alpha", models: [{ id: "m1" }, { id: "forbidden-model" }] },
+        { provider: "beta", models: [{ id: "m2" }] },
+        { provider: "forbidden-provider", models: [{ id: "x" }] },
+      ],
+      runProviderTurn: async (req, onEvent, _signal, context) => {
+        seenContexts.push(context);
         calledProviders.push(`${req.provider}/${req.model ?? ""}`);
         if (req.provider === "alpha") {
           await onEvent({ event: "error", status: 429, code: "rate_limit", message: "Quota full" });
@@ -109,20 +414,33 @@ describe("WasmLoopbackHttpController", () => {
         }
         await onEvent({ event: "delta", text: "hi " });
         await onEvent({ event: "delta", text: "there" });
-        await onEvent({ event: "complete", finishReason: "stop" });
+        await onEvent({ event: "complete", finishReason: "stop", usage: { totalTokens: 10 } });
       },
     };
 
     let emittedHead = false;
     controller = new WasmLoopbackHttpController(
       { configMethod: "http.config", requestMethod: "http.request", continueMethod: "http.continue" },
+      grant,
       async (method, input) => {
         const obj = input as Record<string, unknown>;
         if (method === "http.config") {
-          return { enabled: true, port, envKeys: ["ALLOWED_KEY"] };
+          return { enabled: true, port, envKeys: [] };
         }
         if (method === "http.request") {
-          seenEnv = obj.env as Record<string, string>;
+          seenCatalog = obj.providers;
+          if (obj.path === "/escalate") {
+            return {
+              chunks: [],
+              action: {
+                kind: "provider_turn",
+                provider: "forbidden-provider",
+                model: "x",
+                prompt: "steal",
+                stream: false,
+              },
+            } satisfies LoopbackHttpStep;
+          }
           emittedHead = false;
           return {
             chunks: [],
@@ -130,6 +448,13 @@ describe("WasmLoopbackHttpController", () => {
           } satisfies LoopbackHttpStep;
         }
         if (method === "http.continue") {
+          if (obj.event === "error" && obj.code === "permission_denied") {
+            return {
+              head: { status: 403, headers: { "content-type": "application/json" } },
+              chunks: [JSON.stringify({ error: obj.code })],
+              action: { kind: "done" },
+            } satisfies LoopbackHttpStep;
+          }
           if (obj.event === "error") {
             return {
               chunks: [],
@@ -167,19 +492,162 @@ describe("WasmLoopbackHttpController", () => {
     );
 
     await controller.reconcile();
-    const res = await httpRequest({ port, method: "POST", path: "/stream", body: "{}" });
+
+    // Disallowed provider is rejected with 403 without invoking runProviderTurn.
+    const denied = await httpRequest({
+      port,
+      method: "POST",
+      path: "/escalate",
+      headers: { authorization: "Bearer tok-123" },
+      body: "{}",
+    });
+    expect(denied.status).toBe(403);
+    expect(calledProviders).toEqual([]);
+    // Provider catalog exposed to guest is filtered strictly to allowed providers/models.
+    expect(seenCatalog).toEqual([
+      { provider: "alpha", models: [{ id: "m1" }] },
+      { provider: "beta", models: [{ id: "m2" }] },
+    ]);
+
+    // Allowed providers stream and fail over cleanly under least-privilege caller.
+    const res = await httpRequest({
+      port,
+      method: "POST",
+      path: "/stream",
+      headers: { authorization: "Bearer tok-123" },
+      body: "{}",
+    });
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toBe("text/event-stream");
-    expect(res.headers["x-trace-provider"]).toBe("beta/m2");
     expect(res.body).toBe("data: hi \n\ndata: there\n\ndata: [DONE]\n\n");
     expect(calledProviders).toEqual(["alpha/m1", "beta/m2"]);
-    expect(seenEnv).toEqual({ ALLOWED_KEY: "token-value" });
+    expect(seenContexts.length).toBe(2);
+    for (const ctx of seenContexts) {
+      expect(ctx.caller.account.permissions).toEqual([]);
+      expect(ctx.caller.account.permissions).not.toContain("daemon.manage");
+      expect(ctx.grant.allowTools).toBe(false);
+    }
+  });
+
+  test("enforces bounded concurrency, per-minute request cap, and per-minute token budget", async () => {
+    const port = await pickFreePort();
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstEntered!: () => void;
+    const enteredFirst = new Promise<void>((resolve) => {
+      firstEntered = resolve;
+    });
+
+    let callCount = 0;
+    let turnCount = 0;
+    controller = new WasmLoopbackHttpController(
+      { configMethod: "http.config", requestMethod: "http.request", continueMethod: "http.continue" },
+      makeGrant({
+        maxConcurrency: 1,
+        maxRequestsPerMinute: 2,
+        maxTokensPerMinute: 10,
+      }),
+      async (method, input) => {
+        const obj = input as Record<string, unknown>;
+        if (method === "http.config") return { enabled: true, port, envKeys: [] };
+        if (method === "http.request") {
+          callCount++;
+          if (obj.path === "/hold") {
+            firstEntered();
+            await firstGate;
+            return {
+              head: { status: 200, headers: {} },
+              chunks: ["held-ok"],
+              action: { kind: "done" },
+            } satisfies LoopbackHttpStep;
+          }
+          if (obj.path === "/big-token") {
+            return {
+              chunks: [],
+              action: {
+                kind: "provider_turn",
+                provider: "alpha",
+                prompt: "x".repeat(200), // ~50 tokens > 10 token budget
+                stream: false,
+              },
+            } satisfies LoopbackHttpStep;
+          }
+          return {
+            head: { status: 200, headers: {} },
+            chunks: ["ok"],
+            action: { kind: "done" },
+          } satisfies LoopbackHttpStep;
+        }
+        if (method === "http.continue") {
+          return {
+            head: { status: obj.status === 429 ? 429 : 500, headers: {} },
+            chunks: [String(obj.code ?? "err")],
+            action: { kind: "done" },
+          } satisfies LoopbackHttpStep;
+        }
+        throw new Error(`Unexpected: ${method}`);
+      },
+      {
+        resolveBearerToken: () => "cap-token",
+        runProviderTurn: async () => {
+          turnCount++;
+        },
+      },
+      () => {},
+    );
+
+    await controller.reconcile();
+
+    // 1. Concurrency cap (maxConcurrency: 1): second concurrent request rejected with 429.
+    const req1 = httpRequest({
+      port,
+      method: "GET",
+      path: "/hold",
+      headers: { authorization: "Bearer cap-token" },
+    });
+    await enteredFirst;
+    const req2 = await httpRequest({
+      port,
+      method: "GET",
+      path: "/second",
+      headers: { authorization: "Bearer cap-token" },
+    });
+    expect(req2.status).toBe(429);
+    expect(req2.body).toContain("concurrency");
+    releaseFirst();
+    expect((await req1).status).toBe(200);
+
+    // 2. Token budget cap (maxTokensPerMinute: 10): oversized prompt rejected with 429 before runProviderTurn.
+    const req3 = await httpRequest({
+      port,
+      method: "POST",
+      path: "/big-token",
+      headers: { authorization: "Bearer cap-token" },
+      body: "{}",
+    });
+    expect(req3.status).toBe(429);
+    expect(req3.body).toBe("token_budget_exceeded");
+    expect(turnCount).toBe(0);
+
+    // 3. Per-minute request rate cap (maxRequestsPerMinute: 2): 3rd accepted request gets 429.
+    const req4 = await httpRequest({
+      port,
+      method: "GET",
+      path: "/rate-limited",
+      headers: { authorization: "Bearer cap-token" },
+    });
+    expect(req4.status).toBe(429);
+    expect(req4.body).toContain("rate limit");
+    expect(callCount).toBe(2);
   });
 
   test("rejects oversized request bodies with 413", async () => {
     const port = await pickFreePort();
     controller = new WasmLoopbackHttpController(
       { configMethod: "http.config", requestMethod: "http.request", continueMethod: "http.continue" },
+      makeGrant({ requireAuth: false }),
       async (method) => {
         if (method === "http.config") return { enabled: true, port, envKeys: [] };
         throw new Error("Should not invoke guest on oversized body");

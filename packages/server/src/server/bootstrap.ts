@@ -37,7 +37,7 @@ import type { DaemonCaller } from "./authorization/index.js";
 import express from "express";
 import { createServer as createHTTPServer, type IncomingMessage, type ServerResponse } from "http";
 import { constants } from "fs";
-import { mkdir, open, rm, stat } from "fs/promises";
+import { mkdir, open, readFile, rm, stat } from "fs/promises";
 import {
   getCachedHostMachineKind,
   primeHostMachineKind,
@@ -45,7 +45,12 @@ import {
 } from "./host-machine-kind.js";
 import { getHostName } from "./host-name.js";
 import { applyWindowsNoDefaultCurrentDirectoryInExePath } from "./paseo-env.js";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import {
+  resolveHostSecretRef,
+  resolveLoopbackHttpGrant,
+} from "./plugins/wasm-loopback-http.js";
 import type { Logger } from "pino";
 import { z } from "zod";
 
@@ -549,19 +554,41 @@ export interface PaseoDaemon {
     ready: boolean;
     standby: boolean;
     activated: boolean;
+    quiesced: boolean;
     fatal: boolean;
     error?: string;
     pid: number;
+    handoverEpoch?: number;
+    candidateId?: string;
+    quiescedHandoverEpoch?: number;
+    quiescedCandidateId?: string;
     plugins: ReturnType<PluginService["getWarmReadiness"]>;
   };
-  activate(): Promise<{
+  activate(options?: {
+    handoverEpoch?: number;
+    candidateId?: string;
+    predecessorCasVersion?: number;
+  }): Promise<{
     activated: boolean;
     pid: number;
     listen: string | null;
     serverId: string;
     ownerEndpoint?: string;
+    handoverEpoch?: number;
+    candidateId?: string;
+    predecessorCasVersion?: number;
   }>;
-  quiesceForHandover(): Promise<{ quiesced: boolean; pid: number }>;
+  quiesceForHandover(options?: {
+    handoverEpoch?: number;
+    candidateId?: string;
+    predecessorCasVersion?: number;
+  }): Promise<{
+    quiesced: boolean;
+    pid: number;
+    handoverEpoch?: number;
+    candidateId?: string;
+    predecessorCasVersion?: number;
+  }>;
 }
 
 export interface PaseoDaemonDependencies {
@@ -787,13 +814,17 @@ export async function createPaseoDaemon(
     for (const warning of config.deprecatedConfigWarnings ?? []) {
       logger.warn(warning);
     }
-    const obsoleteTimelineDirectory = path.join(config.paseoHome, "agent-timelines");
-    await rm(obsoleteTimelineDirectory, { recursive: true, force: true }).catch((error) => {
-      logger.warn(
-        { err: error, path: obsoleteTimelineDirectory },
-        "Failed to remove obsolete agent timeline data",
-      );
-    });
+    const isWarmStandbyBoot =
+      config.warmStandby === true || process.env.HEXU_WARM_STANDBY === "1";
+    if (!isWarmStandbyBoot) {
+      const obsoleteTimelineDirectory = path.join(config.paseoHome, "agent-timelines");
+      await rm(obsoleteTimelineDirectory, { recursive: true, force: true }).catch((error) => {
+        logger.warn(
+          { err: error, path: obsoleteTimelineDirectory },
+          "Failed to remove obsolete agent timeline data",
+        );
+      });
+    }
     await mkdir(config.paseoHome, { recursive: true });
     database = openDaemonDatabase({
       path: path.join(config.paseoHome, "paseo.db"),
@@ -911,15 +942,17 @@ async function assemblePaseoDaemon({
     },
   });
   const orchestrationSkills = createOrchestrationSkills(daemonConfigStore);
-  void orchestrationSkills.autoUpdate().catch((error) => {
-    logger.error({ err: error }, "Failed to maintain orchestration skills at startup");
-  });
   const browserToolsPolicy = new DaemonConfigBrowserToolsPolicy(daemonConfigStore);
   const browserToolsBroker = new BrowserToolsBroker({});
   const eventBus = new DaemonEventBus();
   const eventBridge = createDaemonEventBridge(eventBus);
   const tunnelManager = new TunnelManager({ logger });
   const warmStandby = config.warmStandby === true || process.env.HEXU_WARM_STANDBY === "1";
+  if (!warmStandby) {
+    void orchestrationSkills.autoUpdate().catch((error) => {
+      logger.error({ err: error }, "Failed to maintain orchestration skills at startup");
+    });
+  }
   const handoverToken =
     config.handoverToken ??
     (process.env.HEXU_HANDOVER_TOKEN && process.env.HEXU_HANDOVER_TOKEN.length > 0
@@ -955,6 +988,11 @@ async function assemblePaseoDaemon({
     settingsDirectory: path.join(config.paseoHome, "plugin-settings"),
     dataDirectory: path.join(config.paseoHome, "plugin-data"),
     wasmLoopbackHttp: {
+      resolveGrant: (pluginId) => {
+        const entry = daemonConfigStore.get().plugins?.[pluginId];
+        return resolveLoopbackHttpGrant(pluginId, entry?.capabilities?.loopbackHttp);
+      },
+      resolveBearerToken: (grant) => resolveHostSecretRef(grant.authSecretRef),
       listProviders: async () => {
         const entries = await providerSnapshotManager.listProviders({ wait: true });
         return entries
@@ -967,16 +1005,37 @@ async function assemblePaseoDaemon({
             })),
           }));
       },
-      runProviderTurn: async (turnRequest, onEvent, signal) => {
+      runProviderTurn: async (turnRequest, onEvent, signal, context) => {
+        // Run ephemeral loopback HTTP turns inside an empty isolated scratch directory
+        // (never PASEO_HOME), under an explicit least-privilege service caller with zero
+        // daemon permissions, and with provider/filesystem/shell tools denied unless explicitly granted.
+        const sandboxCwd = path.join(tmpdir(), "hexu-loopback-http-sandbox");
+        await mkdir(sandboxCwd, { recursive: true, mode: 0o700 });
         const agent = await agentManager.createAgent(
           {
             provider: turnRequest.provider,
             ...(turnRequest.model ? { model: turnRequest.model } : {}),
             ...(turnRequest.systemPrompt ? { systemPrompt: turnRequest.systemPrompt } : {}),
-            cwd: config.paseoHome,
+            cwd: sandboxCwd,
+            internal: true,
+            mcpServers: {},
+            ...(context.grant.allowTools
+              ? {}
+              : {
+                  toolPolicy: {
+                    preapproved: [],
+                    unmatched: "deny",
+                    denyMessage: "Tool execution is disabled for loopback HTTP provider turns",
+                  },
+                }),
           },
           undefined,
-          { persistSession: false, workspaceId: undefined },
+          {
+            persistSession: false,
+            workspaceId: undefined,
+            approveProjectResources: false,
+            caller: context.caller,
+          },
         );
         try {
           let emittedText = "";
@@ -1025,7 +1084,6 @@ async function assemblePaseoDaemon({
           await agentManager.deleteAgentState(agent.id).catch(() => undefined);
         }
       },
-      readEnv: (name) => process.env[name],
     },
     onRequiredPluginFailure: ({ pluginId, reason }) => {
       const message = `Required plugin "${pluginId}" stopped unexpectedly (${reason}). Stopping daemon to fail closed. Fix the plugin, or clear the required flag with "paseo plugin unrequire ${pluginId} --offline" or in config.json.`;
@@ -1317,20 +1375,93 @@ async function assemblePaseoDaemon({
   };
 
   let warmActivated = !warmStandby;
+  let activeHandoverEpoch: number | null = null;
+  let activeCandidateId: string | null = null;
+  let activePredecessorCas: number | null = null;
+  let quiescedHandoverEpoch: number | null = null;
+  let quiescedCandidateId: string | null = null;
+  let quiescedPredecessorCas: number | null = null;
   let warmActivationPromise: Promise<{
     activated: boolean;
     pid: number;
     listen: string | null;
     serverId: string;
     ownerEndpoint?: string;
+    handoverEpoch?: number;
+    candidateId?: string;
+    predecessorCasVersion?: number;
   }> | null = null;
   let warmQuiesced = false;
-  let warmQuiescePromise: Promise<{ quiesced: boolean; pid: number }> | null = null;
+  let warmQuiescePromise: Promise<{
+    quiesced: boolean;
+    pid: number;
+    handoverEpoch?: number;
+    candidateId?: string;
+    predecessorCasVersion?: number;
+  }> | null = null;
   let activateLiveFn: (() => Promise<void>) | null = null;
   let resolveWsServerReady!: () => void;
   const wsServerReady = new Promise<void>((resolve) => {
     resolveWsServerReady = resolve;
   });
+
+  const parseHandoverFence = (
+    req: express.Request,
+  ):
+    | {
+        ok: true;
+        epoch: number | undefined;
+        candidateId: string | undefined;
+        predecessorCasVersion: number | undefined;
+      }
+    | { ok: false; error: string } => {
+    const headerEpoch = req.header("x-hexu-handover-epoch");
+    let rawEpoch: unknown = headerEpoch;
+    if (rawEpoch === undefined && req.body && typeof req.body === "object") {
+      rawEpoch = (req.body as Record<string, unknown>).handoverEpoch;
+    }
+    let epoch: number | undefined;
+    if (rawEpoch !== undefined && rawEpoch !== null && rawEpoch !== "") {
+      const parsed = typeof rawEpoch === "number" ? rawEpoch : Number(rawEpoch);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        return { ok: false, error: "Invalid handoverEpoch: expected a positive integer" };
+      }
+      epoch = parsed;
+    }
+
+    const headerCandidate = req.header("x-hexu-handover-candidate");
+    let rawCandidate: unknown = headerCandidate;
+    if (rawCandidate === undefined && req.body && typeof req.body === "object") {
+      rawCandidate = (req.body as Record<string, unknown>).candidateId;
+    }
+    let candidateId: string | undefined;
+    if (rawCandidate !== undefined && rawCandidate !== null && rawCandidate !== "") {
+      if (
+        typeof rawCandidate !== "string" ||
+        rawCandidate.length > 128 ||
+        !/^[a-zA-Z0-9._-]+$/.test(rawCandidate)
+      ) {
+        return { ok: false, error: "Invalid candidateId" };
+      }
+      candidateId = rawCandidate;
+    }
+
+    const headerPredCas = req.header("x-hexu-handover-predecessor-cas");
+    let rawPredCas: unknown = headerPredCas;
+    if (rawPredCas === undefined && req.body && typeof req.body === "object") {
+      rawPredCas = (req.body as Record<string, unknown>).predecessorCasVersion;
+    }
+    let predecessorCasVersion: number | undefined;
+    if (rawPredCas !== undefined && rawPredCas !== null && rawPredCas !== "") {
+      const parsed = typeof rawPredCas === "number" ? rawPredCas : Number(rawPredCas);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        return { ok: false, error: "Invalid predecessorCasVersion: expected a non-negative integer" };
+      }
+      predecessorCasVersion = parsed;
+    }
+
+    return { ok: true, epoch, candidateId, predecessorCasVersion };
+  };
 
   const getWarmStatus = () => {
     const plugins = pluginRuntime.getWarmReadiness();
@@ -1339,9 +1470,14 @@ async function assemblePaseoDaemon({
       ready,
       standby: !warmActivated,
       activated: warmActivated,
+      quiesced: warmQuiesced,
       fatal: plugins.fatal,
       ...(plugins.error ? { error: plugins.error } : {}),
       pid: process.pid,
+      ...(activeHandoverEpoch !== null ? { handoverEpoch: activeHandoverEpoch } : {}),
+      ...(activeCandidateId !== null ? { candidateId: activeCandidateId } : {}),
+      ...(quiescedHandoverEpoch !== null ? { quiescedHandoverEpoch } : {}),
+      ...(quiescedCandidateId !== null ? { quiescedCandidateId } : {}),
       plugins,
     };
   };
@@ -1408,19 +1544,131 @@ async function assemblePaseoDaemon({
       });
     });
 
-  const activate = async () => {
+  const activate = async (options?: {
+    handoverEpoch?: number;
+    candidateId?: string;
+    predecessorCasVersion?: number;
+  }) => {
+    const requestedEpoch = options?.handoverEpoch;
+    const requestedCandidate = options?.candidateId;
+    const requestedPredCas = options?.predecessorCasVersion;
+    if (
+      requestedEpoch !== undefined &&
+      (!Number.isSafeInteger(requestedEpoch) || requestedEpoch <= 0)
+    ) {
+      throw new Error("Invalid handoverEpoch: expected a positive integer");
+    }
+    if (
+      requestedPredCas !== undefined &&
+      (!Number.isSafeInteger(requestedPredCas) || requestedPredCas < 0)
+    ) {
+      throw new Error("Invalid predecessorCasVersion: expected a non-negative integer");
+    }
+    if (
+      requestedEpoch !== undefined &&
+      activeHandoverEpoch !== null &&
+      requestedEpoch < activeHandoverEpoch
+    ) {
+      const err = new Error(
+        `Stale handoverEpoch ${requestedEpoch} (active epoch is ${activeHandoverEpoch})`,
+      );
+      (err as Error & { statusCode?: number }).statusCode = 409;
+      throw err;
+    }
+    if (
+      requestedEpoch !== undefined &&
+      requestedCandidate !== undefined &&
+      activeHandoverEpoch === requestedEpoch &&
+      activeCandidateId !== null &&
+      activeCandidateId !== requestedCandidate
+    ) {
+      const err = new Error(
+        `Conflicting candidateId for handoverEpoch ${requestedEpoch}`,
+      );
+      (err as Error & { statusCode?: number }).statusCode = 409;
+      throw err;
+    }
     if (warmActivated) {
+      if (requestedEpoch !== undefined && (activeHandoverEpoch === null || requestedEpoch > activeHandoverEpoch)) {
+        activeHandoverEpoch = requestedEpoch;
+      }
+      if (requestedCandidate !== undefined && activeCandidateId === null) {
+        activeCandidateId = requestedCandidate;
+      }
+      if (requestedPredCas !== undefined && activePredecessorCas === null) {
+        activePredecessorCas = requestedPredCas;
+      }
       return {
         activated: true,
         pid: process.pid,
         listen: boundListenTarget ? formatListenTarget(boundListenTarget) : null,
         serverId,
         ...(ownerListener?.endpoint ? { ownerEndpoint: ownerListener.endpoint } : {}),
+        ...(activeHandoverEpoch !== null ? { handoverEpoch: activeHandoverEpoch } : {}),
+        ...(activeCandidateId !== null ? { candidateId: activeCandidateId } : {}),
+        ...(activePredecessorCas !== null ? { predecessorCasVersion: activePredecessorCas } : {}),
       };
     }
     warmActivationPromise ??= (async () => {
       if (!activateLiveFn) {
         throw new Error("Warm-standby daemon has not finished initializing");
+      }
+      // Enforce durable CAS ownership fence when a handover-commit.json record exists on disk:
+      // refuse activation if the record was aborted or claimed/committed by another candidate.
+      if (requestedCandidate !== undefined || requestedPredCas !== undefined) {
+        const receiptPath = path.join(config.paseoHome, "handover-commit.json");
+        const rawReceipt = await readFile(receiptPath, "utf8").catch(() => null);
+        if (rawReceipt !== null) {
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(rawReceipt) as Record<string, unknown>;
+          } catch {
+            const err = new Error("Corrupt durable handover-commit.json receipt");
+            (err as Error & { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+          const status = parsed.status;
+          const ownerCandidate = parsed.candidateId;
+          const ownerEpoch = parsed.handoverEpoch;
+          const ownerPredCas = parsed.predecessorCasVersion;
+          if (status !== "claiming" && status !== "committed") {
+            const err = new Error(
+              `Durable handover receipt is ${String(status)}; refusing activation`,
+            );
+            (err as Error & { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+          if (requestedCandidate !== undefined && ownerCandidate !== requestedCandidate) {
+            const err = new Error(
+              `Durable handover receipt belongs to candidate ${String(ownerCandidate)}, not ${requestedCandidate}`,
+            );
+            (err as Error & { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+          if (requestedEpoch !== undefined && ownerEpoch !== requestedEpoch) {
+            const err = new Error(
+              `Durable handover receipt epoch ${String(ownerEpoch)} does not match ${requestedEpoch}`,
+            );
+            (err as Error & { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+          if (requestedPredCas !== undefined && ownerPredCas !== requestedPredCas) {
+            const err = new Error(
+              `Durable handover receipt predecessorCasVersion ${String(ownerPredCas)} does not match ${requestedPredCas}`,
+            );
+            (err as Error & { statusCode?: number }).statusCode = 409;
+            throw err;
+          }
+        }
+      }
+      if (requestedEpoch !== undefined) {
+        activeHandoverEpoch = requestedEpoch;
+      }
+      if (requestedCandidate !== undefined) {
+        activeCandidateId = requestedCandidate;
+      }
+      if (requestedPredCas !== undefined) {
+        activePredecessorCas = requestedPredCas;
       }
       await activateLiveFn();
       warmActivated = true;
@@ -1431,6 +1679,9 @@ async function assemblePaseoDaemon({
         listen: boundListenTarget ? formatListenTarget(boundListenTarget) : null,
         serverId,
         ...(ownerListener?.endpoint ? { ownerEndpoint: ownerListener.endpoint } : {}),
+        ...(activeHandoverEpoch !== null ? { handoverEpoch: activeHandoverEpoch } : {}),
+        ...(activeCandidateId !== null ? { candidateId: activeCandidateId } : {}),
+        ...(activePredecessorCas !== null ? { predecessorCasVersion: activePredecessorCas } : {}),
       };
     })().catch((err) => {
       warmActivationPromise = null;
@@ -1472,23 +1723,58 @@ async function assemblePaseoDaemon({
     );
   });
 
-  app.post("/api/internal/warm-activate", (req, res) => {
+  app.post("/api/internal/warm-activate", express.json({ limit: "16kb" }), (req, res) => {
     if (!verifyHandoverRequest(req, res)) return;
-    void activate().then(
+    const parsedFence = parseHandoverFence(req);
+    if (!parsedFence.ok) {
+      res.status(400).json({ activated: false, error: parsedFence.error });
+      return;
+    }
+    void activate({
+      handoverEpoch: parsedFence.epoch,
+      candidateId: parsedFence.candidateId,
+      predecessorCasVersion: parsedFence.predecessorCasVersion,
+    }).then(
       (result) => {
         res.status(200).json(result);
       },
       (err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
+        const statusCode =
+          typeof err === "object" && err !== null && "statusCode" in err
+            ? Number((err as { statusCode?: unknown }).statusCode)
+            : 500;
         logger.error({ err }, "Warm handover activation failed");
-        res.status(500).json({ activated: false, error: message });
+        res.status(statusCode === 409 ? 409 : 500).json({ activated: false, error: message });
       },
     );
   });
 
-  app.post("/api/internal/warm-quiesce", (req, res) => {
+  app.post("/api/internal/warm-quiesce", express.json({ limit: "16kb" }), (req, res) => {
     if (!verifyHandoverRequest(req, res)) return;
-    void quiesceForHandover().then(
+    const parsedFence = parseHandoverFence(req);
+    if (!parsedFence.ok) {
+      res.status(400).json({ quiesced: false, untouched: true, error: parsedFence.error });
+      return;
+    }
+    if (
+      parsedFence.epoch !== undefined &&
+      activeHandoverEpoch !== null &&
+      parsedFence.epoch <= activeHandoverEpoch
+    ) {
+      res.status(409).json({
+        quiesced: false,
+        untouched: true,
+        error: `Stale handoverEpoch ${parsedFence.epoch} (active epoch is ${activeHandoverEpoch})`,
+        handoverEpoch: activeHandoverEpoch,
+      });
+      return;
+    }
+    void quiesceForHandover({
+      handoverEpoch: parsedFence.epoch,
+      candidateId: parsedFence.candidateId,
+      predecessorCasVersion: parsedFence.predecessorCasVersion,
+    }).then(
       (result) => {
         res.status(200).json(result);
       },
@@ -1900,7 +2186,6 @@ async function assemblePaseoDaemon({
     pluginRuntime.observeUsage(agentId, observation),
   );
 
-  await agentStorage.initialize();
   const restartRecovery = createRestartRecovery({
     storage: agentStorage,
     processes: {
@@ -1926,40 +2211,6 @@ async function assemblePaseoDaemon({
       !record.workspaceId || !(await workspaceRegistry?.get(record.workspaceId))?.archivedAt,
   });
   agentManager.setPendingResumes(restartRecovery);
-  await agentManager.reconcileArchivedParentChildren();
-  await restartRecovery.prepareStartup();
-  const initialInterrupted = agentProcesses.interruptedAgentIds();
-  if (initialInterrupted.length > 0) {
-    eventBridge.onDaemonInterruptedChanged({ interruptedAgentIds: initialInterrupted });
-  }
-  logger.info({ elapsed: elapsed() }, "Agent storage initialized");
-  await bootstrapWorkspaceRegistries({
-    serverId,
-    paseoHome: config.paseoHome,
-    agentStorage,
-    projectRegistry,
-    workspaceRegistry,
-    workspaceGitService,
-    logger,
-  });
-  await cleanupPendingWorktreeCreations({
-    paseoHome: config.paseoHome,
-    isRegisteredWorktree: async (worktreePath) => {
-      if (!workspaceRegistry) return false;
-      const matches = createRealpathAwarePathMatcher(worktreePath);
-      const workspaces = await workspaceRegistry.listAll();
-      return workspaces.some(
-        (workspace) =>
-          matches(workspace.cwd) ||
-          Boolean(workspace.worktreeRoot && matches(workspace.worktreeRoot)),
-      );
-    },
-    logger,
-  }).catch((error) => {
-    logger.warn({ err: error }, "Failed to clean up pending worktree creations at startup");
-  });
-  await workspaceLabelService.initialize();
-  logger.info({ elapsed: elapsed() }, "Workspace registries bootstrapped");
   const teardownArchivedWorkspaceRuntime = (workspaceId: string): void => {
     void closeWorkspaceServiceTunnels(tunnelManager, workspaceId);
     scriptRuntimeStore.removeForWorkspace(workspaceId);
@@ -1993,10 +2244,68 @@ async function assemblePaseoDaemon({
     }).catch((error) =>
       logger.warn({ err: error }, "Workspace reconciliation did not finish before shutdown"),
     ));
-  await workspaceReconciliation.start();
-  void workspaceReconciliation.reconcileNow().catch((error) => {
-    logger.warn({ err: error }, "Initial workspace reconciliation failed");
-  });
+
+  // All storage migrations, restart-recovery queueing, workspace registry writes, and
+  // worktree/Git reconciliation run here. In warm-standby mode this entire block stays
+  // frozen until activation receives the fenced owner-swap commit after the old daemon flushes.
+  const initializeLiveStorageAndRecovery = async (options: { reloadCaches: boolean }) => {
+    await agentStorage.initialize();
+    if (options.reloadCaches) {
+      await Promise.all([
+        agentStorage.reloadActiveFromDatabase(),
+        workspaceRegistry?.reloadActiveFromDatabase() ?? Promise.resolve(),
+        projectRegistry.reloadFromStorage(),
+      ]);
+      await collectAndReconcileAgentProcesses();
+    }
+    await agentManager.reconcileArchivedParentChildren();
+    await restartRecovery.prepareStartup();
+    const initialInterrupted = agentProcesses.interruptedAgentIds();
+    if (initialInterrupted.length > 0) {
+      eventBridge.onDaemonInterruptedChanged({ interruptedAgentIds: initialInterrupted });
+    }
+    logger.info({ elapsed: elapsed() }, "Agent storage initialized");
+    await bootstrapWorkspaceRegistries({
+      serverId,
+      paseoHome: config.paseoHome,
+      agentStorage,
+      projectRegistry,
+      workspaceRegistry,
+      workspaceGitService,
+      logger,
+    });
+    await cleanupPendingWorktreeCreations({
+      paseoHome: config.paseoHome,
+      isRegisteredWorktree: async (worktreePath) => {
+        if (!workspaceRegistry) return false;
+        const matches = createRealpathAwarePathMatcher(worktreePath);
+        const workspaces = await workspaceRegistry.listAll();
+        return workspaces.some(
+          (workspace) =>
+            matches(workspace.cwd) ||
+            Boolean(workspace.worktreeRoot && matches(workspace.worktreeRoot)),
+        );
+      },
+      logger,
+    }).catch((error) => {
+      logger.warn({ err: error }, "Failed to clean up pending worktree creations at startup");
+    });
+    await workspaceLabelService.initialize();
+    logger.info({ elapsed: elapsed() }, "Workspace registries bootstrapped");
+    await workspaceReconciliation.start();
+    void workspaceReconciliation.reconcileNow().catch((error) => {
+      logger.warn({ err: error }, "Initial workspace reconciliation failed");
+    });
+  };
+
+  if (!warmStandby) {
+    await initializeLiveStorageAndRecovery({ reloadCaches: false });
+  } else {
+    logger.info(
+      { elapsed: elapsed() },
+      "Warm-standby boot freezing storage writes, restart recovery, and workspace reconciliation until activation",
+    );
+  }
   const checkoutDiffManager = new CheckoutDiffManager({
     logger,
     paseoHome: config.paseoHome,
@@ -2482,13 +2791,20 @@ async function assemblePaseoDaemon({
     }
   });
   logger.info({ elapsed: elapsed() }, "Schedule service recovered");
-  logger.info({ elapsed: elapsed() }, "Loading persisted agent registry");
-  // Startup loads persisted agent history once before restoring the registry.
-  const persistedRecordCount = await agentStorage.countAll();
-  logger.info(
-    { elapsed: elapsed() },
-    `Agent registry loaded (${persistedRecordCount} record${persistedRecordCount === 1 ? "" : "s"}); agents will initialize on demand`,
-  );
+  if (!warmStandby) {
+    logger.info({ elapsed: elapsed() }, "Loading persisted agent registry");
+    // Startup loads persisted agent history once before restoring the registry.
+    const persistedRecordCount = await agentStorage.countAll();
+    logger.info(
+      { elapsed: elapsed() },
+      `Agent registry loaded (${persistedRecordCount} record${persistedRecordCount === 1 ? "" : "s"}); agents will initialize on demand`,
+    );
+  } else {
+    logger.info(
+      { elapsed: elapsed() },
+      "Warm-standby daemon deferring persisted agent registry load until activation",
+    );
+  }
   logger.info(
     "Voice mode configured for agent-scoped resume flow (no dedicated voice assistant provider)",
   );
@@ -3134,7 +3450,9 @@ async function assemblePaseoDaemon({
               workspaceArchiveFactory,
               projectIconStore,
             );
-            await wsServer.initializeReceiptStores();
+            if (!warmStandby) {
+              await wsServer.initializeReceiptStores();
+            }
             pluginRuntime.bindPaseoSessionHost(wsServer);
             const [pluginStartResult] = await Promise.allSettled([
               pluginRuntime.start(),
@@ -3154,19 +3472,29 @@ async function assemblePaseoDaemon({
               wsServer?.evictAgentNotificationState(agentId),
             );
             // Queues are restored before anything can prompt an agent or observe it as finished.
-            await wsServer.agentMessages.start({
-              waitForResume: (agentId) =>
-                restartRecovery.waitForResume(agentId, new AbortController().signal),
-            });
+            if (!warmStandby) {
+              await wsServer.agentMessages.start({
+                waitForResume: (agentId) =>
+                  restartRecovery.waitForResume(agentId, new AbortController().signal),
+              });
+            }
 
             const startLiveServices = async () => {
               if (warmStandby) {
-                await Promise.all([
-                  agentStorage.reloadActiveFromDatabase(),
-                  workspaceRegistry?.reloadActiveFromDatabase() ?? Promise.resolve(),
-                  projectRegistry.reloadFromStorage(),
-                ]);
-                await collectAndReconcileAgentProcesses();
+                // Reload caches strictly after the old daemon's final flush, then rebuild
+                // restart-recovery pending sets and run deferred storage/workspace init.
+                await initializeLiveStorageAndRecovery({ reloadCaches: true });
+                void orchestrationSkills.autoUpdate().catch((error) => {
+                  logger.error(
+                    { err: error },
+                    "Failed to maintain orchestration skills on warm activation",
+                  );
+                });
+                await wsServer!.initializeReceiptStores();
+                await wsServer!.agentMessages.start({
+                  waitForResume: (agentId) =>
+                    restartRecovery.waitForResume(agentId, new AbortController().signal),
+                });
                 await bindOwnerListener();
                 wsServer?.startLocalListeners();
               }
@@ -3308,9 +3636,51 @@ async function assemblePaseoDaemon({
     }
   };
 
-  const quiesceForHandover = async (): Promise<{ quiesced: boolean; pid: number }> => {
+  const quiesceForHandover = async (options?: {
+    handoverEpoch?: number;
+    candidateId?: string;
+    predecessorCasVersion?: number;
+  }): Promise<{
+    quiesced: boolean;
+    pid: number;
+    handoverEpoch?: number;
+    candidateId?: string;
+    predecessorCasVersion?: number;
+  }> => {
+    const requestedEpoch = options?.handoverEpoch;
+    const requestedCandidate = options?.candidateId;
+    const requestedPredCas = options?.predecessorCasVersion;
+    if (
+      requestedEpoch !== undefined &&
+      (!Number.isSafeInteger(requestedEpoch) || requestedEpoch <= 0)
+    ) {
+      throw new Error("Invalid handoverEpoch: expected a positive integer");
+    }
+    if (
+      requestedPredCas !== undefined &&
+      (!Number.isSafeInteger(requestedPredCas) || requestedPredCas < 0)
+    ) {
+      throw new Error("Invalid predecessorCasVersion: expected a non-negative integer");
+    }
     if (warmQuiesced) {
-      return { quiesced: true, pid: process.pid };
+      if (requestedEpoch !== undefined) {
+        quiescedHandoverEpoch = requestedEpoch;
+      }
+      if (requestedCandidate !== undefined) {
+        quiescedCandidateId = requestedCandidate;
+      }
+      if (requestedPredCas !== undefined) {
+        quiescedPredecessorCas = requestedPredCas;
+      }
+      return {
+        quiesced: true,
+        pid: process.pid,
+        ...(quiescedHandoverEpoch !== null ? { handoverEpoch: quiescedHandoverEpoch } : {}),
+        ...(quiescedCandidateId !== null ? { candidateId: quiescedCandidateId } : {}),
+        ...(quiescedPredecessorCas !== null
+          ? { predecessorCasVersion: quiescedPredecessorCas }
+          : {}),
+      };
     }
     warmQuiescePromise ??= (async () => {
       config.onWarmQuiesced?.();
@@ -3343,24 +3713,44 @@ async function assemblePaseoDaemon({
         const preservedAgentIds = agentProcesses.handoverEligibleAgentIds();
         if (preservedAgentIds.size > 0) {
           await agentManager.detachAgentsForHandover(preservedAgentIds);
-          await agentStorage.flush().catch(() => undefined);
+          await agentStorage.flush();
           await agentProcesses.detachForHandover(preservedAgentIds);
         }
       }
-      await agentStorage.flush().catch(() => undefined);
+      await agentStorage.flush();
       try {
         database.flush();
       } catch (err) {
-        logger.debug({ err }, "WAL flush skipped during warm handover quiesce");
+        logger.debug({ err }, "WAL checkpoint skipped during warm handover quiesce");
       }
       await terminalManager.detach().catch((err) => {
         logger.warn({ err }, "Terminal detach failed during warm handover quiesce");
       });
-      await ownerListener?.close().catch(() => undefined);
+      await ownerListener?.close();
       ownerListener = null;
+      if (requestedEpoch !== undefined) {
+        quiescedHandoverEpoch = requestedEpoch;
+      }
+      if (requestedCandidate !== undefined) {
+        quiescedCandidateId = requestedCandidate;
+      }
+      if (requestedPredCas !== undefined) {
+        quiescedPredecessorCas = requestedPredCas;
+      }
       warmQuiesced = true;
-      return { quiesced: true, pid: process.pid };
-    })();
+      return {
+        quiesced: true,
+        pid: process.pid,
+        ...(quiescedHandoverEpoch !== null ? { handoverEpoch: quiescedHandoverEpoch } : {}),
+        ...(quiescedCandidateId !== null ? { candidateId: quiescedCandidateId } : {}),
+        ...(quiescedPredecessorCas !== null
+          ? { predecessorCasVersion: quiescedPredecessorCas }
+          : {}),
+      };
+    })().catch((err) => {
+      warmQuiescePromise = null;
+      throw err;
+    });
     return await warmQuiescePromise;
   };
 
@@ -3370,9 +3760,10 @@ async function assemblePaseoDaemon({
       await daemonConfigStore.stopWatching();
       // First, so nothing below starts another resume or releases messages waiting for one.
       restartRecovery.close();
-      const keepTerminals = options?.keepTerminals === true || warmQuiesced;
+      const keepTerminals = options?.keepTerminals === true || warmQuiesced || !warmActivated;
       const keepAgents =
-        (options?.keepAgents === true || warmQuiesced) && process.platform !== "win32";
+        (options?.keepAgents === true || warmQuiesced || !warmActivated) &&
+        process.platform !== "win32";
       let terminalShutdownError: unknown = null;
       agentMcpTokens.clear();
       // Stop tracking plugin provider registrations before anything tears plugins
@@ -3409,9 +3800,11 @@ async function assemblePaseoDaemon({
         logger.warn({ err: error }, "Agent message dispatches did not finish before shutdown"),
       );
       agentManager.prepareForShutdown();
-      await restartRecovery.captureRunningAgents();
+      if (warmActivated) {
+        await restartRecovery.captureRunningAgents();
+      }
       let preservedServerPids: Set<number> | undefined;
-      if (keepAgents) {
+      if (warmActivated && keepAgents) {
         const preservedAgentIds = agentProcesses.handoverEligibleAgentIds();
         if (preservedAgentIds.size > 0) {
           preservedServerPids = agentProcesses.preservedServerPids(preservedAgentIds);
@@ -3442,7 +3835,9 @@ async function assemblePaseoDaemon({
         shutdownFlushTimedOut = true;
         logger.warn({ err: error }, "Agent shutdown tasks did not finish before provider shutdown");
       });
-      await agentStorage.flush().catch(() => undefined);
+      if (warmActivated) {
+        await agentStorage.flush().catch(() => undefined);
+      }
       await agentProviderRuntime.shutdown(
         preservedServerPids && preservedServerPids.size > 0
           ? { keepServerPids: preservedServerPids }
@@ -3459,7 +3854,9 @@ async function assemblePaseoDaemon({
             "Agent shutdown tasks did not finish after provider shutdown",
           ),
         );
-        await agentStorage.flush().catch(() => undefined);
+        if (warmActivated) {
+          await agentStorage.flush().catch(() => undefined);
+        }
       }
       await withTimeout({
         promise: tunnelManager.closeAll(),

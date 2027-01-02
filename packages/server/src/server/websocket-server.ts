@@ -1938,8 +1938,11 @@ export class VoiceAssistantWebSocketServer {
   }
 
   /**
-   * Notifies all connected clients of an imminent warm handover so they reconnect immediately
-   * without error banners or backoff, stops accepting new connections, and closes sockets cleanly.
+   * Notifies connected WebSocket clients of an imminent warm handover (`daemon_handover`),
+   * stops accepting new connections, and closes established WS/TP3 sessions with close code
+   * `1012` (Service Restart) so clients reconnect immediately to the replacement daemon.
+   * Note: listening socket handoff avoids EADDRINUSE/ECONNREFUSED for new connections, while
+   * established WS/TP3 streams intentionally close and reconnect cleanly.
    */
   public async broadcastHandoverAndPrepareShutdown(options?: {
     retryAfterMs?: number;

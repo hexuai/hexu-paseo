@@ -22,7 +22,11 @@ import {
   writePrivateFileAtomicSync,
 } from "./private-files.js";
 import { AgentProfileSchema, AgentSkillSelectionSchema } from "@getpaseo/protocol/agent-profile";
-import { DirectoryPluginSourceSchema, PluginIdSchema } from "@getpaseo/protocol/plugin-config";
+import {
+  DirectoryPluginSourceSchema,
+  LoopbackHttpGrantSchema,
+  PluginIdSchema,
+} from "@getpaseo/protocol/plugin-config";
 import { TerminalProfileSchema } from "@getpaseo/protocol/terminal-profile";
 import { parseRelayEndpointInput } from "@getpaseo/protocol/relay-endpoints";
 import { DaemonPermissionSchema } from "@getpaseo/protocol/daemon-permissions";
@@ -37,8 +41,15 @@ const RelayEndpointSchema = z.string().superRefine((value, context) => {
 // config.json rejects unknown keys so a typo fails at load. The shapes it shares with the
 // protocol are wire schemas there, which ignore unknown keys, so tighten them here.
 const ConfigServicePortAllocationSchema = PaseoServicePortAllocationSchema.strict();
+const ConfigPluginCapabilitiesGrantSchema = z
+  .object({
+    loopbackHttp: z.union([z.boolean(), LoopbackHttpGrantSchema.strict()]).optional(),
+  })
+  .strict();
 const ConfigPluginSourceSchema = z.discriminatedUnion("source", [
-  DirectoryPluginSourceSchema.strict(),
+  DirectoryPluginSourceSchema.extend({
+    capabilities: ConfigPluginCapabilitiesGrantSchema.optional(),
+  }).strict(),
 ]);
 const ConfigAgentSkillSelectionSchema = z.discriminatedUnion("mode", [
   AgentSkillSelectionSchema.options[0].strict(),
