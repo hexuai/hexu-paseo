@@ -750,6 +750,24 @@ function bufferFromWsData(data: Buffer | ArrayBuffer | Buffer[] | string): Buffe
   return Buffer.from(data);
 }
 
+const PEER_DISCONNECT_CODES = new Set([
+  "EPIPE",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "ENOTCONN",
+  "ESHUTDOWN",
+  "ERR_STREAM_DESTROYED",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "ERR_STREAM_WRITE_AFTER_END",
+  "ERR_SOCKET_CLOSED",
+]);
+
+function isPeerDisconnectError(error: unknown): error is Error {
+  if (!(error instanceof Error)) return false;
+  const { code } = error as NodeJS.ErrnoException;
+  return code !== undefined && PEER_DISCONNECT_CODES.has(code);
+}
+
 export interface WebSocketLike {
   maxFrameBytes?: number;
   supportsConcurrentWrites?: boolean;
@@ -2398,7 +2416,7 @@ export class VoiceAssistantWebSocketServer {
     const tp3 = this.turbopaseoCoalescers.get(ws);
     if (tp3) {
       if (!tp3.coalescer.hasPending()) return;
-      if (ws.readyState !== WebSocket.OPEN) {
+      if (this.sourceIsClosing(ws) || ws.readyState !== WebSocket.OPEN) {
         if (tp3.timer) {
           clearTimeout(tp3.timer);
           tp3.timer = null;
@@ -2738,18 +2756,39 @@ export class VoiceAssistantWebSocketServer {
     }
   >();
 
+  private handlePeerDisconnect(ws: WebSocketLike, error: unknown): boolean {
+    if (!isPeerDisconnectError(error)) return false;
+    if (this.releasingSockets.has(ws)) return true;
+    const log =
+      this.sessions.get(ws)?.connectionLogger ??
+      this.pendingConnections.get(ws)?.connectionLogger ??
+      this.logger;
+    const teardown = this.releaseSocket(ws, { error });
+    log.debug({ err: error }, "Client disconnected");
+    try {
+      if (ws.terminate) ws.terminate();
+      else ws.close();
+    } catch (err) {
+      if (!isPeerDisconnectError(err)) log.error({ err }, "Socket termination failed");
+    }
+    void teardown.catch((err) => log.error({ err }, "Socket teardown failed"));
+    return true;
+  }
+
   private frameSocket(ws: WebSocketLike): FrameTransport {
     let transport = this.frameSockets.get(ws);
     if (!transport) {
       transport = new FrameTransport({
         frameBytes: ws.maxFrameBytes ?? 32 * 1024 * 1024,
         supportsConcurrentWrites: ws.supportsConcurrentWrites,
-        onFailure: (err) =>
+        onFailure: (err) => {
+          if (this.handlePeerDisconnect(ws, err)) return;
           this.closePhysicalSocket({
             ws,
             logMessage: "Closing physical WebSocket after outbound framing failure",
             logFields: { err },
-          }),
+          });
+        },
         onProtocolError: () => {
           ws.close(1002, "Invalid frame transport");
         },
@@ -2762,11 +2801,19 @@ export class VoiceAssistantWebSocketServer {
             onHighWater: () => this.closeAtOutboundHighWater(ws),
           };
           if (waitForDrain)
-            return sendBoundedPhysicalFrameAndWait(params).then((sent) => {
-              if (!sent) throw new Error("Source is closed");
-              return undefined;
+            return sendBoundedPhysicalFrameAndWait({
+              ...params,
+              onWriteError: (err) => this.handlePeerDisconnect(ws, err),
+            }).then((sent) => {
+              if (!sent) throw new SourceTransportClosedError();
             });
-          if (!sendBoundedPhysicalFrame(params)) throw new Error("Source is closed");
+          const sent = sendBoundedPhysicalFrame({
+            ...params,
+            onWriteError: (err) => {
+              if (!this.handlePeerDisconnect(ws, err)) this.logger.warn({ err }, "ws_send_failed");
+            },
+          });
+          if (!sent) throw new SourceTransportClosedError();
         },
         deliver: (frame) =>
           this.handleRawMessage(ws, typeof frame === "string" ? frame : Buffer.from(frame)),
@@ -2818,6 +2865,7 @@ export class VoiceAssistantWebSocketServer {
     try {
       await transport.send(frame, { waitForDrain, byteLength: bytes });
     } catch (error) {
+      if (this.handlePeerDisconnect(ws, error)) throw new SourceTransportClosedError();
       this.checkSourceOpen(ws);
       throw error;
     }
@@ -5535,12 +5583,11 @@ export class VoiceAssistantWebSocketServer {
       if (this.handedOffTunnelSockets.has(ws)) return;
       const error = args[0];
       const err = error instanceof Error ? error : new Error(String(error));
+      if (this.handlePeerDisconnect(ws, err)) return;
       const active = this.sessions.get(ws);
       const pending = this.pendingConnections.get(ws);
       const log = active?.connectionLogger ?? pending?.connectionLogger ?? this.logger;
-      if (!this.sourceIsClosing(ws) || (err as NodeJS.ErrnoException).code !== "EPIPE") {
-        log.error({ err }, "Client error");
-      }
+      log.error({ err }, "Client error");
       await this.releaseSocket(ws, { error: err });
     });
   }
