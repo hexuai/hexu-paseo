@@ -493,6 +493,8 @@ export const INBOUND_SCOPE_CHECKERS: {
   abort_request: "unrestricted",
   "agent.config.apply.request": loc,
   "agent.detach.request": loc,
+  // The workspace it creates would be outside the scope.
+  "agent.workspace.move.request": "deny_scoped",
   "agent.fork_context.request": loc,
   "agent.provider_subagents.list.request": loc,
   "agent.provider_subagents.archive.request": loc,
@@ -953,6 +955,7 @@ const OUTBOUND_FILTERS: {
   "agent.create.response": "unrestricted",
   "agent.create.update": (msg, ctx) => (allowsCreationSnapshot(msg.payload, ctx) ? msg : null),
   "agent.detach.response": "unrestricted",
+  "agent.workspace.move.response": "unrestricted",
   "agent.fork_context.response": "unrestricted",
   "agent.metadata.update.response": "unrestricted",
   "agent.provider.switch.response": "unrestricted",

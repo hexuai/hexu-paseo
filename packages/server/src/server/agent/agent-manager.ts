@@ -1247,6 +1247,7 @@ interface WriteLabelsResult {
 
 interface AgentMetadataPatch {
   title?: string;
+  workspaceId?: string;
   labels?: AgentLabelPatch;
 }
 
@@ -5929,6 +5930,7 @@ export class AgentManager {
     const nextRecord = {
       ...record,
       ...(patch.title ? { title: patch.title } : {}),
+      ...(patch.workspaceId ? { workspaceId: patch.workspaceId } : {}),
       ...(patch.labels ? { labels: applyRecordPatch(record.labels, patch.labels) } : {}),
       updatedAt: this.nextStoredUpdatedAt(record),
     };
@@ -5998,6 +6000,103 @@ export class AgentManager {
       await this.onAgentDetached(agentId);
     } catch (error) {
       this.logger.warn({ err: error, agentId }, "onAgentDetached callback failed");
+    }
+  }
+
+  /**
+   * Moves a root agent, and the subagents that share its workspace, into the workspace `create`
+   * returns. Only the ownership stamp changes: the runtime, its turn, its queue and its permission
+   * requests are never touched. If this rejects, every agent is back in its old workspace.
+   */
+  async moveAgentToNewWorkspace<T extends { workspaceId: string }>(
+    agentId: string,
+    workspace: {
+      create: (agent: StoredAgentRecord) => Promise<T>;
+      remove: (created: T) => Promise<void>;
+    },
+  ): Promise<T> {
+    return this.runLifecycleMutation(agentId, async () => {
+      const registry = this.requireRegistry();
+      const record = await registry.get(agentId);
+      if (!record) throw new Error(`Agent not found: ${agentId}`);
+      const from = record.workspaceId;
+      if (!from) throw new Error("The agent has no workspace to move out of");
+      if (record.archivedAt) throw new Error("An archived agent cannot be moved");
+      if (getParentAgentIdFromLabels(record.labels)) {
+        throw new Error("A subagent stays in the workspace of its parent. Detach it first");
+      }
+      if (record.background || record.owner) {
+        throw new Error("This agent belongs to background work and cannot be moved");
+      }
+      const family = await this.listFamilyInWorkspace(agentId, from);
+      const othersStay = (await registry.listActive()).some(
+        (other) => other.workspaceId === from && !other.background && !family.includes(other.id),
+      );
+      if (!othersStay) throw new Error("The agent is already alone in its workspace");
+
+      const created = await workspace.create(record);
+      const setWorkspace = (id: string, workspaceId: string) =>
+        id === agentId
+          ? this.setAgentWorkspace(id, workspaceId)
+          : this.runLifecycleMutation(id, () => this.setAgentWorkspace(id, workspaceId));
+      const moved = [agentId];
+      try {
+        // The parent goes first: a subagent it creates from here on starts in the new workspace.
+        await setWorkspace(agentId, created.workspaceId);
+        for (const childId of await this.listFamilyInWorkspace(agentId, from)) {
+          if (childId === agentId) continue;
+          moved.push(childId);
+          await setWorkspace(childId, created.workspaceId);
+        }
+        return created;
+      } catch (error) {
+        try {
+          for (const id of moved) await setWorkspace(id, from);
+          await workspace.remove(created);
+        } catch (rollbackError) {
+          // The new workspace stays: an agent may still be in it.
+          this.logger.error(
+            { err: rollbackError, agentId, from, to: created.workspaceId },
+            "Failed to undo a failed workspace move",
+          );
+        }
+        throw error;
+      }
+    });
+  }
+
+  /** `rootId`, then its subagents at any depth, as far as they are in `workspaceId`. */
+  private async listFamilyInWorkspace(rootId: string, workspaceId: string): Promise<string[]> {
+    // Internal agents are never stored, so the live ones are read as well.
+    const agents = [...(await this.requireRegistry().listActive()), ...this.agents.values()].filter(
+      (agent) => agent.workspaceId === workspaceId,
+    );
+    const family = new Set([rootId]);
+    for (const parentId of family) {
+      for (const agent of agents) {
+        if (getParentAgentIdFromLabels(agent.labels) === parentId) family.add(agent.id);
+      }
+    }
+    return [...family];
+  }
+
+  private async setAgentWorkspace(agentId: string, workspaceId: string): Promise<void> {
+    const agent = this.agents.get(agentId);
+    if (!agent) {
+      // An internal helper that ended in the meantime left no record.
+      if (!(await this.requireRegistry().get(agentId))) return;
+      const record = await this.writeStoredMetadata(agentId, { workspaceId });
+      if (!record.internal) this.dispatchStoredAgentUpdated(record);
+      return;
+    }
+    const previous = agent.workspaceId;
+    agent.workspaceId = workspaceId;
+    this.touchUpdatedAt(agent);
+    try {
+      await this.persistAndEmitState(agent);
+    } catch (error) {
+      agent.workspaceId = previous;
+      throw error;
     }
   }
 
