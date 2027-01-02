@@ -44,6 +44,8 @@ const PluginEventsManifestSchema = z.strictObject({
   subscribes: z.array(PluginEventSubscriptionManifestSchema).max(16).optional(),
   permissions: z.array(DaemonPermissionSchema).max(16).optional(),
 });
+export const PluginManifestPermissionSchema = z.enum(["network", "loopback_http"]);
+export type PluginManifestPermission = z.infer<typeof PluginManifestPermissionSchema>;
 const PluginManifestSchema = z
   .object({
     id: PluginIdSchema,
@@ -55,6 +57,7 @@ const PluginManifestSchema = z
     ).optional(),
     media: z.array(z.union([PluginAssetPathSchema, z.url({ protocol: /^https$/ })])).optional(),
     requirements: PluginRequirementsSchema.strip().optional(),
+    permissions: z.array(PluginManifestPermissionSchema).max(16).optional(),
     build: z.array(PluginBuildCommandSchema).min(1).optional(),
     wasm: WasmManifest.optional(),
     events: PluginEventsManifestSchema.optional(),
@@ -93,6 +96,16 @@ const PluginManifestSchema = z
       }
     }
   });
+
+export function hasLoopbackHttpManifestPermission(
+  manifest: Pick<PluginManifest, "permissions">,
+): boolean {
+  return Boolean(
+    manifest.permissions?.some(
+      (permission) => permission === "loopback_http" || permission === "network",
+    ),
+  );
+}
 
 const KNOWN_REQUIREMENT_KEYS = new Set(Object.keys(PluginRequirementsSchema.shape));
 

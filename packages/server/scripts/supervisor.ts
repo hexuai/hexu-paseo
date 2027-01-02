@@ -275,6 +275,7 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
   let pendingKeepTerminals = false;
   let pendingKeepAgents = false;
   let handoverQuiesced = false;
+  let inStandby = workerEnv.HEXU_WARM_STANDBY === "1";
   let exiting = false;
   let lifecycleFailed = false;
   let publication = Promise.resolve();
@@ -476,6 +477,7 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
       }
 
       if (lifecycleMessage.type === "paseo:standby") {
+        inStandby = true;
         writeLifecycleLog("Worker warmed in standby", { listen: lifecycleMessage.listen });
         return;
       }
@@ -493,6 +495,7 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
 
       if (lifecycleMessage.type === "paseo:ready") {
         reachedReady = true;
+        inStandby = false;
         writeLifecycleLog("Worker ready", { listen: lifecycleMessage.listen });
         publication = publication
           .then(() =>
@@ -694,8 +697,8 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
     }
     shuttingDown = true;
     restarting = false;
-    pendingKeepTerminals = shutdownOptions.keepTerminals === true || handoverQuiesced;
-    pendingKeepAgents = shutdownOptions.keepAgents === true || handoverQuiesced;
+    pendingKeepTerminals = shutdownOptions.keepTerminals === true || handoverQuiesced || inStandby;
+    pendingKeepAgents = shutdownOptions.keepAgents === true || handoverQuiesced || inStandby;
     writeLifecycleLog("Supervisor shutdown requested", {
       reason,
       keepTerminals: pendingKeepTerminals,
