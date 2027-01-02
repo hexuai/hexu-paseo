@@ -439,6 +439,7 @@ interface WebSocketServerConfig {
   eventBridge?: DaemonEventBridge;
   /** Holds the creation and message receipts. Close it only after `closeReceiptStores`. */
   database: DaemonDatabase;
+  restartRecovery?: SessionOptions["restartRecovery"];
 }
 
 interface InflightRequestTracker {
@@ -1162,6 +1163,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly pluginRuntime: WebSocketServerPluginRuntime | undefined;
   private readonly tunnelManager: TunnelManager | null;
   private readonly orchestrationSkills: SessionOptions["orchestrationSkills"];
+  private readonly restartRecovery: SessionOptions["restartRecovery"];
 
   private async validateCompletedCreation(snapshot: CreationSnapshot): Promise<void> {
     if (snapshot.workspace && snapshot.kind === "workspace") {
@@ -1240,6 +1242,7 @@ export class VoiceAssistantWebSocketServer {
     this.workspaceSandbox = wsConfig.workspaceSandbox;
     this.eventBus = wsConfig.eventBus;
     this.eventBridge = wsConfig.eventBridge;
+    this.restartRecovery = wsConfig.restartRecovery;
     this.workspaceSetupRuntime = workspaceSetupRuntime;
     this.workspaceArchiveOperations = resolveWorkspaceArchiveOperations(workspaceArchiveOperations);
     this.advertiseDaemonStatusRpc = wsConfig.daemonStatusRpc !== false;
@@ -1777,6 +1780,18 @@ export class VoiceAssistantWebSocketServer {
   public publishClipboardSync(message: ClipboardSyncUpdateMessage, excludeSource?: object): void {
     for (const session of this.listSessions()) {
       session.publishExcludingSource(message, excludeSource);
+    }
+  }
+
+  public publishInterruptedSessionsChanged(
+    batch: import("@getpaseo/protocol/messages").InterruptedSessionsBatch,
+  ): void {
+    const message: SessionOutboundMessage = {
+      type: "agents.interrupted.changed",
+      payload: batch,
+    };
+    for (const session of this.listSessions()) {
+      session.emitServerMessage(message);
     }
   }
 
@@ -3541,6 +3556,7 @@ export class VoiceAssistantWebSocketServer {
       workspaceFileObserver: this.workspaceFileObserver,
       projectConfigStore: this.projectConfigStore,
       workspaceSandbox: this.workspaceSandbox,
+      restartRecovery: this.restartRecovery,
       creationService: this.creationService,
       projectRegistry: this.projectRegistry,
       projectIconStore: this.projectIconStore,
@@ -4792,6 +4808,7 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(idleRuntimeCleanupSetting): added in v0.13.0, remove gate after 2027-04-26.
         idleRuntimeCleanupSetting: true,
         resumeOnStartupSetting: true,
+        interruptedSessions: true,
         // COMPAT(metadataGenerationInstructions): added in v0.18.0, remove gate after 2027-06-01.
         metadataGenerationInstructions: true,
         // COMPAT(terminalRestoreModes): added in v0.1.81, remove gate after 2026-11-23.

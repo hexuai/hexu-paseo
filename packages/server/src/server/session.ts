@@ -172,6 +172,7 @@ import {
   type WorkspaceScriptsService,
 } from "./session/workspace-scripts/workspace-scripts-service.js";
 import { toWireDaemonConfig, type DaemonConfigStore } from "./daemon-config-store.js";
+import type { RestartRecoveryController } from "./agent/restart-recovery/index.js";
 import { releaseWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
 import { getErrorMessage, getErrorMessageOr } from "@getpaseo/protocol/error-utils";
 import { workspaceStatusForClient } from "./workspace-waiting-status-compat.js";
@@ -955,6 +956,7 @@ export interface SessionOptions {
   }) => Promise<DaemonPasswordChangeOutcome>;
   compactDatabase?: DaemonSessionOptions["compactDatabase"];
   trafficInspection?: SessionTrafficInspection;
+  restartRecovery?: RestartRecoveryController;
 }
 
 export interface SessionTrafficInspection {
@@ -1235,6 +1237,7 @@ export class Session {
   private readonly workspaceRecovery: WorkspaceRecoveryService;
   private workspaceBaseBranch: WorkspaceBaseBranchService | undefined;
   private readonly daemonConfigStore: DaemonConfigStore;
+  private readonly restartRecovery: RestartRecoveryController | undefined;
   private readonly pushNotifications: PushRegistrar;
   private readonly pluginRuntime: SessionOptions["pluginRuntime"];
   // What worktree setup and teardown commands run through: the plugins' hooks, or none.
@@ -1460,6 +1463,7 @@ export class Session {
       canAccessDaemonState,
     });
     this.pluginRuntime = pluginRuntime;
+    this.restartRecovery = options.restartRecovery;
     this.orchestrationSkills = orchestrationSkills;
     this.trafficInspection = options.trafficInspection ?? null;
     this.sessionLogger = logger.child({
@@ -4081,7 +4085,7 @@ export class Session {
       this.dispatchAgentObservationMessage(msg, source) ??
       this.dispatchHubExecutionMessage(msg) ??
       this.dispatchCreationMessage(msg, source) ??
-      this.dispatchAgentDiscoveryMessage(msg) ??
+      this.dispatchAgentDiscoveryMessage(msg, source) ??
       this.dispatchAgentLifecycleMessage(msg) ??
       this.dispatchConfigMessage(msg, source) ??
       this.dispatchCheckoutMessage(msg) ??
@@ -4732,7 +4736,10 @@ export class Session {
     }
   }
 
-  private dispatchAgentDiscoveryMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+  private dispatchAgentDiscoveryMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> | undefined {
     switch (msg.type) {
       case "fetch_agents_request":
         return this.handleFetchAgents(msg);
@@ -4742,6 +4749,10 @@ export class Session {
         return this.handleFetchRecentProviderSessions(msg);
       case "fetch_agent_request":
         return this.handleFetchAgent(msg.agentId, msg.requestId);
+      case "agents.listInterrupted":
+        return this.handleAgentsListInterrupted(msg, source);
+      case "agents.resolveInterrupted":
+        return this.handleAgentsResolveInterrupted(msg, source);
       default:
         return undefined;
     }
@@ -10869,6 +10880,57 @@ export class Session {
     }
   }
 
+  private async handleAgentsListInterrupted(
+    msg: Extract<SessionInboundMessage, { type: "agents.listInterrupted" }>,
+    source?: object,
+  ): Promise<void> {
+    const batch = this.restartRecovery
+      ? await this.restartRecovery.listInterrupted()
+      : { batchId: null, interruptedAt: null, sessions: [] };
+    this.emitForSource(
+      {
+        type: "agents.listInterrupted.response",
+        payload: {
+          requestId: msg.requestId,
+          ...batch,
+        },
+      },
+      source,
+    );
+  }
+
+  private async handleAgentsResolveInterrupted(
+    msg: Extract<SessionInboundMessage, { type: "agents.resolveInterrupted" }>,
+    source?: object,
+  ): Promise<void> {
+    const result = this.restartRecovery
+      ? await this.restartRecovery.resolveInterrupted({
+          batchId: msg.batchId,
+          restoreIds: msg.restoreIds,
+          dismissIds: msg.dismissIds,
+          dismissAll: msg.dismissAll,
+          prompt: msg.prompt,
+        })
+      : {
+          batchId: null,
+          interruptedAt: null,
+          restoredIds: [],
+          dismissedIds: [],
+          failed: [],
+          sessions: [],
+        };
+    this.emitForSource(
+      {
+        type: "agents.resolveInterrupted.response",
+        payload: {
+          requestId: msg.requestId,
+          ...result,
+        },
+      },
+      source,
+    );
+  }
+
   private async handleProviderSubagentListRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.provider_subagents.list.request" }>,
   ): Promise<void> {
@@ -12526,12 +12588,18 @@ export class Session {
     const supportsProjectless = source
       ? this.supportsForSource(CLIENT_CAPS.projectlessWorkspaces, source)
       : this.supports(CLIENT_CAPS.projectlessWorkspaces);
-    return workspaceProjectlessForClient(
-      workspaceStatusForClient(
-        this.workspaceSetupMessageForClient(message, source),
-        supportsWaiting,
+    const supportsResumeModes = source
+      ? this.supportsForSource(CLIENT_CAPS.resumeOnStartupModes, source)
+      : this.supports(CLIENT_CAPS.resumeOnStartupModes);
+    return daemonConfigResumeModeForClient(
+      workspaceProjectlessForClient(
+        workspaceStatusForClient(
+          this.workspaceSetupMessageForClient(message, source),
+          supportsWaiting,
+        ),
+        supportsProjectless,
       ),
-      supportsProjectless,
+      supportsResumeModes,
     );
   }
 
@@ -12765,6 +12833,7 @@ function sessionEventCategory(message: SessionOutboundMessage): SessionEventSubs
     case "hub.execution.agent.update":
     case "hub.execution.agent.stream":
     case "clipboard.sync.update":
+    case "agents.interrupted.changed":
       return message.type;
     case "status":
       return statusEventCategory(message.payload.status);
@@ -12791,12 +12860,52 @@ function legacyWantsEvent(
     // Old apps parse outbound messages strictly and do not know this type.
     case "agent.background_work.update":
     case "plugin.notification":
+    case "agents.interrupted.changed":
     // Older apps poll usage instead; this event only reaches sources that ask for it.
     case "status.usage_report_changed":
       return false;
     default:
       return true;
   }
+}
+
+// COMPAT(resumeOnStartupModes): clients without resume_on_startup_modes validate
+// MutableDaemonConfig.resumeOnStartup as a boolean.
+function daemonConfigResumeModeForClient(
+  message: SessionOutboundMessage,
+  supportsResumeModes: boolean,
+): SessionOutboundMessage {
+  if (supportsResumeModes) return message;
+  const downgrade = (config: import("@getpaseo/protocol/messages").MutableDaemonConfig) => {
+    if (typeof config.resumeOnStartup !== "string") return config;
+    return { ...config, resumeOnStartup: config.resumeOnStartup === "auto" };
+  };
+  if (message.type === "get_daemon_config_response") {
+    const config = downgrade(message.payload.config);
+    return config === message.payload.config
+      ? message
+      : { ...message, payload: { ...message.payload, config } };
+  }
+  if (message.type === "set_daemon_config_response" && message.payload.config) {
+    const config = downgrade(message.payload.config);
+    return config === message.payload.config
+      ? message
+      : { ...message, payload: { ...message.payload, config } };
+  }
+  if (
+    message.type === "status" &&
+    message.payload.status === "daemon_config_changed" &&
+    typeof message.payload.config === "object" &&
+    message.payload.config !== null
+  ) {
+    const rawConfig = message.payload
+      .config as import("@getpaseo/protocol/messages").MutableDaemonConfig;
+    const config = downgrade(rawConfig);
+    return config === rawConfig
+      ? message
+      : { ...message, payload: { ...message.payload, config } };
+  }
+  return message;
 }
 
 function createHostSession(options: SessionOptions, session: Session): ConnectedHostSession | null {

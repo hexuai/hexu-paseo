@@ -1560,13 +1560,17 @@ describe("DaemonConfigStore", () => {
     expect(loadConfig(paseoHome, { env: {} }).idleRuntimeCleanup).toBe(true);
     await store.patch({ resumeOnStartup: false, resumePrompt: "Keep going.\n" });
     expect(loadPersistedConfig(paseoHome).agents).toMatchObject({
-      resumeOnStartup: false,
+      resumeOnStartup: "off",
       resumePrompt: "Keep going.\n",
     });
     expect(loadConfig(paseoHome, { env: {} })).toMatchObject({
-      resumeOnStartup: false,
+      resumeOnStartup: "off",
       resumePrompt: "Keep going.\n",
     });
+    await store.patch({ resumeOnStartup: true });
+    expect(loadConfig(paseoHome, { env: {} }).resumeOnStartup).toBe("auto");
+    await store.patch({ resumeOnStartup: "prompt" });
+    expect(loadConfig(paseoHome, { env: {} }).resumeOnStartup).toBe("prompt");
   });
 
   test("patch persists custom ACP provider overrides into config.json", async () => {

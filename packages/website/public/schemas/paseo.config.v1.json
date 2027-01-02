@@ -690,7 +690,19 @@
           "type": "boolean"
         },
         "resumeOnStartup": {
-          "type": "boolean"
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "off",
+                "prompt",
+                "auto"
+              ]
+            }
+          ]
         },
         "resumePrompt": {
           "type": "string"

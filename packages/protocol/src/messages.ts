@@ -418,6 +418,21 @@ export const MutableWorkspaceSandboxConfigPatchSchema = z
   })
   .passthrough();
 
+export const ResumeOnStartupModeSchema = z.enum(["off", "prompt", "auto"]);
+export type ResumeOnStartupMode = z.infer<typeof ResumeOnStartupModeSchema>;
+export const ResumeOnStartupValueSchema = z.union([z.boolean(), ResumeOnStartupModeSchema]);
+export type ResumeOnStartupValue = z.infer<typeof ResumeOnStartupValueSchema>;
+
+export function normalizeResumeOnStartup(
+  value: ResumeOnStartupValue | undefined,
+  defaultMode: ResumeOnStartupMode = "prompt",
+): ResumeOnStartupMode {
+  if (value === true || value === "auto") return "auto";
+  if (value === false || value === "off") return "off";
+  if (value === "prompt") return "prompt";
+  return defaultMode;
+}
+
 export const MutableDaemonConfigSchema = z
   .object({
     // COMPAT(relayConfig): added in v0.2.6, remove after 2027-01-31 when old daemons are unsupported.
@@ -463,7 +478,8 @@ export const MutableDaemonConfigSchema = z
     // Persisted host-wide value, applied live by the daemon.
     idleRuntimeCleanup: z.boolean().optional(),
     // COMPAT(restartRecovery): added in v0.14.0, keep optional for older hosts.
-    resumeOnStartup: z.boolean().optional(),
+    // Extended to "off" | "prompt" | "auto" while accepting legacy booleans.
+    resumeOnStartup: ResumeOnStartupValueSchema.optional(),
     resumePrompt: z.string().optional(),
     appendSystemPrompt: z.string().default(""),
     // COMPAT(defaultSystemPrompt): added in v0.23.0, optional while older daemons omit it.
@@ -508,7 +524,7 @@ export const MutableDaemonConfigPatchSchema = z
     autoArchiveAfterMerge: z.boolean().optional(),
     enableTerminalAgentHooks: z.boolean().optional(),
     idleRuntimeCleanup: z.boolean().optional(),
-    resumeOnStartup: z.boolean().optional(),
+    resumeOnStartup: ResumeOnStartupValueSchema.optional(),
     resumePrompt: z.string().optional(),
     appendSystemPrompt: z.string().optional(),
     defaultSystemPrompt: z.boolean().optional(),
@@ -2806,6 +2822,82 @@ export const AgentBackgroundWorkStopRequestMessageSchema = z.object({
   requestId: z.string(),
 });
 
+export const InterruptedSessionStatusSchema = z.enum(["interrupted", "restoring", "failed"]);
+export type InterruptedSessionStatus = z.infer<typeof InterruptedSessionStatusSchema>;
+
+export const InterruptedSessionSummarySchema = z.object({
+  id: z.string(),
+  agentId: z.string(),
+  title: z.string().nullable(),
+  workspaceId: z.string().nullable(),
+  provider: z.string(),
+  interruptedAt: z.string(),
+  lastTurnSummary: z.string().nullable(),
+  hadActiveGoal: z.boolean(),
+  status: InterruptedSessionStatusSchema,
+});
+export type InterruptedSessionSummary = z.infer<typeof InterruptedSessionSummarySchema>;
+
+export const InterruptedSessionsBatchSchema = z.object({
+  batchId: z.string().nullable(),
+  interruptedAt: z.string().nullable(),
+  sessions: z.array(InterruptedSessionSummarySchema).max(100),
+});
+export type InterruptedSessionsBatch = z.infer<typeof InterruptedSessionsBatchSchema>;
+
+export const AgentsListInterruptedRequestSchema = z.object({
+  type: z.literal("agents.listInterrupted"),
+  requestId: z.string(),
+});
+
+export const AgentsListInterruptedResponseSchema = z.object({
+  type: z.literal("agents.listInterrupted.response"),
+  payload: z.object({
+    requestId: z.string(),
+    batchId: z.string().nullable(),
+    interruptedAt: z.string().nullable(),
+    sessions: z.array(InterruptedSessionSummarySchema).max(100),
+  }),
+});
+
+export const AgentsResolveInterruptedRequestSchema = z.object({
+  type: z.literal("agents.resolveInterrupted"),
+  requestId: z.string(),
+  batchId: z.string().nullable().optional(),
+  restoreIds: z.array(z.string().min(1)).max(100).optional(),
+  dismissIds: z.array(z.string().min(1)).max(100).optional(),
+  dismissAll: z.boolean().optional(),
+  prompt: z.string().max(4000).optional(),
+});
+
+export const AgentsResolveInterruptedFailureSchema = z.object({
+  agentId: z.string(),
+  error: z.string(),
+});
+export type AgentsResolveInterruptedFailure = z.infer<
+  typeof AgentsResolveInterruptedFailureSchema
+>;
+
+export const AgentsResolveInterruptedResponseSchema = z.object({
+  type: z.literal("agents.resolveInterrupted.response"),
+  payload: z.object({
+    requestId: z.string(),
+    batchId: z.string().nullable(),
+    interruptedAt: z.string().nullable(),
+    restoredIds: z.array(z.string()),
+    dismissedIds: z.array(z.string()),
+    failed: z.array(AgentsResolveInterruptedFailureSchema),
+    sessions: z.array(InterruptedSessionSummarySchema).max(100),
+  }),
+});
+
+export const AgentsInterruptedChangedSchema = z.object({
+  type: z.literal("agents.interrupted.changed"),
+  payload: InterruptedSessionsBatchSchema.extend({
+    subscriptionId: z.string().optional(),
+  }),
+});
+
 export const QueuedMessageSenderSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("user") }),
   z.object({
@@ -4524,6 +4616,8 @@ export const SessionEventSubscriptionSchema = z.enum([
   "hub.execution.agent.stream",
   // COMPAT(clipboardSync): subscribe only when server_info.features.clipboardSync and user opted in.
   "clipboard.sync.update",
+  // COMPAT(interruptedSessions): subscribe only when server_info.features.interruptedSessions.
+  "agents.interrupted.changed",
 ]);
 export type SessionEventSubscription = z.infer<typeof SessionEventSubscriptionSchema>;
 export const SessionEventsSetSubscriptionRequestSchema = z.object({
@@ -4760,6 +4854,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   PluginCatalogGetRequestSchema,
   PluginListRequestSchema,
   PluginStorageRequestSchema,
+  AgentsListInterruptedRequestSchema,
+  AgentsResolveInterruptedRequestSchema,
   PluginLogsGetRequestSchema,
   PluginDirectoryInstallRequestSchema,
   PluginDirectoryInspectRequestSchema,
@@ -5301,6 +5397,7 @@ export const ServerInfoStatusPayloadSchema = z
         idleRuntimeCleanupSetting: z.boolean().optional(),
         // COMPAT(restartRecovery): added in v0.14.0, remove gate after 2027-04-28.
         resumeOnStartupSetting: z.boolean().optional(),
+        interruptedSessions: z.boolean().optional(),
         // COMPAT(metadataGenerationInstructions): added in v0.18.0, remove gate after 2027-06-01.
         metadataGenerationInstructions: z.boolean().optional(),
         // COMPAT(terminalRestoreModes): added in v0.1.81, remove gate after 2026-11-23.
@@ -9769,6 +9866,9 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   PluginCatalogGetResponseSchema,
   PluginListResponseSchema,
   PluginStorageResponseSchema,
+  AgentsListInterruptedResponseSchema,
+  AgentsResolveInterruptedResponseSchema,
+  AgentsInterruptedChangedSchema,
   PluginLogsGetResponseSchema,
   PluginDirectoryInstallResponseSchema,
   PluginDirectoryInspectResponseSchema,
@@ -10689,6 +10789,7 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.evolvableHelloRejection]: z.boolean().optional(),
       [CLIENT_CAPS.deviceAuth]: z.boolean().optional(),
       [CLIENT_CAPS.keepsHostPassword]: z.boolean().optional(),
+      [CLIENT_CAPS.resumeOnStartupModes]: z.boolean().optional(),
       pushNotifications: z.boolean().optional(),
       [CLIENT_CAPS.explicitEventSubscriptions]: z.boolean().optional(),
       [CLIENT_CAPS.allProviders]: z.boolean().optional(),

@@ -4,7 +4,11 @@ import { createConnection } from "node:net";
 import { DaemonEventBus, createDaemonEventBridge } from "./events/index.js";
 import { cleanupPendingWorktreeCreations } from "../utils/worktree.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
-import { createRestartRecovery, createResumeDispatch } from "./agent/restart-recovery/index.js";
+import {
+  DEFAULT_RESOLVE_INTERRUPTED_PROMPT,
+  createRestartRecovery,
+  createResumeDispatch,
+} from "./agent/restart-recovery/index.js";
 import { unarchiveAgentState } from "./agent/agent-prompt.js";
 import { createChangeRequestWatches } from "./agent/change-request-watches/index.js";
 import { createIdleRuntimeCleanup } from "./agent/idle-runtime-cleanup/index.js";
@@ -26,6 +30,7 @@ import {
   createWorkspaceRuntimeStore,
 } from "./workspace-runtime-store/index.js";
 import type { PluginRegistries } from "@getpaseo/protocol/plugin-registry";
+import { normalizeResumeOnStartup } from "@getpaseo/protocol/messages";
 import {
   authenticateAndResolve,
   runAccessAdmission,
@@ -37,7 +42,7 @@ import type { DaemonCaller } from "./authorization/index.js";
 import express from "express";
 import { createServer as createHTTPServer, type IncomingMessage, type ServerResponse } from "http";
 import { constants } from "fs";
-import { mkdir, open, rm, stat } from "fs/promises";
+import { mkdir, open, readFile, rm, stat } from "fs/promises";
 import {
   getCachedHostMachineKind,
   primeHostMachineKind,
@@ -489,7 +494,7 @@ export interface PaseoDaemonConfig {
   downloadTokenTtlMs?: number;
   agentProviderSettings?: AgentProviderRuntimeSettingsMap;
   idleRuntimeCleanup?: boolean;
-  resumeOnStartup?: boolean;
+  resumeOnStartup?: import("@getpaseo/protocol/messages").ResumeOnStartupValue;
   resumePrompt?: string;
   agentShell?: string | null;
   providerCatalogRefreshTimeoutMs?: number;
@@ -734,7 +739,7 @@ function createInitialMutableDaemonConfig(
     autoArchiveAfterMerge: config.autoArchiveAfterMerge ?? false,
     enableTerminalAgentHooks: config.enableTerminalAgentHooks ?? false,
     idleRuntimeCleanup: config.idleRuntimeCleanup !== false,
-    resumeOnStartup: config.resumeOnStartup === true,
+    resumeOnStartup: normalizeResumeOnStartup(config.resumeOnStartup, "prompt"),
     resumePrompt: config.resumePrompt ?? "Resume working.",
     agentShell: normalizeAgentShell(config.agentShell),
     ...(shellMetadata
@@ -1903,6 +1908,7 @@ async function assemblePaseoDaemon({
   await agentStorage.initialize();
   const restartRecovery = createRestartRecovery({
     storage: agentStorage,
+    stateFile: path.join(config.paseoHome, "interrupted-sessions.json"),
     processes: {
       agentIds: () => agentProcesses.interruptedAgentIds(),
       takeOver: async (agentId) => {
@@ -1911,6 +1917,39 @@ async function assemblePaseoDaemon({
       },
       discard: (agentId) => agentProcesses.discard(agentId),
     },
+    summarizeSession: async (record) => {
+      if (!timeline) return null;
+      try {
+        const fetched = await timeline.fetch({ agentId: record.id }, { limit: 6 });
+        let lastTurnSummary: string | null = null;
+        let hadActiveGoal = false;
+        for (let i = fetched.rows.length - 1; i >= 0; i -= 1) {
+          const item = fetched.rows[i]?.item;
+          if (!item) continue;
+          if (!lastTurnSummary) {
+            if (item.type === "user_message" || item.type === "assistant_message") {
+              if (typeof item.text === "string" && item.text.trim().length > 0) {
+                lastTurnSummary = item.text;
+              }
+            } else if (item.type === "tool_call" && typeof item.name === "string") {
+              lastTurnSummary = `Tool: ${item.name}`;
+            }
+          }
+          if (item.type === "assistant_message" || item.type === "user_message") {
+            const text = typeof item.text === "string" ? item.text : "";
+            if (text.includes("/goal ") && !text.includes("/goal clear") && !text.includes("/goal pause")) {
+              hadActiveGoal = true;
+            }
+          }
+        }
+        return { lastTurnSummary, hadActiveGoal };
+      } catch {
+        return null;
+      }
+    },
+    onInterruptedChanged: (batch) => {
+      wsServer?.publishInterruptedSessionsChanged(batch);
+    },
     dispatch: createResumeDispatch({
       agentManager,
       agentStorage,
@@ -1918,12 +1957,43 @@ async function assemblePaseoDaemon({
       logger,
     }),
     report: (agentId, err) => logger.error({ agentId, err }, "Agent restart recovery failed"),
-    settings: () => ({
-      enabled: daemonConfigStore.get().resumeOnStartup === true,
-      prompt: daemonConfigStore.get().resumePrompt ?? "Resume working.",
-    }),
+    settings: () => {
+      const cfg = daemonConfigStore.get();
+      const configuredPrompt = cfg.resumePrompt ?? "Resume working.";
+      return {
+        mode: cfg.resumeOnStartup,
+        prompt: configuredPrompt,
+        resolvePrompt:
+          configuredPrompt !== "Resume working."
+            ? configuredPrompt
+            : DEFAULT_RESOLVE_INTERRUPTED_PROMPT,
+      };
+    },
     eligible: async (record) =>
       !record.workspaceId || !(await workspaceRegistry?.get(record.workspaceId))?.archivedAt,
+    isFrozen: async (record) => {
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(record.id)) return false;
+      const manifestPath = path.join(
+        config.paseoHome,
+        "plugin-data",
+        "agent-freeze",
+        "checkpoints",
+        record.id,
+        "manifest.json",
+      );
+      try {
+        const raw = await readFile(manifestPath, "utf8");
+        const parsed = JSON.parse(raw) as { agentId?: unknown; status?: unknown };
+        return (
+          parsed.agentId === record.id &&
+          (parsed.status === "frozen" ||
+            parsed.status === "checkpointed" ||
+            parsed.status === "preparing")
+        );
+      } catch {
+        return false;
+      }
+    },
   });
   agentManager.setPendingResumes(restartRecovery);
   await agentManager.reconcileArchivedParentChildren();
@@ -3077,6 +3147,7 @@ async function assemblePaseoDaemon({
                 eventBus,
                 eventBridge,
                 database,
+                restartRecovery,
               },
               workspaceAutoName,
               workspaceRuntimeStore,

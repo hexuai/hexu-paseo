@@ -496,6 +496,17 @@ export const INBOUND_SCOPE_CHECKERS: {
   "agent.fork_context.request": loc,
   "agent.provider_subagents.list.request": loc,
   "agent.provider_subagents.archive.request": loc,
+  "agents.listInterrupted": "unrestricted",
+  "agents.resolveInterrupted": async (msg, ctx) => {
+    if (msg.dismissAll === true) {
+      return {
+        allowed: false,
+        reason: "Cannot dismiss all interrupted sessions from a scoped session",
+      };
+    }
+    const ids = [...(msg.restoreIds ?? []), ...(msg.dismissIds ?? [])];
+    return checkAllIds(ids, (id) => ctx.allowsAgentId(id), "Agent");
+  },
   "agent.background_work.list.request": loc,
   "agent.background_work.stop.request": loc,
   "agent.queue.sync.request": (msg, ctx) => checkTypedLocation(msg.args, ctx, true),
@@ -946,6 +957,42 @@ const OUTBOUND_FILTERS: {
   "agent.provider.switch.response": "unrestricted",
   "agent.provider_subagents.archive.response": "unrestricted",
   "agent.provider_subagents.list.response": "unrestricted",
+  "agents.listInterrupted.response": (msg, ctx) => {
+    const sessions = msg.payload.sessions.filter((entry) => ctx.allowsAgentIdSync(entry.agentId));
+    return {
+      ...msg,
+      payload: {
+        ...msg.payload,
+        batchId: sessions.length > 0 ? msg.payload.batchId : null,
+        interruptedAt: sessions.length > 0 ? msg.payload.interruptedAt : null,
+        sessions,
+      },
+    };
+  },
+  "agents.resolveInterrupted.response": (msg, ctx) => {
+    const sessions = msg.payload.sessions.filter((entry) => ctx.allowsAgentIdSync(entry.agentId));
+    return {
+      ...msg,
+      payload: {
+        ...msg.payload,
+        batchId: sessions.length > 0 ? msg.payload.batchId : null,
+        interruptedAt: sessions.length > 0 ? msg.payload.interruptedAt : null,
+        sessions,
+      },
+    };
+  },
+  "agents.interrupted.changed": (msg, ctx) => {
+    const sessions = msg.payload.sessions.filter((entry) => ctx.allowsAgentIdSync(entry.agentId));
+    return {
+      ...msg,
+      payload: {
+        ...msg.payload,
+        batchId: sessions.length > 0 ? msg.payload.batchId : null,
+        interruptedAt: sessions.length > 0 ? msg.payload.interruptedAt : null,
+        sessions,
+      },
+    };
+  },
   "agent.provider_subagents.timeline.get.response": "unrestricted",
   "agent.provider_subagents.update": (msg, ctx) => {
     const parentAgentId =
