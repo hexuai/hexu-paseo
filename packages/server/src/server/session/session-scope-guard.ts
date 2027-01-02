@@ -1316,6 +1316,7 @@ const OUTBOUND_FILTERS: {
   read_project_config_response: "unrestricted",
   refresh_providers_snapshot_response: "unrestricted",
   rpc_error: "unrestricted",
+  protocol_diagnostic: "unrestricted",
   "schedule/create/response": "unrestricted",
   "schedule/delete/response": "unrestricted",
   "schedule/inspect/response": "unrestricted",

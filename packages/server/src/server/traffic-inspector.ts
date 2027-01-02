@@ -188,18 +188,7 @@ export function defaultRouteClassifier(ctx: AuthenticatedTrafficContext): RouteD
   return defaultRouteDecisionClassifier(ctx).disposition;
 }
 
-function decisionFromDisposition(
-  ctx: AuthenticatedTrafficContext,
-  disposition: RouteDisposition,
-): RouteDecision {
-  if (isInspectorSelfTraffic(ctx.method)) {
-    return {
-      owner: "JsPaseo",
-      observe: false,
-      barrier: "Proceed",
-      disposition: "InspectAndForward",
-    };
-  }
+function decisionFromDisposition(disposition: RouteDisposition): RouteDecision {
   if (disposition === "Intercept") {
     return {
       owner: "RustCore",
@@ -326,6 +315,7 @@ export interface TrafficDispatchOptions {
   readonly forward: () => Promise<ForwardDispatchResult | void>;
   readonly reply: TrafficInterceptorReplySink;
   readonly isDisconnected?: () => boolean;
+  readonly onReserved?: (attemptToken: number) => void;
 }
 
 export interface TrafficDispatchOutcome {
@@ -375,6 +365,7 @@ export class TrafficInspector {
   private observerDrainScheduled = false;
   private observerDrainPaused = false;
   private droppedCount = 0;
+  private staleReplyCount = 0;
 
   private totalObserved = 0;
   private readonly countsByMethod = new Map<string, number>();
@@ -388,7 +379,7 @@ export class TrafficInspector {
       this.decisionClassifier = options.decisionClassifier;
     } else if (options.classifier) {
       const legacyClassifier = options.classifier;
-      this.decisionClassifier = (ctx) => decisionFromDisposition(ctx, legacyClassifier(ctx));
+      this.decisionClassifier = (ctx) => decisionFromDisposition(legacyClassifier(ctx));
     } else {
       this.decisionClassifier = defaultRouteDecisionClassifier;
     }
@@ -478,17 +469,17 @@ export class TrafficInspector {
   public observeOutboundFrame(
     sessionEpoch: number,
     message: SessionOutboundMessage,
+    attemptToken: number | undefined,
+    isCurrentEpoch = true,
   ): OutboundFrameKind {
     const requestId = extractOutboundRequestId(message);
     if (!requestId) {
       return "push";
     }
-    if (!Number.isSafeInteger(sessionEpoch) || sessionEpoch <= 0) {
-      return "stale_reply";
-    }
     const key = makeReservationKey(sessionEpoch, "inbound", requestId);
     const entry = this.inflightLedger.get(key);
-    if (!entry) {
+    if (!isCurrentEpoch || !entry || entry.attemptToken !== attemptToken) {
+      this.staleReplyCount += 1;
       return "stale_reply";
     }
     if (INTERMEDIATE_CHUNK_OUTBOUND_TYPES.has(message.type)) {
@@ -516,15 +507,7 @@ export class TrafficInspector {
   public classifyDecision(ctx: AuthenticatedTrafficContext): RouteDecision {
     this.assertAuthenticatedContext(ctx);
     const raw = this.decisionClassifier(ctx);
-    if (isInspectorSelfTraffic(ctx.method)) {
-      return {
-        owner: "JsPaseo",
-        observe: false,
-        barrier: "Proceed",
-        disposition: raw.disposition === "Intercept" ? "InspectAndForward" : raw.disposition,
-      };
-    }
-    return raw;
+    return isInspectorSelfTraffic(ctx.method) ? { ...raw, observe: false } : raw;
   }
 
   public classify(ctx: AuthenticatedTrafficContext): RouteDisposition {
@@ -547,43 +530,18 @@ export class TrafficInspector {
   }
 
   public async dispatch(options: TrafficDispatchOptions): Promise<TrafficDispatchOutcome> {
-    const { context, message, forward, reply, isDisconnected } = options;
+    const { context, forward, reply, isDisconnected, onReserved } = options;
     this.assertAuthenticatedContext(context);
 
     const decision = this.classifyDecision(context);
     const key = makeReservationKey(context.sessionEpoch, context.direction, context.requestId);
 
-    // Self-traffic runs on its JsPaseo owner with observe=false and zero re-entry.
-    if (isInspectorSelfTraffic(context.method)) {
-      await forward();
-      return {
-        decision,
-        disposition: decision.disposition,
-        owner: "JsPaseo",
-        status: "ok",
-        observed: false,
-      };
-    }
-
-    // Duplicate-ID isolation: reject duplicate without modifying the genuine in-flight entry.
-    if (this.inflightLedger.has(key)) {
-      reply.sendError("Duplicate in-flight requestId", "duplicate_request_id");
-      if (decision.observe) {
-        this.recordObservation(context, decision.disposition, 0, "error", "duplicate_request_id");
-      }
-      return {
-        decision,
-        disposition: decision.disposition,
-        owner: "rejected",
-        status: "error",
-        errorCode: "duplicate_request_id",
-        observed: decision.observe,
-      };
-    }
+    const duplicate = this.rejectDuplicate(context, reply, decision);
+    if (duplicate) return duplicate;
 
     // RustCore / Intercept ownership: NEVER falls through to JsPaseo on barrier block or error.
     if (decision.owner === "RustCore" || decision.disposition === "Intercept") {
-      return this.dispatchIntercepted(key, decision, context, message, reply, isDisconnected);
+      return this.dispatchIntercepted(key, decision, options);
     }
 
     // Causal barrier on JsPaseo routes also fails closed when rejected/blocked.
@@ -603,7 +561,34 @@ export class TrafficInspector {
       };
     }
 
-    return this.dispatchForwarded(key, decision, context, forward, isDisconnected);
+    return this.dispatchForwarded(key, decision, context, forward, isDisconnected, onReserved);
+  }
+
+  public rejectDuplicate(
+    context: AuthenticatedTrafficContext,
+    reply: TrafficInterceptorReplySink,
+    decision?: RouteDecision,
+  ): TrafficDispatchOutcome | undefined {
+    if (!this.isInFlight(context.sessionEpoch, context.direction, context.requestId)) return;
+    decision ??= this.classifyDecision(context);
+    reply.send({
+      type: "protocol_diagnostic",
+      payload: {
+        code: "duplicate_request_id",
+        duplicateRequestId: context.requestId,
+      },
+    });
+    if (decision.observe) {
+      this.recordObservation(context, decision.disposition, 0, "error", "duplicate_request_id");
+    }
+    return {
+      decision,
+      disposition: decision.disposition,
+      owner: "rejected",
+      status: "error",
+      errorCode: "duplicate_request_id",
+      observed: decision.observe,
+    };
   }
 
   public getStats(): TrafficStatsSnapshot {
@@ -616,6 +601,7 @@ export class TrafficInspector {
       byStatus: Object.fromEntries(this.countsByStatus),
       byDisposition: Object.fromEntries(this.countsByDisposition),
       droppedCount: this.droppedCount,
+      staleReplyCount: this.staleReplyCount,
       ringCapacity: this.ringCapacity,
       ringSize: this.ringCount,
       observerQueueCapacity: this.observerQueueCapacity,
@@ -743,10 +729,7 @@ export class TrafficInspector {
   private async dispatchIntercepted(
     key: string,
     decision: RouteDecision,
-    ctx: AuthenticatedTrafficContext,
-    message: SessionInboundMessage | undefined,
-    reply: TrafficInterceptorReplySink,
-    isDisconnected?: () => boolean,
+    { context: ctx, message, reply, isDisconnected, onReserved }: TrafficDispatchOptions,
   ): Promise<TrafficDispatchOutcome> {
     const attemptToken = this.nextAttemptToken;
     this.nextAttemptToken += 1;
@@ -763,6 +746,7 @@ export class TrafficInspector {
     let errorCode: string | undefined;
 
     try {
+      onReserved?.(attemptToken);
       const preflight = this.resolveInterceptedPreflight(decision, ctx, message);
       if (!preflight.ok) {
         // Fail closed: never fall back to the legacy JsPaseo handler on RustCore/Intercept routes.
@@ -833,6 +817,7 @@ export class TrafficInspector {
     ctx: AuthenticatedTrafficContext,
     forward: () => Promise<ForwardDispatchResult | void>,
     isDisconnected?: () => boolean,
+    onReserved?: (attemptToken: number) => void,
   ): Promise<TrafficDispatchOutcome> {
     const attemptToken = this.nextAttemptToken;
     this.nextAttemptToken += 1;
@@ -851,6 +836,7 @@ export class TrafficInspector {
     let hasError = false;
 
     try {
+      onReserved?.(attemptToken);
       const result = await forward();
       if (isDisconnected?.()) {
         status = "disconnected";

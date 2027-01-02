@@ -3406,7 +3406,7 @@ export class VoiceAssistantWebSocketServer {
       }),
       trafficInspection: {
         inspector: this.trafficInspector,
-        getSessionEpoch: () => connection?.sessionEpoch ?? 0,
+        isCurrentEpoch: (sessionEpoch) => connection?.sessionEpoch === sessionEpoch,
         resolveContext: (source, meta): AuthenticatedTrafficContext | null => {
           if (!connection || connection.sessionEpoch <= 0) {
             return null;

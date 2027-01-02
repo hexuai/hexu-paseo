@@ -262,93 +262,133 @@ describe("TrafficInspector", () => {
     }
   });
 
-  it("classifies push, chunk, terminal, and stale_reply cleanly and isolates duplicate in-flight IDs", async () => {
+  it("preserves self-traffic ownership, barriers and reservations", async () => {
+    let barrier: RouteDecision["barrier"] = "Wait";
+    const inspector = new TrafficInspector({
+      decisionClassifier: () => ({
+        owner: "RustCore",
+        observe: true,
+        barrier,
+        disposition: "Intercept",
+      }),
+    });
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const intercept = vi.fn(async () => {
+      await promise;
+    });
+    inspector.registerInterceptor({ id: "self", intercept });
+    const context = makeContext({ method: "gateway.traffic.stats.request" });
+    const forward = vi.fn(async () => {});
+    const { sink } = makeReplySink();
+    const options = { context, message: makePingMessage(), forward, reply: sink };
+
+    expect(inspector.classifyDecision(context)).toEqual({
+      owner: "RustCore",
+      observe: false,
+      barrier: "Wait",
+      disposition: "Intercept",
+    });
+    await expect(inspector.dispatch(options)).resolves.toMatchObject({
+      owner: "RustCore",
+      status: "error",
+      errorCode: "barrier_wait",
+      observed: false,
+    });
+    expect(intercept).not.toHaveBeenCalled();
+
+    barrier = "Proceed";
+    const active = inspector.dispatch(options);
+    expect(inspector.isInFlight(1, "inbound", context.requestId)).toBe(true);
+    await expect(inspector.dispatch(options)).resolves.toMatchObject({
+      status: "error",
+      errorCode: "duplicate_request_id",
+      observed: false,
+    });
+    resolve();
+    await expect(active).resolves.toMatchObject({
+      owner: "RustCore",
+      status: "ok",
+      observed: false,
+    });
+    expect(intercept).toHaveBeenCalledTimes(1);
+    expect(forward).not.toHaveBeenCalled();
+    expect(inspector.getStats().totalObserved).toBe(0);
+  });
+
+  it("isolates duplicate IDs and rejects replies from a different epoch or attempt", async () => {
     const inspector = new TrafficInspector();
-    let releaseGenuine!: () => void;
-    const genuineGate = new Promise<void>((resolve) => {
-      releaseGenuine = resolve;
-    });
-
-    // Unsolicited event without requestId is a push.
-    expect(
-      inspector.observeOutboundFrame(1, {
-        type: "terminals_changed",
-        payload: { cwd: "/repo", terminals: [] },
-      } as unknown as SessionOutboundMessage),
-    ).toBe("push");
-
-    // Unknown or stale correlated reply MUST NEVER be classified as push.
-    expect(
-      inspector.observeOutboundFrame(1, {
-        type: "pong",
-        payload: { requestId: "stale-999" },
-      } as unknown as SessionOutboundMessage),
-    ).toBe("stale_reply");
-
-    const genuineSink = makeReplySink();
-    const genuinePromise = inspector.dispatch({
-      context: makeContext({
-        sessionEpoch: 7,
-        requestId: "req-shared",
-        method: "daemon.update.request",
-      }),
-      message: makePingMessage("req-shared"),
-      forward: async () => {
-        await genuineGate;
+    const context = makeContext({ sessionEpoch: 7, requestId: "shared" });
+    const genuine = makeReplySink();
+    const duplicate = makeReplySink();
+    let attempt = 0;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const active = inspector.dispatch({
+      context,
+      forward: () => promise,
+      reply: genuine.sink,
+      onReserved: (token) => {
+        attempt = token;
       },
-      reply: genuineSink.sink,
     });
 
-    expect(inspector.isInFlight(7, "inbound", "req-shared")).toBe(true);
+    const push: SessionOutboundMessage = {
+      type: "status",
+      payload: { status: "error", message: "test" },
+    };
+    const chunk = {
+      type: "daemon.update.progress",
+      payload: { requestId: "shared", phase: "downloading" },
+    } as SessionOutboundMessage;
+    const error: SessionOutboundMessage = {
+      type: "rpc_error",
+      payload: { requestId: "shared", error: "outdated", code: "handler_error" },
+    };
+    expect(inspector.observeOutboundFrame(7, push, attempt)).toBe("push");
+    expect(inspector.observeOutboundFrame(7, chunk, attempt)).toBe("chunk");
+    expect(inspector.observeOutboundFrame(7, error, attempt, false)).toBe("stale_reply");
+    expect(inspector.observeOutboundFrame(8, error, attempt)).toBe("stale_reply");
 
-    // Intermediate chunk MUST NOT evict the genuine in-flight request from the ledger.
-    expect(
-      inspector.observeOutboundFrame(7, {
-        type: "daemon.update.progress",
-        payload: { requestId: "req-shared", phase: "downloading" },
-      } as unknown as SessionOutboundMessage),
-    ).toBe("chunk");
-    expect(inspector.isInFlight(7, "inbound", "req-shared")).toBe(true);
-
-    // Duplicate in-flight (sessionEpoch, direction, requestId) fails closed without touching genuine entry.
-    const dupForward = vi.fn(async () => {});
-    const dupSink = makeReplySink();
-    const dupOutcome = await inspector.dispatch({
-      context: makeContext({
-        sessionEpoch: 7,
-        requestId: "req-shared",
-        method: "daemon.update.request",
-      }),
-      message: makePingMessage("req-shared"),
-      forward: dupForward,
-      reply: dupSink.sink,
+    const forward = vi.fn(async () => {});
+    await expect(
+      inspector.dispatch({ context, forward, reply: duplicate.sink }),
+    ).resolves.toMatchObject({
+      owner: "rejected",
+      status: "error",
+      errorCode: "duplicate_request_id",
     });
-
-    expect(dupForward).not.toHaveBeenCalled();
-    expect(dupOutcome.owner).toBe("rejected");
-    expect(dupOutcome.errorCode).toBe("duplicate_request_id");
-    expect(dupSink.errors[0]?.code).toBe("duplicate_request_id");
-    expect(inspector.isInFlight(7, "inbound", "req-shared")).toBe(true);
-
-    // Even if a duplicate_request_id rpc_error frame passes through observeOutboundFrame,
-    // it must never settle or corrupt the genuine request's error state.
+    expect(forward).not.toHaveBeenCalled();
+    expect(duplicate.errors).toEqual([]);
+    expect(duplicate.sent).toEqual([
+      {
+        type: "protocol_diagnostic",
+        payload: { code: "duplicate_request_id", duplicateRequestId: "shared" },
+      },
+    ]);
+    expect(inspector.isInFlight(7, "inbound", "shared")).toBe(true);
     expect(
-      inspector.observeOutboundFrame(7, {
-        type: "rpc_error",
-        payload: {
-          requestId: "req-shared",
-          requestType: "daemon.update.request",
-          error: "Duplicate in-flight requestId",
-          code: "duplicate_request_id",
+      inspector.observeOutboundFrame(
+        7,
+        {
+          type: "pong",
+          payload: { requestId: "shared", clientSentAt: 1, serverReceivedAt: 2, serverSentAt: 3 },
         },
-      } as SessionOutboundMessage),
+        attempt,
+      ),
     ).toBe("terminal");
 
-    releaseGenuine();
-    const genuineOutcome = await genuinePromise;
-    expect(genuineOutcome.status).toBe("ok");
-    expect(genuineOutcome.errorCode).toBeUndefined();
-    expect(inspector.isInFlight(7, "inbound", "req-shared")).toBe(false);
+    resolve();
+    await expect(active).resolves.toMatchObject({ status: "ok" });
+    expect(inspector.observeOutboundFrame(7, error, attempt)).toBe("stale_reply");
+
+    const reused = await inspector.dispatch({
+      context,
+      reply: genuine.sink,
+      forward: async () => {
+        expect(inspector.observeOutboundFrame(7, error, attempt)).toBe("stale_reply");
+      },
+    });
+    expect(reused.status).toBe("ok");
+    expect(inspector.getStats().staleReplyCount).toBe(4);
   });
 
   it("treats static permission ceilings as ceilings only and honors live revocations immediately", async () => {
