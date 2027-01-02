@@ -46,6 +46,19 @@ const PluginEventsManifestSchema = z.strictObject({
 });
 export const PluginManifestPermissionSchema = z.enum(["network", "loopback_http"]);
 export type PluginManifestPermission = z.infer<typeof PluginManifestPermissionSchema>;
+const DeclarativeUiScreenSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  title: z.string().trim().min(1).max(256),
+  icon: z.string().trim().min(1).max(64).optional(),
+  isSettings: z.boolean().optional(),
+});
+const DeclarativeUiManifest = z.object({
+  schema: z.literal("hexu.ui.elements@1").optional(),
+  renderMethod: z.string().trim().min(1).max(96).optional(),
+  actionMethod: z.string().trim().min(1).max(96).optional(),
+  subscriptionMethod: z.string().trim().min(1).max(96).optional(),
+  screens: z.array(DeclarativeUiScreenSchema).max(16).optional(),
+});
 const PluginManifestSchema = z
   .object({
     id: PluginIdSchema,
@@ -61,6 +74,7 @@ const PluginManifestSchema = z
     build: z.array(PluginBuildCommandSchema).min(1).optional(),
     wasm: WasmManifest.optional(),
     events: PluginEventsManifestSchema.optional(),
+    ui: DeclarativeUiManifest.optional(),
     managerActions: z.unknown().optional(),
     managerSummary: z.unknown().optional(),
   })

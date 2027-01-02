@@ -433,6 +433,8 @@ export async function compilePlugin(entryPaths: {
 
 const CLIENT_ENTRY_FILENAMES = ["index.client.ts", "index.client.tsx"] as const;
 const SERVER_ENTRY_FILENAMES = ["index.server.ts", "index.server.tsx"] as const;
+const HEXU_UI_ENTRY_FILENAMES = ["index.hexu.tsx", "index.hexu.ts"] as const;
+
 async function findEntry(directory: string, filenames: readonly string[]): Promise<string | null> {
   for (const filename of filenames) {
     const filePath = path.join(directory, filename);
@@ -440,6 +442,14 @@ async function findEntry(directory: string, filenames: readonly string[]): Promi
     if (info?.isFile()) return filePath;
   }
   return null;
+}
+
+export async function findClientEntry(directory: string): Promise<string | null> {
+  return findEntry(directory, CLIENT_ENTRY_FILENAMES);
+}
+
+export async function findHexuUiEntry(directory: string): Promise<string | null> {
+  return findEntry(directory, HEXU_UI_ENTRY_FILENAMES);
 }
 
 async function resolveEntryPaths(directory: string): Promise<{
