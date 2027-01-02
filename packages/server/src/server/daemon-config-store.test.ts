@@ -2067,6 +2067,34 @@ describe("DaemonConfigStore reload", () => {
     },
   );
 
+  test("explicit reload reports changes that the watcher already processed", async () => {
+    const { paseoHome, store } = createReloadableStore({
+      initialPersisted: { daemon: { listen: "127.0.0.1:6767" } },
+      overrideControlledPaths: ["daemon.listen"],
+    });
+    store.startWatching();
+    try {
+      writeConfig(paseoHome, {
+        daemon: { listen: "127.0.0.1:6768", appendSystemPrompt: "watched" },
+      });
+      await vi.waitFor(() => expect(store.get().appendSystemPrompt).toBe("watched"), {
+        timeout: 4000,
+      });
+      expect(await store.reload()).toEqual({
+        appliedPaths: ["daemon.appendSystemPrompt"],
+        overrideControlledPaths: ["daemon.listen"],
+        restartRequiredPaths: [],
+      });
+      expect(await store.reload()).toEqual({
+        appliedPaths: [],
+        overrideControlledPaths: [],
+        restartRequiredPaths: [],
+      });
+    } finally {
+      await store.stopWatching();
+    }
+  });
+
   test("refuses a schema-invalid RPC patch before persisting or applying it", async () => {
     const { paseoHome, store } = createReloadableStore();
     const active = store.get();

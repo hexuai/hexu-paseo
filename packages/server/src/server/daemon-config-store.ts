@@ -698,6 +698,8 @@ export class DaemonConfigStore {
   private listeners?: ReturnType<typeof createDaemonListeners>;
   private lastKnownPersisted: PersistedConfig;
   private stopConfigWatch?: () => Promise<void>;
+  private readonly watchedAppliedPaths = new Set<string>();
+  private readonly watchedOverrideControlledPaths = new Set<string>();
 
   constructor(
     paseoHome: string,
@@ -1029,7 +1031,10 @@ export class DaemonConfigStore {
         try {
           const candidate = await this.readPersisted();
           if (active && !isEqualValue(candidate, this.lastKnownPersisted)) {
-            await this.reloadPersisted(candidate);
+            const { appliedPaths, overrideControlledPaths } = await this.reloadPersisted(candidate);
+            for (const path of appliedPaths) this.watchedAppliedPaths.add(path);
+            for (const path of overrideControlledPaths)
+              this.watchedOverrideControlledPaths.add(path);
           }
         } catch (error) {
           this.logger?.warn?.(
@@ -1069,7 +1074,20 @@ export class DaemonConfigStore {
   }
 
   public reload(): Promise<DaemonConfigReloadResult> {
-    return this.enqueue(() => this.reloadPersisted());
+    return this.enqueue(async () => {
+      const result = await this.reloadPersisted();
+      // Config commands write to disk before asking for a reload. Report edits
+      // the watcher already handled so those commands still explain the outcome.
+      const appliedPaths = [
+        ...new Set([...this.watchedAppliedPaths, ...result.appliedPaths]),
+      ].sort();
+      const overrideControlledPaths = [
+        ...new Set([...this.watchedOverrideControlledPaths, ...result.overrideControlledPaths]),
+      ].sort();
+      this.watchedAppliedPaths.clear();
+      this.watchedOverrideControlledPaths.clear();
+      return { ...result, appliedPaths, overrideControlledPaths };
+    });
   }
 
   private async reloadPersisted(candidate?: PersistedConfig): Promise<DaemonConfigReloadResult> {
