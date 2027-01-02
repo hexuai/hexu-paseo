@@ -8315,7 +8315,9 @@ test.each(["live", "closed"] as const)(
         for (let i = 0; i < iterations; i++) result = await manager.setMetadata(id, patch);
         const elapsedMs = performance.now() - startedAt;
         if (process.env.PASEO_METADATA_BENCHMARK) {
-          console.info(`Metadata ${state}: ${(elapsedMs / iterations).toFixed(3)} ms/patch, ${writes} transactions`);
+          console.info(
+            `Metadata ${state}: ${(elapsedMs / iterations).toFixed(3)} ms/patch, ${writes} transactions`,
+          );
         }
         expect(result).toEqual(metadata);
         expect(writes).toBe(0);

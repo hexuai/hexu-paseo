@@ -9561,7 +9561,7 @@ test("workspace mutation handling does not let a delayed upsert recreate an arch
       requestId: "req-fetch-workspaces-subscribe",
       subscribe: {},
     });
-    expect(registerCalls).toEqual([REPO_CWD]);
+    await expect.poll(() => registerCalls).toEqual([REPO_CWD]);
 
     const getWorkspace = workspaceRegistry.get.bind(workspaceRegistry);
     let resumeDescribe!: () => void;
@@ -9895,7 +9895,7 @@ test("workspace mutation handling drops queued observer sync after session clean
       requestId: "req-fetch-workspaces-cleanup-subscribe",
       subscribe: {},
     });
-    expect(registerCalls).toEqual([REPO_CWD]);
+    await expect.poll(() => registerCalls).toEqual([REPO_CWD]);
     listedWorkspaces = Array.from(workspaces.values());
 
     let resumeFirstEmit!: () => void;
@@ -10613,13 +10613,14 @@ async function createObservationStallHarness() {
       await readStarted.promise;
     }
 
-    // Subscribing waits for the pass the focus started, so the watch is settled on return.
+    // Settle initial observation before the caller stalls a subsequent pass.
     if (options.focus) await focusAgentIn(options.focus);
     await session.handleMessage({
       type: "fetch_workspaces_request",
       requestId: "subscribe",
       subscribe: {},
     });
+    await session.workspaceObservation.reconcileNow();
     emitted.length = 0;
 
     return {
@@ -10643,6 +10644,22 @@ async function createObservationStallHarness() {
 function renamed(title: string) {
   return (record: PersistedWorkspaceRecord) => ({ ...record, title });
 }
+
+test("fetch_workspaces completes while workspace observation is stalled", async () => {
+  const harness = await createObservationStallHarness();
+  const { session, emitted, stallObservation } = await harness.connect({
+    focus: harness.workspace.workspaceId,
+  });
+  await stallObservation(harness.workspace.workspaceId);
+  await session.handleMessage({
+    type: "fetch_workspaces_request",
+    requestId: "resubscribe-during-observation",
+    subscribe: {},
+  });
+  expect(findByType(emitted, "fetch_workspaces_response")?.payload.requestId).toBe(
+    "resubscribe-during-observation",
+  );
+});
 
 test("a registry write does not wait for any session's workspace observation", async () => {
   const harness = await createObservationStallHarness();
@@ -12705,7 +12722,7 @@ test.each([
       expect(subscribed?.entries).toHaveLength(useCursor ? 0 : expectedIds.length);
       expect(subscribed?.sync?.mode).toBe(useCursor ? "changes" : "snapshot");
       // Even in changes mode, git observers must be registered for the client's visible workspaces.
-      expect(gitListeners).toHaveLength(1);
+      await expect.poll(() => gitListeners).toHaveLength(1);
 
       // An unchanged git snapshot arriving on the observed checkout must emit zero workspace_updates.
       gitListeners[0]?.(initialSnapshot);

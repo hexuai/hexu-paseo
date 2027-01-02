@@ -83,7 +83,9 @@ describe("DaemonStateGuard", () => {
     symlinkSync(home, join(cwd, "escape"), "junction");
     for (const owner of [false, true]) {
       const guard = new DaemonStateGuard({ paseoHome: home, canAccessDaemonState: () => owner });
-      await expect(guard.reachesDaemonStateAsync({ cwd, relativePath: "notes.txt" })).resolves.toBe(false);
+      await expect(
+        guard.reachesDaemonStateAsync({ cwd, relativePath: "notes.txt" }),
+      ).resolves.toBe(false);
       await expect(
         guard.reachesDaemonStateAsync({ cwd, relativePath: join("escape", "missing.json") }),
       ).resolves.toBe(!owner);

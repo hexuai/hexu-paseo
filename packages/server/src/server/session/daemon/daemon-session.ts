@@ -30,10 +30,7 @@ import {
 } from "../../auth/daemon-password-store.js";
 import { PermissionCeilingError, type DaemonPermission } from "../../authorization/index.js";
 
-const terminalCleanupReads = new Map<
-  string,
-  ReturnType<typeof readUnconfirmedTerminalCleanup>
->();
+const terminalCleanupReads = new Map<string, ReturnType<typeof readUnconfirmedTerminalCleanup>>();
 
 function readTerminalCleanupForStatus(paseoHome: string) {
   const pending = terminalCleanupReads.get(paseoHome);
