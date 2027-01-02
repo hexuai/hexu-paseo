@@ -158,7 +158,14 @@ import {
   type SessionLifecycleIntent,
   type SessionOptions,
   type SessionRuntimeMetrics,
+  type SessionTrafficInspection,
 } from "./session.js";
+import {
+  TrafficInspector,
+  type AuthenticatedTrafficContext,
+  type TrafficCallerKind,
+  type TrafficTransport,
+} from "./traffic-inspector.js";
 import type { HubRelationshipManagement } from "./hub/relationship-controller.js";
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
@@ -426,6 +433,7 @@ interface WebSocketServerConfig {
   workspaceFileObserver: FileObserver;
   projectConfigStore: ProjectConfigStore;
   workspaceSandbox?: WorkspaceSandboxManager;
+  trafficInspector?: TrafficInspector;
   /** Holds the creation and message receipts. Close it only after `closeReceiptStores`. */
   database: DaemonDatabase;
 }
@@ -795,6 +803,7 @@ interface SessionConnectionBase {
   expiresAt?: number;
   expiryTimer?: ReturnType<typeof setTimeout> | null;
   sessionMetadata?: Record<string, JsonValue>;
+  sessionEpoch: number;
   session: Session;
   principalId: string;
   accountId?: string;
@@ -877,6 +886,7 @@ interface SocketSessionOptions {
   getPasswordStatus?: SessionOptions["getPasswordStatus"];
   setDaemonPassword?: SessionOptions["setDaemonPassword"];
   pushNotifications: SessionOptions["pushNotifications"];
+  trafficInspection?: SessionTrafficInspection;
 }
 
 interface ClosePhysicalSocketParams {
@@ -1076,6 +1086,10 @@ export class VoiceAssistantWebSocketServer {
     return this.connectedHosts;
   }
 
+  public getTrafficInspector(): TrafficInspector {
+    return this.trafficInspector;
+  }
+
   public setLanRuntime(runtime: LanSessionRuntime | undefined): void {
     this.lanRuntime = runtime;
   }
@@ -1114,6 +1128,8 @@ export class VoiceAssistantWebSocketServer {
     | null;
   private serverCapabilities: ServerCapabilities | undefined;
   private readonly runtimeMetrics = new WebSocketRuntimeMetricsWindow();
+  private readonly trafficInspector: TrafficInspector;
+  private readonly socketInboundViaShm = new WeakSet<WebSocketLike>();
   private readonly monotonicNow: () => number;
   private readonly suspendGapDetector: SuspendGapDetector;
   private daemonInflightRequests = 0;
@@ -1223,6 +1239,8 @@ export class VoiceAssistantWebSocketServer {
     this.advertiseRelayConfig = wsConfig.relayConfig !== false;
     this.connectionLifecycle = wsConfig.startPaused === true ? "starting" : "accepting";
     this.monotonicNow = wsConfig.monotonicNow ?? (() => performance.now());
+    this.trafficInspector =
+      wsConfig.trafficInspector ?? new TrafficInspector({ monotonicNow: this.monotonicNow });
     this.suspendGapDetector = resolveSuspendGapDetector(wsConfig, this.monotonicNow);
     this.serverId = serverId;
     if (typeof daemonVersion !== "string" || daemonVersion.trim().length === 0) {
@@ -2777,7 +2795,12 @@ export class VoiceAssistantWebSocketServer {
           if (shmActive) {
             this.tp3ShmRings.set(ws, ring);
             ring.on("message", (data: Buffer | string) => {
-              this.handleRawMessage(ws, data);
+              this.socketInboundViaShm.add(ws);
+              try {
+                this.handleRawMessage(ws, data);
+              } finally {
+                this.socketInboundViaShm.delete(ws);
+              }
             });
             ring.on("close", () => {
               this.cleanupTp3Shm(ws);
@@ -3356,9 +3379,43 @@ export class VoiceAssistantWebSocketServer {
         canManageAccess: () =>
           connection?.session.getPermissions().includes("access.manage") ?? false,
       }),
+      trafficInspection: {
+        inspector: this.trafficInspector,
+        getSessionEpoch: () => connection?.sessionEpoch ?? 0,
+        resolveContext: (source, meta): AuthenticatedTrafficContext | null => {
+          if (!connection || connection.sessionEpoch <= 0) {
+            return null;
+          }
+          const sourceWs = source as WebSocketLike | undefined;
+          const requestId =
+            meta.requestId ??
+            this.trafficInspector.allocateSyntheticRequestId(connection.sessionEpoch);
+          return {
+            sessionEpoch: connection.sessionEpoch,
+            direction: "inbound",
+            requestId,
+            principalId: connection.principalId,
+            authMethod: connection.authMethod,
+            ...(meta.workspaceId ? { workspaceId: meta.workspaceId } : {}),
+            transport: this.resolveTrafficTransport(sourceWs, connection),
+            callerKind: this.resolveTrafficCallerKind(connection, sourceWs),
+            method: meta.method,
+            payloadBytes: meta.payloadBytes,
+            getLivePermissions: meta.getLivePermissions,
+            ...(connection.permissionCeiling
+              ? { permissionCeiling: connection.permissionCeiling }
+              : {}),
+          };
+        },
+        isDisconnected: (source) => {
+          if (!source) return false;
+          return this.sourceIsClosing(source as WebSocketLike);
+        },
+      },
     });
 
     const base: SessionConnectionBase = {
+      sessionEpoch: this.trafficInspector.allocateSessionEpoch(),
       session,
       principalId: admission.principalId,
       accountId: admission.accountId,
@@ -3462,6 +3519,7 @@ export class VoiceAssistantWebSocketServer {
           admission: options.getTunnelAdmission?.(),
         }),
       pushNotifications: options.pushNotifications,
+      trafficInspection: options.trafficInspection,
       paseoHome: this.paseoHome,
       worktreesRoot: this.worktreesRoot,
       agentManager: this.agentManager,
@@ -4481,6 +4539,7 @@ export class VoiceAssistantWebSocketServer {
       existing.clientCapabilities = newClientCapabilities;
     }
     existing.sockets.add(ws);
+    existing.sessionEpoch = this.trafficInspector.allocateSessionEpoch();
     this.sessions.set(ws, existing);
     pending.identity.sessionId = existing.session.getSessionId();
     this.sendHelloResponse(ws, existing, message);
@@ -5978,18 +6037,23 @@ export class VoiceAssistantWebSocketServer {
     if (decodedFrame.kind === "plugin") {
       const { frame } = decodedFrame;
       if (frame.opcode !== PluginFrameOpcode.Input) return true;
-      handling = this.dispatchSessionMessage(ws, activeConnection, {
-        type: "session",
-        message: {
-          type: "plugin.rpc.invoke.request",
-          requestId: frame.requestId,
-          pluginId: frame.pluginId,
-          method: frame.method,
-          input: frame.payload,
+      handling = this.dispatchSessionMessage(
+        ws,
+        activeConnection,
+        {
+          type: "session",
+          message: {
+            type: "plugin.rpc.invoke.request",
+            requestId: frame.requestId,
+            pluginId: frame.pluginId,
+            method: frame.method,
+            input: frame.payload,
+          },
         },
-      });
+        buffer.byteLength,
+      );
     } else {
-      handling = activeConnection.session.handleBinaryFrame(decodedFrame, ws);
+      handling = activeConnection.session.handleBinaryFrame(decodedFrame, ws, buffer.byteLength);
     }
     void Promise.resolve(handling).catch((error: unknown) => {
       this.handleRawMessageError({
@@ -6286,6 +6350,7 @@ export class VoiceAssistantWebSocketServer {
             ws,
             data,
             message,
+            payloadBytes: decodedItems.length === 1 ? buffer.byteLength : 0,
             pendingConnection,
             activeConnection,
             log,
@@ -6324,6 +6389,7 @@ export class VoiceAssistantWebSocketServer {
         ws,
         data,
         message,
+        payloadBytes: buffer.byteLength,
         pendingConnection,
         activeConnection,
         log,
@@ -6337,11 +6403,12 @@ export class VoiceAssistantWebSocketServer {
     ws: WebSocketLike;
     data: Buffer | ArrayBuffer | Buffer[] | string;
     message: WSInboundMessage;
+    payloadBytes: number;
     pendingConnection: PendingConnection | undefined;
     activeConnection: SessionConnection | undefined;
     log: pino.Logger;
   }): void {
-    const { ws, data, message, pendingConnection, activeConnection, log } = params;
+    const { ws, data, message, payloadBytes, pendingConnection, activeConnection, log } = params;
     this.recordInboundMessageType(message.type);
 
     if (message.type === "ping" && activeConnection) {
@@ -6388,9 +6455,11 @@ export class VoiceAssistantWebSocketServer {
     }
 
     if (message.type === "session") {
-      void this.dispatchSessionMessage(ws, activeConnection, message).catch((error: unknown) => {
-        this.handleRawMessageError({ ws, data, error, log: activeConnection.connectionLogger });
-      });
+      void this.dispatchSessionMessage(ws, activeConnection, message, payloadBytes).catch(
+        (error: unknown) => {
+          this.handleRawMessageError({ ws, data, error, log: activeConnection.connectionLogger });
+        },
+      );
     }
     void log;
   }
@@ -6423,10 +6492,45 @@ export class VoiceAssistantWebSocketServer {
     return link;
   }
 
+  private resolveTrafficTransport(
+    ws: WebSocketLike | undefined,
+    connection: SessionConnection,
+  ): TrafficTransport {
+    if (ws) {
+      if (this.pluginSockets.has(ws)) return "plugin";
+      if (this.socketInboundViaShm.has(ws)) return "shm";
+      if (this.tp3UnixSockets.has(ws) || this.ownerIpcSockets.has(ws)) return "local_ipc";
+      const identity = this.socketIdentities.get(ws);
+      if (identity?.transport === "relay") return "relay";
+      if (identity?.transport === "hub") return "hub";
+      if (identity?.peer === "local_ipc") return "local_ipc";
+    }
+    if (connection.lifecycle === "ephemeral-plugin") return "plugin";
+    if (connection.hubExecutionAgents) return "hub";
+    return "direct_ws";
+  }
+
+  private resolveTrafficCallerKind(
+    connection: SessionConnection,
+    ws: WebSocketLike | undefined,
+  ): TrafficCallerKind {
+    if (connection.lifecycle === "ephemeral-plugin") {
+      return connection.pluginScope === "service" ? "plugin_service" : "plugin_caller";
+    }
+    if (connection.hubExecutionAgents || (ws && this.socketIdentities.get(ws)?.transport === "hub")) {
+      return "hub";
+    }
+    if (connection.viaSessionId !== null) {
+      return "host_link";
+    }
+    return "client";
+  }
+
   private async dispatchSessionMessage(
     ws: WebSocketLike,
     activeConnection: SessionConnection,
     message: Extract<WSInboundMessage, { type: "session" }>,
+    payloadBytes = 0,
   ): Promise<void> {
     const link =
       message.message.type === "hosts.link.open.request" || this.hostLinks.has(ws)
@@ -6478,7 +6582,7 @@ export class VoiceAssistantWebSocketServer {
 
     const startMs = this.monotonicNow();
     try {
-      await session.handleMessage(message.message, ws);
+      await session.handleMessage(message.message, ws, payloadBytes);
     } finally {
       this.activeInflightTrackers.delete(tracker);
       this.daemonInflightRequests = Math.max(0, this.daemonInflightRequests - 1);

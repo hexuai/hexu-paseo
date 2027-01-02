@@ -2079,6 +2079,59 @@ export const ResourcesSnapshotRequestSchema = z.object({
   includeFs: z.boolean().optional(),
 });
 
+export const GatewayTrafficDispositionSchema = z.enum([
+  "ForwardOnly",
+  "InspectAndForward",
+  "Intercept",
+]);
+export const GatewayTrafficTransportSchema = z.enum([
+  "direct_ws",
+  "local_ipc",
+  "shm",
+  "relay",
+  "hub",
+  "plugin",
+]);
+export const GatewayTrafficDirectionSchema = z.enum(["inbound", "outbound"]);
+export const GatewayTrafficStatusSchema = z.enum(["ok", "error", "cancelled", "disconnected"]);
+export const GatewayTrafficCallerKindSchema = z.enum([
+  "client",
+  "plugin_service",
+  "plugin_caller",
+  "hub",
+  "host_link",
+]);
+
+export const GatewayTrafficObservationSchema = z.object({
+  event: z.literal("rpc.completed"),
+  timestampMs: z.number(),
+  requestId: z.string(),
+  sessionEpoch: z.number().int().positive(),
+  transport: GatewayTrafficTransportSchema,
+  direction: GatewayTrafficDirectionSchema,
+  method: z.string(),
+  durationMs: z.number().nonnegative(),
+  status: GatewayTrafficStatusSchema,
+  errorCode: z.string().optional(),
+  payloadBytes: z.number().int().nonnegative(),
+  callerKind: GatewayTrafficCallerKindSchema,
+  disposition: GatewayTrafficDispositionSchema,
+  principalId: z.string(),
+  authMethod: z.string(),
+  workspaceId: z.string().optional(),
+});
+
+export const GatewayTrafficStatsRequestSchema = z.object({
+  type: z.literal("gateway.traffic.stats.request"),
+  requestId: z.string(),
+});
+
+export const GatewayTrafficRecentRequestSchema = z.object({
+  type: z.literal("gateway.traffic.recent.request"),
+  requestId: z.string(),
+  limit: z.number().int().min(1).max(1024).optional(),
+});
+
 export const PluginCatalogGetRequestSchema = z.object({
   type: z.literal("plugin.catalog.get.request"),
   requestId: z.string(),
@@ -4685,6 +4738,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   HubManagementDaemonPermissionsUpdateRequestSchema,
   DiagnosticsRequestSchema,
   ResourcesSnapshotRequestSchema,
+  GatewayTrafficStatsRequestSchema,
+  GatewayTrafficRecentRequestSchema,
   PluginCatalogGetRequestSchema,
   PluginListRequestSchema,
   PluginStorageRequestSchema,
@@ -7361,6 +7416,42 @@ export const ResourcesSnapshotResponseSchema = z.object({
     .passthrough(),
 });
 
+export const GatewayTrafficStatsPayloadSchema = z.object({
+  requestId: z.string(),
+  classifierMode: z.string(),
+  defaultDisposition: GatewayTrafficDispositionSchema,
+  totalObserved: z.number().int().nonnegative(),
+  byMethod: z.record(z.string(), z.number().int().nonnegative()),
+  byTransport: z.record(z.string(), z.number().int().nonnegative()),
+  byStatus: z.record(z.string(), z.number().int().nonnegative()),
+  byDisposition: z.record(z.string(), z.number().int().nonnegative()),
+  droppedCount: z.number().int().nonnegative(),
+  ringCapacity: z.number().int().positive(),
+  ringSize: z.number().int().nonnegative(),
+  observerQueueCapacity: z.number().int().positive(),
+  observerQueueSize: z.number().int().nonnegative(),
+  activeInflightCount: z.number().int().nonnegative(),
+  registeredInterceptors: z.number().int().nonnegative(),
+});
+
+export const GatewayTrafficStatsResponseSchema = z.object({
+  type: z.literal("gateway.traffic.stats.response"),
+  payload: GatewayTrafficStatsPayloadSchema,
+});
+
+export const GatewayTrafficRecentPayloadSchema = z.object({
+  requestId: z.string(),
+  entries: z.array(GatewayTrafficObservationSchema),
+  droppedCount: z.number().int().nonnegative(),
+  ringCapacity: z.number().int().positive(),
+  ringSize: z.number().int().nonnegative(),
+});
+
+export const GatewayTrafficRecentResponseSchema = z.object({
+  type: z.literal("gateway.traffic.recent.response"),
+  payload: GatewayTrafficRecentPayloadSchema,
+});
+
 export const SetDaemonConfigResponseMessageSchema = z.object({
   type: z.literal("set_daemon_config_response"),
   payload: z
@@ -9789,6 +9880,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   HubManagementDaemonPermissionsUpdateResponseSchema,
   DiagnosticsResponseSchema,
   ResourcesSnapshotResponseSchema,
+  GatewayTrafficStatsResponseSchema,
+  GatewayTrafficRecentResponseSchema,
   GetDaemonConfigResponseMessageSchema,
   SetDaemonConfigResponseMessageSchema,
   ReadProjectConfigResponseMessageSchema,
@@ -10106,6 +10199,18 @@ export type DaemonAuthPasswordSetResponse = z.infer<typeof DaemonAuthPasswordSet
 export type DiagnosticsResponse = z.infer<typeof DiagnosticsResponseSchema>;
 export type ResourcesSnapshotRequest = z.infer<typeof ResourcesSnapshotRequestSchema>;
 export type ResourcesSnapshotResponse = z.infer<typeof ResourcesSnapshotResponseSchema>;
+export type GatewayTrafficDisposition = z.infer<typeof GatewayTrafficDispositionSchema>;
+export type GatewayTrafficTransport = z.infer<typeof GatewayTrafficTransportSchema>;
+export type GatewayTrafficDirection = z.infer<typeof GatewayTrafficDirectionSchema>;
+export type GatewayTrafficStatus = z.infer<typeof GatewayTrafficStatusSchema>;
+export type GatewayTrafficCallerKind = z.infer<typeof GatewayTrafficCallerKindSchema>;
+export type GatewayTrafficObservation = z.infer<typeof GatewayTrafficObservationSchema>;
+export type GatewayTrafficStatsRequest = z.infer<typeof GatewayTrafficStatsRequestSchema>;
+export type GatewayTrafficStatsPayload = z.infer<typeof GatewayTrafficStatsPayloadSchema>;
+export type GatewayTrafficStatsResponse = z.infer<typeof GatewayTrafficStatsResponseSchema>;
+export type GatewayTrafficRecentRequest = z.infer<typeof GatewayTrafficRecentRequestSchema>;
+export type GatewayTrafficRecentPayload = z.infer<typeof GatewayTrafficRecentPayloadSchema>;
+export type GatewayTrafficRecentResponse = z.infer<typeof GatewayTrafficRecentResponseSchema>;
 export type GetProvidersSnapshotResponseMessage = z.infer<
   typeof GetProvidersSnapshotResponseMessageSchema
 >;
