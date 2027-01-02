@@ -1,5 +1,7 @@
 # hexu-paseo architecture
 
+The managed worker opens the outbound paired connection through [relay control](../../packages/server/src/server/relay-control.ts) and [relay runtime](../../packages/server/src/server/relay-runtime.ts). These connections belong to the supervised service and bypass its loopback TCP listener. Verify the two paths separately.
+
 ## Summary
 
 This document explains how `hexu-paseo` (`0.23.3-hexu`) integrates behind the `hexu-server` gateway, where Hexu naming meets Paseo interop boundaries, and how Hexu-specific backend subsystems work in current `0.23.3-hexu` source: the `WasmServerHost` ABI v1 plugin runtime, plugin context-budget measurement and storage management, TurboPaseo binary wire transport (TP3), and warm-standby daemon handover.
