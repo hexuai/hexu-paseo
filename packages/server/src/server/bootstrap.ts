@@ -2875,6 +2875,7 @@ async function assemblePaseoDaemon({
       // model loading doesn't block the server from accepting connections.
       speechService.start();
       scriptHealthMonitor.start();
+      daemonConfigStore.startWatching();
     } catch (error) {
       stopping = true;
       // First, as in stop(): the resumes not yet started stay owed to the next start.
@@ -2924,6 +2925,7 @@ async function assemblePaseoDaemon({
   const stop = async (options?: { keepTerminals?: boolean; keepAgents?: boolean }) => {
     stopping = true;
     try {
+      await daemonConfigStore.stopWatching();
       // First, so nothing below starts another resume or releases messages waiting for one.
       restartRecovery.close();
       const keepTerminals = options?.keepTerminals === true;

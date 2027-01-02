@@ -677,6 +677,7 @@ export function loadPersistedConfig(paseoHome: string, logger?: LoggerLike): Per
 export async function loadPersistedConfigAsync(
   paseoHome: string,
   logger?: LoggerLike,
+  { initializeIfMissing = true } = {},
 ): Promise<PersistedConfig> {
   const log = getLogger(logger);
   const configPath = getConfigPath(paseoHome);
@@ -685,7 +686,7 @@ export async function loadPersistedConfigAsync(
   try {
     raw = await readFile(configPath, "utf-8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+    if (!initializeIfMissing || (error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw new Error(
         `[Config] Failed to read ${configPath}: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
