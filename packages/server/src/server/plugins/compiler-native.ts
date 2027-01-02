@@ -15,7 +15,11 @@ import {
 import { availableParallelism } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { NATIVE_PLUGIN_CACHE_ENV } from "./native-sidecar.js";
+import {
+  resolveNativePluginCache,
+  resolveNativePluginRuntime,
+  withNativeRuntimePath,
+} from "./native-sidecar.js";
 
 const OUTPUT_LIMIT = 4_000;
 /** Built executables kept in the cache, newest first. */
@@ -46,8 +50,8 @@ export function nativePluginExecutableName(
  */
 export async function compileNativePlugin(
   bundle: string,
-  runtime = path.dirname(process.execPath),
-  cache = process.env[NATIVE_PLUGIN_CACHE_ENV],
+  runtime = resolveNativePluginRuntime(),
+  cache = resolveNativePluginCache(),
 ): Promise<string> {
   const revision = await readFile(path.join(runtime, "revision"), "utf8");
   const isWin = process.platform === "win32";
@@ -56,7 +60,6 @@ export async function compileNativePlugin(
   const prebuilt = path.join(runtime, NATIVE_PLUGIN_PREBUILT_DIR, fileName);
   if (await exists(prebuilt)) return prebuilt;
 
-  if (!cache) throw new Error(`${NATIVE_PLUGIN_CACHE_ENV} is not set`);
   const executable = path.join(cache, fileName);
   if (await exists(executable)) return executable;
 
@@ -138,7 +141,7 @@ function runPorffor(porffor: string, work: string, output: string): Promise<void
     const child = spawn(porffor, args, {
       cwd: work,
       // Porffor caches objects and dependencies under HOME.
-      env: { ...process.env, HOME: work, USERPROFILE: work, TMPDIR: work },
+      env: withNativeRuntimePath({ ...process.env, HOME: work, USERPROFILE: work, TMPDIR: work }),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let log = "";

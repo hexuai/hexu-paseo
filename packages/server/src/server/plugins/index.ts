@@ -985,8 +985,8 @@ export class PluginService {
   }
 
   /**
-   * Starts built-ins and configured plugins together. Built-ins publish first, in loader order, then
-   * configured plugins in config order.
+   * Starts built-ins and configured plugins together. Configured plugins publish independently
+   * once the built-ins have claimed their IDs and contributions.
    */
   private async startBootPlugins(
     configuredIds: readonly string[],
@@ -1011,26 +1011,27 @@ export class PluginService {
       completed.clear();
     };
 
-    // Configured plugins enter the compiler queue first. Their contributions still publish
-    // after the built-ins to preserve ownership of built-in IDs.
+    // Keep built-in precedence without making configured plugins wait on each other.
     const builtins = Promise.resolve().then(() => this.startBuiltinPlugins(announceProviders));
-    const configured = startInPublishOrder({
-      items: configuredIds,
-      after: builtins,
-      start: async (pluginId, publishTurn) => {
-        this.startingPlugins.add(pluginId);
-        const starting = (async () => {
-          if (this.builtinPluginIds.has(pluginId)) await publishTurn;
-          await this.startConfigured(pluginId, { publishTurn, announceProviders });
-        })().finally(() => {
-          this.startingPlugins.delete(pluginId);
-          if (publishImmediately) this.notify(pluginId);
-          else completed.add(pluginId);
-        });
-        if (requiredIds.has(pluginId)) required.push(starting);
-        await starting;
-      },
+    const publishTurn = Promise.allSettled([builtins]);
+    const configuredStarts = configuredIds.map((pluginId) => {
+      this.startingPlugins.add(pluginId);
+      const starting = (async () => {
+        if (this.builtinPluginIds.has(pluginId)) await publishTurn;
+        await this.startConfigured(pluginId, { publishTurn, announceProviders });
+      })().finally(() => {
+        this.startingPlugins.delete(pluginId);
+        if (publishImmediately) this.notify(pluginId);
+        else completed.add(pluginId);
+      });
+      if (requiredIds.has(pluginId)) required.push(starting);
+      return starting;
     });
+    const configured = (async () => {
+      const outcomes = await Promise.allSettled(configuredStarts);
+      const failed = outcomes.find((outcome) => outcome.status === "rejected");
+      if (failed) throw failed.reason;
+    })();
     const all = Promise.all([builtins, configured]).finally(flush);
     await this.waitForStarts(all, required);
     // Once clients can connect, each completed plugin is usable even during a cold start.

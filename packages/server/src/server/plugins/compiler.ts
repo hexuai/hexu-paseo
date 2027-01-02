@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import pLimit, { type LimitFunction } from "p-limit";
 import { ZodError } from "zod";
 import type * as build from "./compiler-build.js";
+import { compileNativePlugin } from "./compiler-native.js";
 import { isNativeBuild, spawnNativeCompiler } from "./native-sidecar.js";
 import type { PluginManifest } from "./manifest.js";
 import type { CompilerReply } from "./compiler-worker.js";
@@ -31,9 +32,7 @@ interface TaskResult {
 
 const IDLE_TIMEOUT_MS = 1_000;
 // Each worker holds a TypeScript heap and daemons run under a memory cap: do not scale with CPUs.
-// Native builds share one cache/build directory so Porffor reuses compiled SDK objects across
-// plugins, and Porffor already parallelizes across CPU cores, so native builds run one worker at
-// a time.
+// Native bundling workers have a higher startup cost and are recycled after each task.
 const DEFAULT_POOL_SIZE = 2;
 const NATIVE_POOL_SIZE = 1;
 
@@ -51,8 +50,20 @@ export class PluginCompiler {
   private readonly freeSlots: CompilerSlot[];
   private readonly accepted = new Set<Promise<unknown>>();
 
-  constructor(options: { forkWorker?: typeof fork; poolSize?: number; native?: boolean } = {}) {
+  private readonly resolveNativeBundle: ((bundle: string) => Promise<string>) | undefined;
+
+  constructor(
+    options: {
+      forkWorker?: typeof fork;
+      poolSize?: number;
+      native?: boolean;
+      resolveNativeBundle?: (bundle: string) => Promise<string>;
+    } = {},
+  ) {
     const native = options.native ?? isNativeBuild();
+    this.resolveNativeBundle = native
+      ? (options.resolveNativeBundle ?? compileNativePlugin)
+      : undefined;
     const poolSize = options.poolSize ?? (native ? NATIVE_POOL_SIZE : DEFAULT_POOL_SIZE);
     this.limit = pLimit(poolSize);
     this.slots = Array.from(
@@ -63,13 +74,20 @@ export class PluginCompiler {
   }
 
   run<T extends CompilerTask>(task: T, onLog?: CompilerLog): Promise<TaskResult[T["kind"]]> {
-    const result = this.limit(async () => {
+    const bundled = this.limit(async () => {
       const slot = this.freeSlots.pop()!;
       try {
         return await slot.run(task, onLog);
       } finally {
         this.freeSlots.push(slot);
       }
+    });
+    // Release the esbuild slot before checking the executable cache or waiting for Porffor.
+    const result = bundled.then(async (value) => {
+      if (this.resolveNativeBundle && value && value.serverBundle !== null) {
+        return { ...value, serverBundle: await this.resolveNativeBundle(value.serverBundle) };
+      }
+      return value;
     });
     this.accepted.add(result);
     const forget = () => this.accepted.delete(result);
@@ -101,8 +119,7 @@ class CompilerSlot {
     try {
       return await this.runOnce(task, onLog);
     } catch (error) {
-      // Native compilation is idempotent and runs in a Porffor worker; retry once on a fresh
-      // worker if the compiler process crashes unexpectedly.
+      // Bundling is idempotent. Retry once if a native bundling worker crashes.
       if (this.native && task.kind !== "prepare" && error instanceof CompilerWorkerExitError) {
         return await this.runOnce(task, onLog);
       }
@@ -125,8 +142,7 @@ class CompilerSlot {
     } finally {
       if (this.worker === worker) {
         if (this.native) {
-          // Retire native compiler workers after each build so Porffor heap never accumulates
-          // across sequential plugin compilations on startup.
+          // Retire the native worker after each task to release its heap.
           this.stopWorker(worker);
           await this.stopping;
         } else {

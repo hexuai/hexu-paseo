@@ -12,7 +12,6 @@ import {
 } from "./plugin-sdk-specifiers.js";
 
 import { loadEsbuild, SERVER_HOST_MODULES } from "./compiler-esbuild.js";
-import { compileNativePlugin } from "./compiler-native.js";
 import { isNativeBuild } from "./native-sidecar.js";
 
 type PluginBuildTarget = "client" | "server";
@@ -362,7 +361,7 @@ function checkSharedDependencies(inputs: Metafile["inputs"], pluginDirectory: st
   }
 }
 
-/** Returns the wrapped bundle, or the plugin executable for a native build's server target. */
+/** Returns the wrapped bundle, or ESM input for native server compilation. */
 async function compileTarget(entryPath: string, target: PluginBuildTarget): Promise<string> {
   const { build } = loadEsbuild();
   const native = target === "server" && isNativeBuild();
@@ -407,7 +406,7 @@ async function compileTarget(entryPath: string, target: PluginBuildTarget): Prom
   checkSharedDependencies(result.metafile.inputs, pluginDirectory);
   const output = result.outputFiles[0]?.text;
   if (!output) throw new Error(`Plugin ${target} compilation produced no output`);
-  if (native) return compileNativePlugin(output);
+  if (native) return output;
   const hermesSafe = fixHermesInteropLoopBinding(output);
   let prepared = hermesSafe;
   if (target === "client") prepared = await minifyClientBundle(hermesSafe);

@@ -17,6 +17,7 @@ import {
   resolveExistingAsarUnpackedEsbuildBinary,
   unpackedEsbuildBinaryFromPackageDir,
 } from "./compiler.js";
+import { compileNativePlugin, nativePluginExecutableName } from "./compiler-native.js";
 
 const asarEsbuildDir = path.join("Resources", "app.asar", "node_modules", "esbuild");
 const temporaryDirectories: string[] = [];
@@ -1379,6 +1380,63 @@ process.on("message", (message) => {
     expect(observed.workers.map(hasExited)).toEqual([true, true]);
     expect(await results).toEqual([compiled, compiled, compiled]);
   }, 30_000);
+
+  it("resolves prebuilt and cached executables while a native compile is blocked", async () => {
+    const runtime = await mkdtemp(path.join(tmpdir(), "paseo-native-compiler-"));
+    temporaryDirectories.push(runtime);
+    const modulePath = path.join(runtime, "worker.mjs");
+    await writeFile(
+      modulePath,
+      `
+process.on("message", ({ entries }) => {
+  process.send({ kind: "result", value: { clientBundle: null, serverBundle: entries.server } });
+});
+`,
+    );
+    const prebuilt = path.join(runtime, "prebuilt");
+    const cache = path.join(runtime, "cache");
+    await mkdir(prebuilt);
+    await mkdir(cache);
+    await writeFile(path.join(runtime, "revision"), "revision");
+    const prebuiltPath = path.join(prebuilt, nativePluginExecutableName("revision", "prebuilt"));
+    const cachedPath = path.join(cache, nativePluginExecutableName("revision", "cached"));
+    await writeFile(prebuiltPath, "prebuilt executable");
+    await writeFile(cachedPath, "cached executable");
+
+    const compiling = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<string>();
+    const compiler = new PluginCompiler({
+      native: true,
+      forkWorker: (_modulePath, args, options) =>
+        fork(modulePath, args, { ...options, execArgv: [] }),
+      resolveNativeBundle: (bundle) => {
+        if (bundle === "cold") {
+          compiling.resolve();
+          return release.promise;
+        }
+        return compileNativePlugin(bundle, runtime, cache);
+      },
+    });
+    const compile = (server: string) =>
+      compiler.run({ kind: "entries", entries: { client: null, server } });
+
+    const cold = compile("cold");
+    try {
+      await Promise.race([compiling.promise, cold]);
+      const warm = Promise.all([compile("prebuilt"), compile("cached")]);
+      // The cold compile can finish only in finally, after both warm plugins have resolved.
+      await expect
+        .poll(() => Promise.race([warm, null]), { timeout: 10_000 })
+        .toEqual([
+          { clientBundle: null, serverBundle: prebuiltPath },
+          { clientBundle: null, serverBundle: cachedPath },
+        ]);
+    } finally {
+      release.resolve("cold executable");
+      await compiler.close();
+    }
+    await expect(cold).resolves.toMatchObject({ serverBundle: "cold executable" });
+  }, 20_000);
 
   it("serializes native builds, recycles the worker per task, and retries once after a crash", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "paseo-native-compiler-retry-"));
