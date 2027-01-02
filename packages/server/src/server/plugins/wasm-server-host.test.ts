@@ -1,9 +1,11 @@
 import { readFile, symlink, writeFile } from "node:fs/promises";
 import { createTempDir } from "../../test-utils/temp-dir.js";
 import path from "node:path";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { readPluginManifest, type PluginManifest } from "./manifest.js";
 import { PluginSettingsStore } from "./settings/index.js";
+import { DaemonEventBus } from "../events/bus.js";
+import type { WasmReply } from "./wasm-server-process.js";
 import { WasmServerHost } from "./wasm-server-host.js";
 
 let dir: string;
@@ -416,7 +418,7 @@ test("dispatches event micro-batches through hexu_eval_v1 using the standard 1-k
         payload: { status: "idle" },
       },
     ]),
-  ).rejects.toThrow(/exceeds batch max seq/);
+  ).rejects.toThrow(/must acknowledge an event in the batch/);
 
   // Explicit lag control delivery works via the same single serial lane.
   const lagResult = await guest.dispatchLagControl("sub-1", {
@@ -430,4 +432,76 @@ test("dispatches event micro-batches through hexu_eval_v1 using the standard 1-k
     resyncToken: "tok-1",
   });
   expect(lagResult.ackSeq).toBe(7);
+});
+
+test.each([
+  ["missing ACK", { emit: [] }, undefined, /ackSeq/],
+  ["zero progress", { ackSeq: 6 }, undefined, /ackSeq/],
+  ["invalid topic", { ackSeq: 7, emit: [{ topic: "bad.*" }] }, undefined, /Invalid segment/],
+  [
+    "oversize emit",
+    {
+      ackSeq: 7,
+      emit: [{ topic: "custom.probe.large", payload: Array(20).fill("é".repeat(900)) }],
+    },
+    undefined,
+    /size|bytes/i,
+  ],
+  [
+    "stale incarnation",
+    { ackSeq: 7 },
+    () => {
+      throw new Error("incarnation changed");
+    },
+    /incarnation/,
+  ],
+  [
+    "hop limit",
+    { ackSeq: 7, emit: [{ topic: "custom.probe.deep" }] },
+    () => {
+      const bus = new DaemonEventBus({ maxCausalDepth: 1 });
+      bus.registerPluginPolicy("probe", { publishes: ["custom.probe.>"] });
+      bus.validatePublish({
+        topic: "custom.probe.deep",
+        source: { kind: "plugin", pluginId: "probe" },
+        causalDepth: 2,
+      });
+    },
+    /causal hop depth/i,
+  ],
+] as const)("leaves KV unchanged after %s", async (_label, output, validate, error) => {
+  const statePath = path.join(dir, "wasm-kv.json");
+  const originalState = '[["count","1"]]';
+  await writeFile(statePath, originalState);
+  const guest = await load(binary());
+  const exchange = vi
+    .spyOn(guest as unknown as { exchange: () => Promise<WasmReply> }, "exchange")
+    .mockResolvedValue({
+      response: JSON.stringify({ output }),
+      state: '[["count","2"]]',
+    });
+  try {
+    await expect(
+      guest.dispatchEvents(
+        "sub-1",
+        [
+          {
+            seq: 7,
+            eventId: "evt_7",
+            topic: "agent.turn.finished",
+            source: { kind: "daemon" },
+            occurredAtMs: 0,
+            schemaVersion: 1,
+            redaction: "metadata_only",
+            payload: {},
+          },
+        ],
+        undefined,
+        validate,
+      ),
+    ).rejects.toThrow(error);
+    expect(await readFile(statePath, "utf8")).toBe(originalState);
+  } finally {
+    exchange.mockRestore();
+  }
 });

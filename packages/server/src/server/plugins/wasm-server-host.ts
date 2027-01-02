@@ -1,10 +1,15 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
+import { open, realpath, rename } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import type { EventEnvelope, EventLaggedFrame } from "@getpaseo/protocol/events";
+import {
+  EVENT_TOPIC_MAX_BYTES,
+  type EventEnvelope,
+  type EventLaggedFrame,
+} from "@getpaseo/protocol/events";
+import { sanitizeEventPayload } from "../events/redaction.js";
 import { validateEventTopic } from "../events/topics.js";
 import { writeFileAtomic } from "../atomic-file.js";
 import { agentToolMetadataSchema, type AgentToolMetadata } from "./agent-tools.js";
@@ -20,8 +25,18 @@ import {
 import type { PluginSettingsStore } from "./settings/index.js";
 import type { WasmReply, WasmRequest } from "./wasm-server-process.js";
 
+const WASM_REQUEST_MAX_BYTES = 512 * 1024;
+export const WASM_EVENT_BATCH_MAX_BYTES = WASM_REQUEST_MAX_BYTES - 4 * 1024;
+
+export function encodeWasmEventBatch(
+  subscriptionId: string,
+  events: readonly EventEnvelope[],
+): string {
+  return JSON.stringify({ kind: "event", subscriptionId, events });
+}
+
 const wasmEventEmitSchema = z.object({
-  topic: z.string().min(1).max(128),
+  topic: z.string().min(1).max(EVENT_TOPIC_MAX_BYTES),
   payload: z.unknown().optional(),
   workspaceId: z.string().min(1).max(128).optional(),
   agentId: z.string().min(1).max(128).optional(),
@@ -290,78 +305,50 @@ export class WasmServerHost {
     }
   }
 
-  /**
-   * Pushes a micro-batch of matching event envelopes into `hexu_eval_v1` on the single serial
-   * lane (0.00 Hz idle, zero background threads), validates the 1-key `{ output: { ackSeq, emit } }`
-   * envelope BEFORE committing KV state, and enforces `ackSeq <= batchMaxSeq`.
-   */
   async dispatchEvents(
     subscriptionId: string,
     events: readonly EventEnvelope[],
     signal?: AbortSignal,
-  ): Promise<WasmEventEvalResult> {
-    if (events.length === 0) return { emit: [] };
-    if (this.stopped || this.queued >= 32) throw new Error("WASM plugin stopped or busy");
-    const batchMaxSeq = events[events.length - 1].seq;
-    const request = JSON.stringify({
-      kind: "event",
-      subscriptionId,
-      events,
-    });
-    if (Buffer.byteLength(request) > 512 * 1024) {
-      throw new Error("WASM event batch too large");
-    }
-    this.queued++;
-    const task = this.tail.then(async () => {
-      if (this.stopped) throw new Error("WASM plugin stopped");
-      signal?.throwIfAborted();
-      const reply = await this.exchange(request, signal);
-      // Validate response envelope, schema, ackSeq bounds, and emitted topics BEFORE committing KV.
-      const result = parseReply(reply);
-      if ("error" in result) throw new Error(result.error);
-      const parsed = wasmEventEvalOutputSchema.parse(result.output);
-      if (parsed.ackSeq !== undefined && parsed.ackSeq > batchMaxSeq) {
-        throw new Error(`WASM ackSeq ${parsed.ackSeq} exceeds batch max seq ${batchMaxSeq}`);
-      }
-      for (const emitted of parsed.emit ?? []) {
-        validateEventTopic(emitted.topic);
-      }
-      signal?.throwIfAborted();
-      if (reply.state && this.statePath && reply.state !== this.state) {
-        await writeFileAtomic(this.statePath, reply.state, {
-          open: (file) => open(file, "wx", 0o600),
-        });
-        this.state = reply.state;
-      }
-      return {
-        ...(parsed.ackSeq !== undefined ? { ackSeq: parsed.ackSeq } : {}),
-        emit: parsed.emit ?? [],
-      };
-    });
-    this.tail = task.then(
-      () => undefined,
-      () => undefined,
+    validate?: (emits: readonly WasmEventEmitItem[]) => void,
+  ): Promise<WasmEventEvalResult & { readonly ackSeq: number }> {
+    return this.dispatchEventRequest(
+      encodeWasmEventBatch(subscriptionId, events),
+      (ackSeq) => {
+        if (ackSeq === undefined || !events.some((event) => event.seq === ackSeq)) {
+          throw new Error(`WASM ackSeq ${ackSeq} must acknowledge an event in the batch`);
+        }
+        return ackSeq;
+      },
+      signal,
+      validate,
     );
-    return task.finally(() => {
-      this.queued--;
-    });
   }
 
-  /**
-   * Delivers an explicit lag control notification into `hexu_eval_v1` so a WASM plugin never
-   * misses a slow-consumer or overflow gap silently.
-   */
   async dispatchLagControl(
     subscriptionId: string,
     lagged: EventLaggedFrame,
     signal?: AbortSignal,
+    validate?: (emits: readonly WasmEventEmitItem[]) => void,
   ): Promise<WasmEventEvalResult> {
+    return this.dispatchEventRequest(
+      JSON.stringify({ kind: "control", subscriptionId, control: lagged }),
+      (ackSeq) => ackSeq,
+      signal,
+      validate,
+    );
+  }
+
+  private async dispatchEventRequest<T extends number | undefined>(
+    request: string,
+    validateAck: (ackSeq: number | undefined) => T,
+    signal?: AbortSignal,
+    validate?: (emits: readonly WasmEventEmitItem[]) => void,
+  ): Promise<{ ackSeq: T; emit: readonly WasmEventEmitItem[] }> {
     if (this.stopped || this.queued >= 32) throw new Error("WASM plugin stopped or busy");
-    const request = JSON.stringify({
-      kind: "control",
-      subscriptionId,
-      control: lagged,
-    });
+    if (Buffer.byteLength(request) > WASM_REQUEST_MAX_BYTES) {
+      throw new Error("WASM event request too large");
+    }
+
     this.queued++;
     const task = this.tail.then(async () => {
       if (this.stopped) throw new Error("WASM plugin stopped");
@@ -370,20 +357,29 @@ export class WasmServerHost {
       const result = parseReply(reply);
       if ("error" in result) throw new Error(result.error);
       const parsed = wasmEventEvalOutputSchema.parse(result.output);
-      for (const emitted of parsed.emit ?? []) {
+      const ackSeq = validateAck(parsed.ackSeq);
+      const emit = parsed.emit ?? [];
+      for (const emitted of emit) {
         validateEventTopic(emitted.topic);
+        sanitizeEventPayload(emitted.payload, { strictSizeCap: true });
       }
-      signal?.throwIfAborted();
+      const assertCommitAllowed = () => {
+        if (this.stopped) throw new Error("WASM plugin stopped");
+        signal?.throwIfAborted();
+        validate?.(emit);
+      };
+      assertCommitAllowed();
       if (reply.state && this.statePath && reply.state !== this.state) {
         await writeFileAtomic(this.statePath, reply.state, {
           open: (file) => open(file, "wx", 0o600),
+          rename: (source, destination) => {
+            assertCommitAllowed();
+            return rename(source, destination);
+          },
         });
         this.state = reply.state;
       }
-      return {
-        ...(parsed.ackSeq !== undefined ? { ackSeq: parsed.ackSeq } : {}),
-        emit: parsed.emit ?? [],
-      };
+      return { ackSeq, emit };
     });
     this.tail = task.then(
       () => undefined,
@@ -420,7 +416,8 @@ export class WasmServerHost {
     const handler = this.settings?.handlers.get(name);
     // Host settings validate the map itself, without a guest RPC envelope.
     const request = handler ? "" : JSON.stringify({ method: name, input: input ?? {} });
-    if (Buffer.byteLength(request) > 512 * 1024) throw new Error("WASM request too large");
+    if (Buffer.byteLength(request) > WASM_REQUEST_MAX_BYTES)
+      throw new Error("WASM request too large");
     this.validators.get(name)?.parse(input ?? {});
     this.queued++;
     const task = this.tail.then(async () => {

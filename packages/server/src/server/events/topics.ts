@@ -1,7 +1,9 @@
-export const MAX_TOPIC_LENGTH = 128;
-export const MAX_TOPIC_SEGMENTS = 12;
+import { EVENT_TOPIC_MAX_BYTES } from "@getpaseo/protocol/events";
 
-const NORMAL_SEGMENT_RE = /^[a-z0-9][a-z0-9_-]*$/;
+export const MAX_TOPIC_LENGTH = EVENT_TOPIC_MAX_BYTES;
+export const MAX_TOPIC_SEGMENTS = 16;
+
+const NORMAL_SEGMENT_RE = /^[a-z0-9_-]+$/;
 
 export class InvalidEventTopicError extends Error {
   readonly code = "invalid_topic" as const;
@@ -22,19 +24,23 @@ export class InvalidEventPatternError extends Error {
 }
 
 /**
- * Validates a concrete public pub/sub topic: lowercase ASCII dot-segments with 2..12 segments.
+ * Validates a concrete public pub/sub topic: lowercase ASCII dot-segments with 1..16 segments.
  * Private unicast RPC channels never travel through the public pub/sub router.
  */
 export function validateEventTopic(topic: string): string[] {
-  if (typeof topic !== "string" || topic.length === 0 || topic.length > MAX_TOPIC_LENGTH) {
+  if (
+    typeof topic !== "string" ||
+    topic.length === 0 ||
+    Buffer.byteLength(topic) > MAX_TOPIC_LENGTH
+  ) {
     throw new InvalidEventTopicError(
-      `Event topic must be a non-empty string up to ${MAX_TOPIC_LENGTH} characters`,
+      `Event topic must be a non-empty string up to ${MAX_TOPIC_LENGTH} bytes`,
     );
   }
   const segments = topic.split(".");
-  if (segments.length < 2 || segments.length > MAX_TOPIC_SEGMENTS) {
+  if (segments.length > MAX_TOPIC_SEGMENTS) {
     throw new InvalidEventTopicError(
-      `Event topic "${topic}" must have between 2 and ${MAX_TOPIC_SEGMENTS} dot-separated segments`,
+      `Event topic "${topic}" must have between 1 and ${MAX_TOPIC_SEGMENTS} dot-separated segments`,
     );
   }
   for (const segment of segments) {
@@ -58,30 +64,23 @@ export interface CompiledEventPattern {
 /**
  * Validates and compiles a NATS-style topic subscription pattern:
  * - Exact dot-segments (lowercase ASCII)
- * - `*` for single-segment wildcard in interior positions (e.g. `agent.*.started`)
- * - `>` (and `**` alias) as trailing subtree wildcard matching 1+ segments (e.g. `agent.>`, `>`)
- * - Trailing `.*` suffix (or bare `*`) cleanly aliases to trailing subtree `>` so
- *   `agent.*`, `workspace.*`, `custom.<id>.*`, and `*` match full subtrees naturally.
+ * - `*` matches exactly one segment.
+ * - A final `>` matches one or more remaining segments.
  */
 export function compileEventPattern(pattern: string): CompiledEventPattern {
-  if (typeof pattern !== "string" || pattern.length === 0 || pattern.length > MAX_TOPIC_LENGTH) {
+  if (
+    typeof pattern !== "string" ||
+    pattern.length === 0 ||
+    Buffer.byteLength(pattern) > MAX_TOPIC_LENGTH
+  ) {
     throw new InvalidEventPatternError(
-      `Event pattern must be a non-empty string up to ${MAX_TOPIC_LENGTH} characters`,
+      `Event pattern must be a non-empty string up to ${MAX_TOPIC_LENGTH} bytes`,
     );
   }
-  if (pattern === "*" || pattern === ">" || pattern === "**") {
-    return {
-      raw: pattern,
-      normalized: ">",
-      segments: [">"],
-      isExact: false,
-      hasTrailingSubtree: true,
-    };
-  }
   const rawSegments = pattern.split(".");
-  if (rawSegments.length < 2 || rawSegments.length > MAX_TOPIC_SEGMENTS) {
+  if (rawSegments.length > MAX_TOPIC_SEGMENTS) {
     throw new InvalidEventPatternError(
-      `Event pattern "${pattern}" must have between 2 and ${MAX_TOPIC_SEGMENTS} dot-separated segments`,
+      `Event pattern "${pattern}" must have between 1 and ${MAX_TOPIC_SEGMENTS} dot-separated segments`,
     );
   }
   const segments: string[] = [];
@@ -92,7 +91,7 @@ export function compileEventPattern(pattern: string): CompiledEventPattern {
     const seg = rawSegments[index];
     const isLast = index === rawSegments.length - 1;
 
-    if (seg === ">" || seg === "**") {
+    if (seg === ">") {
       if (!isLast) {
         throw new InvalidEventPatternError(
           `Subtree wildcard "${seg}" is only allowed as the final segment in "${pattern}"`,
@@ -106,12 +105,7 @@ export function compileEventPattern(pattern: string): CompiledEventPattern {
 
     if (seg === "*") {
       hasWildcard = true;
-      if (isLast) {
-        segments.push(">");
-        hasTrailingSubtree = true;
-      } else {
-        segments.push("*");
-      }
+      segments.push("*");
       continue;
     }
 
@@ -191,7 +185,7 @@ function isTrieNodeEmpty<T>(node: TrieNode<T>): boolean {
 
 /**
  * High-performance NATS-style routing index combining an O(1) exact topic map with a
- * bounded-depth segment trie for wildcard patterns (`*`, `>`, `**`, `.*`).
+ * bounded-depth segment trie for wildcard patterns (`*`, `>`).
  */
 export class TopicSubscriptionIndex<T> {
   private readonly exact = new Map<string, Set<T>>();

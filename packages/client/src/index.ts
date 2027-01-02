@@ -1,3 +1,4 @@
+import type { EventSequence } from "@getpaseo/protocol/events";
 export type { TerminalReplayEvent, TerminalStreamEvent } from "./terminal-stream-router.js";
 import type { AgentAddress } from "@getpaseo/protocol/addresses";
 import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
@@ -1184,14 +1185,14 @@ export interface PaseoAccessActions {
 }
 
 export interface PaseoEventBusSubscribeOptions {
-  readonly sinceSeq?: number;
-  readonly afterSeq?: number;
+  readonly sinceSeq?: EventSequence;
+  readonly afterSeq?: EventSequence;
   readonly busEpoch?: string;
   readonly scopeFilterFingerprint?: string;
   readonly cursor?: EventCursor;
   readonly workspaceId?: string;
   readonly agentId?: string;
-  readonly onLagged?: (lagged: EventLaggedFrame) => void;
+  readonly onLagged?: (lagged: EventLaggedFrame, cursor?: EventCursor) => void;
   readonly signal?: AbortSignal;
 }
 
@@ -1202,10 +1203,11 @@ export interface PaseoEventBusSubscription {
     readonly generation: number;
     readonly scopeFilterFingerprint: string;
     readonly patterns: readonly string[];
+    readonly cursor?: EventCursor;
     readonly ring: EventRingStats;
   }>;
   ack(
-    deliveredSeq: number,
+    deliveredSeq: EventSequence,
     options?: { readonly resyncComplete?: boolean; readonly resyncToken?: string },
   ): Promise<EventCursor>;
   unsubscribe(): Promise<void>;
@@ -1220,8 +1222,8 @@ export interface PaseoEventsActions {
   }>;
   list(options?: {
     readonly pattern?: string;
-    readonly sinceSeq?: number;
-    readonly afterSeq?: number;
+    readonly sinceSeq?: EventSequence;
+    readonly afterSeq?: EventSequence;
     readonly busEpoch?: string;
     readonly scopeFilterFingerprint?: string;
     readonly cursor?: EventCursor;
@@ -1243,9 +1245,9 @@ export interface PaseoEventsActions {
   ack(input: {
     readonly subscriptionId: string;
     readonly busEpoch: string;
-    readonly generation?: number;
+    readonly generation: number;
     readonly scopeFilterFingerprint?: string;
-    readonly deliveredSeq: number;
+    readonly deliveredSeq: EventSequence;
     readonly resyncComplete?: boolean;
     readonly resyncToken?: string;
   }): Promise<EventCursor>;
@@ -1482,6 +1484,8 @@ export function createPaseoApi(
     list: (options) => daemonClient.eventsList(options),
     subscribe: (pattern, handler, options) => {
       const patterns = Array.isArray(pattern) ? [...pattern] : [pattern];
+      let resumeCursor = options?.cursor;
+      let cursorRevision = 0;
       const observation = ownObservation(() =>
         daemonClient.observeEventBus({
           patterns,
@@ -1490,6 +1494,7 @@ export function createPaseoApi(
           busEpoch: options?.busEpoch,
           scopeFilterFingerprint: options?.scopeFilterFingerprint,
           cursor: options?.cursor,
+          getResumeCursor: () => resumeCursor,
           workspaceId: options?.workspaceId,
           agentId: options?.agentId,
           signal: options?.signal,
@@ -1501,6 +1506,8 @@ export function createPaseoApi(
       let activeFingerprint: string | null = null;
       const stopListening = observation.subscribe({
         snapshot: (snap) => {
+          resumeCursor = snap.cursor ?? resumeCursor;
+          cursorRevision++;
           activeEpoch = snap.busEpoch;
           activeSubId = snap.subscriptionId;
           activeGeneration = snap.generation;
@@ -1510,29 +1517,33 @@ export function createPaseoApi(
           if (message.type === "events.event") {
             handler(message.payload.event);
           } else if (message.type === "events.control") {
-            options?.onLagged?.({
-              kind: message.payload.kind,
-              reason: message.payload.reason,
-              busEpoch: message.payload.busEpoch,
-              dropped: message.payload.dropped,
-              nextSeq: message.payload.nextSeq,
-              resyncRequired: message.payload.resyncRequired,
-            });
+            resumeCursor = message.payload.cursor ?? resumeCursor;
+            cursorRevision++;
+            options?.onLagged?.(
+              {
+                kind: message.payload.kind,
+                reason: message.payload.reason,
+                busEpoch: message.payload.busEpoch,
+                dropped: message.payload.dropped,
+                nextSeq: message.payload.nextSeq,
+                resyncRequired: message.payload.resyncRequired,
+                lagCounter: message.payload.lagCounter,
+                resyncToken: message.payload.resyncToken,
+              },
+              message.payload.cursor,
+            );
           }
         },
       });
       return {
         ready: observation.ready.then((snap) => {
-          activeEpoch = snap.busEpoch;
-          activeSubId = snap.subscriptionId;
-          activeGeneration = snap.generation;
-          activeFingerprint = snap.scopeFilterFingerprint;
           return {
             subscriptionId: snap.subscriptionId,
             busEpoch: snap.busEpoch,
             generation: snap.generation,
             scopeFilterFingerprint: snap.scopeFilterFingerprint,
             patterns: snap.patterns,
+            cursor: snap.cursor,
             ring: snap.ring,
           };
         }),
@@ -1542,6 +1553,7 @@ export function createPaseoApi(
           const busEpoch = activeEpoch ?? snap!.busEpoch;
           const generation = activeGeneration ?? snap!.generation;
           const scopeFilterFingerprint = activeFingerprint ?? snap!.scopeFilterFingerprint;
+          const revision = cursorRevision;
           const res = await daemonClient.eventsAck({
             subscriptionId,
             busEpoch,
@@ -1551,7 +1563,14 @@ export function createPaseoApi(
             resyncComplete: ackOptions?.resyncComplete,
             resyncToken: ackOptions?.resyncToken,
           });
-          activeGeneration = res.generation;
+          // A reconnect may have installed another subscription while the ACK was in flight.
+          if (activeSubId === subscriptionId) {
+            activeGeneration = res.generation;
+            if (cursorRevision === revision) {
+              resumeCursor = res.cursor;
+              cursorRevision++;
+            }
+          }
           return res.cursor;
         },
         unsubscribe: async () => {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DaemonEventBus,
   EventAccessDeniedError,
@@ -7,6 +7,10 @@ import {
   EventPayloadTooLargeError,
   EventQuotaExceededError,
   InvalidEventTopicError,
+  InvalidEventPatternError,
+  compileEventPattern,
+  computeEventFilterFingerprint,
+  validateEventTopic,
   UnicastRpcError,
   UnicastRpcRouter,
   createDaemonEventBridge,
@@ -18,7 +22,7 @@ import {
 import type { EventEnvelope, EventLaggedFrame } from "@getpaseo/protocol/events";
 
 describe("DaemonEventBus topic matching & routing", () => {
-  it("supports NATS-style exact, single-segment *, trailing >, **, and .* suffix matching", () => {
+  it("matches exact topics and strict NATS wildcards", () => {
     expect(matchesEventPattern("agent.turn.started", "agent.turn.started")).toBe(true);
     expect(matchesEventPattern("agent.turn.started", "agent.turn.finished")).toBe(false);
 
@@ -29,24 +33,62 @@ describe("DaemonEventBus topic matching & routing", () => {
 
     expect(matchesEventPattern("agent.>", "agent.archived")).toBe(true);
     expect(matchesEventPattern("agent.>", "agent.turn.started")).toBe(true);
-    expect(matchesEventPattern("agent.**", "agent.turn.started")).toBe(true);
+    expect(() => compileEventPattern("agent.**")).toThrow(InvalidEventPatternError);
     expect(matchesEventPattern(">", "connector.health.changed")).toBe(true);
-    expect(matchesEventPattern("**", "system.egress.audit")).toBe(true);
+    expect(() => compileEventPattern("**")).toThrow(InvalidEventPatternError);
+    expect(() => compileEventPattern("agent.>.started")).toThrow(InvalidEventPatternError);
+    expect(matchesEventPattern("agent.>", "agent")).toBe(false);
 
     expect(matchesEventPattern("agent.*", "agent.archived")).toBe(true);
-    expect(matchesEventPattern("agent.*", "agent.turn.started")).toBe(true);
+    expect(matchesEventPattern("agent.*", "agent.turn.started")).toBe(false);
     expect(matchesEventPattern("custom.foo.*", "custom.foo.bar")).toBe(true);
-    expect(matchesEventPattern("custom.foo.*", "custom.foo.bar.baz")).toBe(true);
+    expect(matchesEventPattern("custom.foo.*", "custom.foo.bar.baz")).toBe(false);
     expect(matchesEventPattern("custom.foo.*", "custom.foobar.baz")).toBe(false);
-    expect(matchesEventPattern("*", "provider.fallback.triggered")).toBe(true);
+    expect(matchesEventPattern("*", "provider.fallback.triggered")).toBe(false);
+    expect(matchesEventPattern("*", "provider")).toBe(true);
+  });
+
+  it("enforces the canonical byte and segment boundaries", () => {
+    for (const value of ["a", "_start.-tail", "a".repeat(256), Array(16).fill("a").join(".")]) {
+      expect(validateEventTopic(value).join(".")).toBe(value);
+      expect(compileEventPattern(value).normalized).toBe(value);
+    }
+    for (const value of ["a".repeat(257), Array(17).fill("a").join("."), "é".repeat(128)]) {
+      expect(() => validateEventTopic(value)).toThrow(InvalidEventTopicError);
+      expect(() => compileEventPattern(value)).toThrow(InvalidEventPatternError);
+    }
+  });
+
+  it("canonicalizes unordered filter inputs and distinguishes star from a subtree", () => {
+    const permissions = ["daemon.read", "workspace.read"] as const;
+    const patterns = ["agent.*", "workspace.>"].map(compileEventPattern);
+    const first = computeEventFilterFingerprint({
+      patterns,
+      permissions,
+      workspaceScope: new Set(["w1", "w2"]),
+    });
+    expect(
+      computeEventFilterFingerprint({
+        patterns: [patterns[1], patterns[0], patterns[1]],
+        permissions: permissions.toReversed(),
+        workspaceScope: new Set(["w2", "w1"]),
+      }),
+    ).toBe(first);
+    expect(
+      computeEventFilterFingerprint({
+        patterns: [compileEventPattern("agent.>"), patterns[1]],
+        permissions,
+        workspaceScope: new Set(["w1", "w2"]),
+      }),
+    ).not.toBe(first);
   });
 
   it("rejects invalid topic syntax fail-closed", () => {
     const bus = new DaemonEventBus();
-    for (const bad of ["", "single", "Agent.Turn.Started", "agent..started", "_inbox.abc123"]) {
-      expect(() =>
-        bus.publish({ topic: bad, source: { kind: "daemon" }, payload: {} }),
-      ).toThrow(InvalidEventTopicError);
+    for (const bad of ["", "Agent.Turn.Started", "agent..started"]) {
+      expect(() => bus.publish({ topic: bad, source: { kind: "daemon" }, payload: {} })).toThrow(
+        InvalidEventTopicError,
+      );
     }
   });
 
@@ -134,8 +176,32 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
       lagCounter: 1,
     });
     expect(lags[0].resyncToken).toBeTruthy();
-    expect(events.map((e) => e.seq)).toEqual([3, 4, 5, 6]);
+    expect(events).toEqual([]);
     sub.unsubscribe();
+  });
+
+  it("replays all four full-ring frames when a callback rotates the ring", () => {
+    const bus = new DaemonEventBus({ capacity: 4 });
+    const publish = () => bus.publish({ topic: "agent.turn.started", source: { kind: "daemon" } });
+    for (let i = 0; i < 4; i++) publish();
+
+    const seen: number[] = [];
+    const onLagged = vi.fn();
+    const subscription = bus.subscribe({
+      patterns: ["agent.>"],
+      permissions: ["agent.read"],
+      sinceSeq: 0,
+      maxQueue: 2,
+      onEvent: ({ envelope }) => {
+        seen.push(envelope.seq);
+        if (envelope.seq === 1) publish();
+      },
+      onLagged,
+    });
+
+    expect(seen).toEqual([1, 2, 3, 4, 5]);
+    expect(onLagged).not.toHaveBeenCalled();
+    expect(subscription.ack(bus.busEpoch, 5, { generation: 0 }).deliveredSeq).toBe("5");
   });
 
   it("preserves strict FIFO ordering for later subscribers when an earlier subscriber publishes re-entrantly", () => {
@@ -145,7 +211,7 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
     let reentered = false;
 
     const subA = bus.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       permissions: ["agent.read"],
       onEvent: (frame) => {
         seenA.push(frame.envelope.seq);
@@ -161,7 +227,7 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
       },
     });
     const subB = bus.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       permissions: ["agent.read"],
       onEvent: (frame) => {
         seenB.push(frame.envelope.seq);
@@ -199,15 +265,15 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
     expect(sub.getDeliveredSeq()).toBe(1);
 
     // ACKing seq 4 (latestSeq) MUST fail because only seq 1 was delivered to this subscriber.
-    expect(() => sub.ack(bus.busEpoch, 4)).toThrow(EventCursorError);
-    expect(sub.ack(bus.busEpoch, 1).deliveredSeq).toBe(1);
+    expect(() => sub.ack(bus.busEpoch, 4, { generation: 0 })).toThrow(EventCursorError);
+    expect(sub.ack(bus.busEpoch, 1, { generation: 0 }).deliveredSeq).toBe("1");
     sub.unsubscribe();
   });
 
   it("rejects absent scopeFilterFingerprint on non-zero resume and detects busEpoch mismatch after restart", () => {
     const busA = new DaemonEventBus({ capacity: 32 });
     const subA = busA.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       permissions: ["agent.read"],
       onEvent: () => {},
     });
@@ -219,19 +285,20 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
         payload: { i },
       });
     }
-    const savedCursor = subA.ack(busA.busEpoch, 5);
+    const savedCursor = subA.ack(busA.busEpoch, 5, { generation: 0 });
     expect(savedCursor).toEqual({
       busEpoch: busA.busEpoch,
       generation: 0,
       scopeFilterFingerprint: subA.scopeFilterFingerprint,
-      deliveredSeq: 5,
+      deliveredSeq: "5",
+      needsSnapshot: false,
     });
     subA.unsubscribe();
 
     // Absent scopeFilterFingerprint on same bus with non-zero sinceSeq MUST fail-closed with filter_changed.
     const missingFpLags: EventLaggedFrame[] = [];
     const subMissingFp = busA.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       busEpoch: busA.busEpoch,
       sinceSeq: 3,
       permissions: ["agent.read"],
@@ -252,7 +319,7 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
     const resumedEvents: EventEnvelope[] = [];
     const resumedLags: EventLaggedFrame[] = [];
     const subB = busB.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       cursor: savedCursor,
       permissions: ["agent.read"],
       onEvent: (frame) => resumedEvents.push(frame.envelope),
@@ -262,7 +329,7 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
     expect(resumedLags).toHaveLength(1);
     expect(resumedLags[0].reason).toBe("epoch_mismatch");
     expect(resumedLags[0].busEpoch).toBe(busB.busEpoch);
-    expect(resumedEvents.map((e) => e.seq)).toEqual([1, 2]);
+    expect(resumedEvents).toEqual([]);
     subB.unsubscribe();
   });
 
@@ -272,7 +339,7 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
     const lags: EventLaggedFrame[] = [];
 
     const sub = bus.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       permissions: ["agent.read"],
       maxQueue: 1,
       canAccept: () => accepting,
@@ -296,25 +363,46 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
 
     accepting = true;
     sub.flush();
-    expect(sub.getDeliveredSeq()).toBe(3);
+    expect(sub.getDeliveredSeq()).toBe(0);
 
     // Stale first token MUST fail closed.
     expect(() =>
-      sub.ack(bus.busEpoch, 3, { resyncComplete: true, resyncToken: firstToken }),
+      sub.ack(bus.busEpoch, 3, { generation: 0, resyncComplete: true, resyncToken: firstToken }),
     ).toThrow(EventCursorError);
     expect(sub.isResyncRequired()).toBe(true);
 
     // Stale snapshotSeq (1 < cutSeq 3) MUST fail closed even with the current token!
     expect(() =>
-      sub.ack(bus.busEpoch, 1, { resyncComplete: true, resyncToken: secondToken }),
+      sub.ack(bus.busEpoch, 1, { generation: 0, resyncComplete: true, resyncToken: secondToken }),
     ).toThrow(EventCursorError);
     expect(sub.isResyncRequired()).toBe(true);
 
     // Current second token with snapshotSeq >= cutSeq succeeds, bumps generation, and clears resyncRequired.
-    const cursor = sub.ack(bus.busEpoch, 3, { resyncComplete: true, resyncToken: secondToken });
-    expect(cursor.deliveredSeq).toBe(3);
+    const cursor = sub.ack(bus.busEpoch, 3, {
+      generation: 0,
+      resyncComplete: true,
+      resyncToken: secondToken,
+    });
+    expect(cursor.deliveredSeq).toBe("3");
     expect(cursor.generation).toBe(1);
     expect(sub.isResyncRequired()).toBe(false);
+    for (const generation of [undefined, 0, 1]) {
+      expect(() =>
+        sub.ack(bus.busEpoch, 3, {
+          generation,
+          resyncComplete: true,
+          resyncToken: secondToken,
+        }),
+      ).toThrow(EventCursorError);
+    }
+    expect(() =>
+      sub.ack(bus.busEpoch, 3, {
+        generation: 1,
+        resyncToken: "unknown",
+      }),
+    ).toThrow(EventCursorError);
+    bus.publish({ topic: "agent.status.changed", source: { kind: "daemon" } });
+    expect(sub.getDeliveredSeq()).toBe(4);
     sub.unsubscribe();
   });
 
@@ -328,13 +416,13 @@ describe("DaemonEventBus ring buffer, restart-safe cursors, ordering & ack fenci
     const setSeen: string[] = [];
 
     const subNone = bus.subscribe({
-      patterns: ["*"],
+      patterns: [">"],
       permissions: ["workspace.read", "daemon.read"],
       workspaceScope: workspaceScopeFromIds([]),
       onEvent: (f) => noneSeen.push(f.envelope.topic),
     });
     const subSet = bus.subscribe({
-      patterns: ["*"],
+      patterns: [">"],
       permissions: ["workspace.read", "daemon.read"],
       workspaceScope: workspaceScopeFromIds(["ws-1"]),
       onEvent: (f) => setSeen.push(`${f.envelope.topic}:${f.envelope.workspaceId ?? ""}`),
@@ -430,7 +518,7 @@ describe("DaemonEventBus fail-closed ACLs, quotas & mandatory secret redaction",
 
     expect(() =>
       bus.subscribe({
-        patterns: ["daemon.*"],
+        patterns: ["daemon.>"],
         permissions: ["workspace.read"],
         onEvent: () => {},
       }),
@@ -475,20 +563,20 @@ describe("DaemonEventBus fail-closed ACLs, quotas & mandatory secret redaction",
     });
 
     const s1 = bus.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       principalId: "p1",
       permissions: ["agent.read"],
       onEvent: () => {},
     });
     const s2 = bus.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       principalId: "p1",
       permissions: ["agent.read"],
       onEvent: () => {},
     });
     expect(() =>
       bus.subscribe({
-        patterns: ["agent.*"],
+        patterns: ["agent.>"],
         principalId: "p1",
         permissions: ["agent.read"],
         onEvent: () => {},
@@ -497,7 +585,7 @@ describe("DaemonEventBus fail-closed ACLs, quotas & mandatory secret redaction",
 
     const lags: EventLaggedFrame[] = [];
     const s3 = bus.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       principalId: "p2",
       permissions: ["agent.read"],
       canAccept: () => false,
@@ -506,7 +594,7 @@ describe("DaemonEventBus fail-closed ACLs, quotas & mandatory secret redaction",
     });
     expect(() =>
       bus.subscribe({
-        patterns: ["agent.*"],
+        patterns: ["agent.>"],
         principalId: "p3",
         permissions: ["agent.read"],
         onEvent: () => {},
@@ -531,6 +619,35 @@ describe("DaemonEventBus fail-closed ACLs, quotas & mandatory secret redaction",
 });
 
 describe("UnicastRpcRouter isolation, deadlines, byte budget & metadata-only rpc.completed", () => {
+  it("fences effects and replies at the earlier monotonic deadline before the timer fires", async () => {
+    const monotonic = vi.spyOn(performance, "now").mockReturnValue(100);
+    const router = new UnicastRpcRouter();
+    try {
+      let resume!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const tryEffect = vi.fn();
+      router.registerResponder("demo", "work", async (_input, ctx) => {
+        await waiting;
+        tryEffect(ctx.tryStartEffect());
+        return "late";
+      });
+      const result = router.call("demo", "work", null, {
+        timeoutMs: 10,
+        deadlineMs: Date.now() + 10_000,
+      });
+      await Promise.resolve();
+      monotonic.mockReturnValue(110);
+      resume();
+      await expect(result).rejects.toMatchObject({ code: "timeout" });
+      expect(tryEffect).toHaveBeenCalledWith(false);
+    } finally {
+      router.close();
+      monotonic.mockRestore();
+    }
+  });
+
   it("isolates private RPCs from wildcard pub/sub and enforces deadlines, byte budgets, outcome_unknown, and close wakeups", async () => {
     const bus = new DaemonEventBus();
     const bridge = createDaemonEventBridge(bus);
@@ -547,14 +664,11 @@ describe("UnicastRpcRouter isolation, deadlines, byte budget & metadata-only rpc
       onEvent: (frame) => wildcardEvents.push(frame.envelope),
     });
 
-    // Private rpc.* topics cannot be published to public pub/sub bus.
-    expect(() =>
-      bus.publish({
-        topic: "rpc.plugin.secret_call",
-        source: { kind: "daemon" },
-        payload: { secretInput: "hidden" },
-      }),
-    ).toThrow(EventAccessDeniedError);
+    for (const topic of ["rpc.plugin.secret_call", "_inbox.123"]) {
+      expect(() =>
+        bus.publish({ topic, source: { kind: "daemon" }, payload: { secretInput: "hidden" } }),
+      ).toThrow(EventAccessDeniedError);
+    }
 
     rpc.registerResponder("demo", "compute", async (input: unknown) => {
       const { value } = input as { value: number };
@@ -613,7 +727,7 @@ describe("DaemonEventBus throughput micro-benchmark", () => {
 
     const handles = Array.from({ length: SUBSCRIBER_COUNT }, (_, idx) =>
       bus.subscribe({
-        patterns: idx % 2 === 0 ? ["agent.turn.finished"] : ["agent.*"],
+        patterns: idx % 2 === 0 ? ["agent.turn.finished"] : ["agent.>"],
         permissions: ["agent.read"],
         onEvent: () => {
           counts[idx]++;
@@ -684,7 +798,7 @@ describe("Restart & freeze/resume survival", () => {
     const busA = new DaemonEventBus({ capacity: 64 });
     const rpcA = new UnicastRpcRouter();
     const workerSubA = busA.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       principalId: "worker-frozen-1",
       permissions: ["agent.read"],
       onEvent: () => {},
@@ -697,8 +811,8 @@ describe("Restart & freeze/resume survival", () => {
         payload: { step: i },
       });
     }
-    const frozenCursor = workerSubA.ack(busA.busEpoch, 42);
-    expect(frozenCursor.deliveredSeq).toBe(42);
+    const frozenCursor = workerSubA.ack(busA.busEpoch, 42, { generation: 0 });
+    expect(frozenCursor.deliveredSeq).toBe("42");
 
     // Pre-freeze in-flight RPC call with side-effect started before daemon reboot.
     rpcA.registerResponder(
@@ -736,7 +850,7 @@ describe("Restart & freeze/resume survival", () => {
     const seenAfterWake: EventEnvelope[] = [];
     const wakeLags: EventLaggedFrame[] = [];
     const workerSubB = busB.subscribe({
-      patterns: ["agent.*"],
+      patterns: ["agent.>"],
       principalId: "worker-frozen-1",
       cursor: frozenCursor,
       permissions: ["agent.read"],
@@ -744,24 +858,24 @@ describe("Restart & freeze/resume survival", () => {
       onLagged: (lag) => wakeLags.push(lag),
     });
 
-    // Must emit explicit epoch_mismatch ResyncRequired and deliver 1..50 (NEVER silently skip 1..42!).
+    // Must emit explicit epoch_mismatch ResyncRequired and fence delivery until a snapshot.
     expect(wakeLags).toHaveLength(1);
     expect(wakeLags[0].reason).toBe("epoch_mismatch");
     expect(wakeLags[0].busEpoch).toBe(busB.busEpoch);
     expect(wakeLags[0].resyncRequired).toBe(true);
     expect(workerSubB.isResyncRequired()).toBe(true);
-    expect(seenAfterWake).toHaveLength(50);
-    expect(seenAfterWake[0].seq).toBe(1);
-    expect(seenAfterWake[49].seq).toBe(50);
+    expect(seenAfterWake).toEqual([]);
+    expect(workerSubB.getCursor()).toEqual({ ...frozenCursor, needsSnapshot: true });
 
     // Normal ACK is fenced fail-closed until worker finishes snapshot resync with resyncToken.
-    expect(() => workerSubB.ack(busB.busEpoch, 50)).toThrow(EventCursorError);
+    expect(() => workerSubB.ack(busB.busEpoch, 50, { generation: 0 })).toThrow(EventCursorError);
     const resumedCursor = workerSubB.ack(busB.busEpoch, 50, {
+      generation: 0,
       resyncComplete: true,
       resyncToken: wakeLags[0].resyncToken,
     });
     expect(resumedCursor.busEpoch).toBe(busB.busEpoch);
-    expect(resumedCursor.deliveredSeq).toBe(50);
+    expect(resumedCursor.deliveredSeq).toBe("50");
     expect(resumedCursor.generation).toBe(1);
     expect(workerSubB.isResyncRequired()).toBe(false);
 

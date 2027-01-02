@@ -210,6 +210,7 @@ export class UnicastRpcRouter {
     options?: UnicastRpcCallOptions,
   ): Promise<TOutput> {
     const startedAt = performance.now();
+    const nowWallMs = Date.now();
     const callerKind = options?.callerKind ?? "daemon";
 
     const rejectImmediate = (
@@ -237,29 +238,23 @@ export class UnicastRpcRouter {
       return rejectImmediate("aborted", `Call aborted before dispatch: ${target}.${method}`);
     }
 
-    // Compute effective timeout from `deadlineMs` and `timeoutMs`; skip work if already expired.
-    const nowWallMs = Date.now();
-    let effectiveTimeoutMs: number | null =
+    const timeoutMs =
       options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
         ? options.timeoutMs
         : 30_000;
-    let resolvedDeadlineMs: number | null = null;
-
-    if (options?.deadlineMs !== undefined && Number.isFinite(options.deadlineMs)) {
-      resolvedDeadlineMs = options.deadlineMs;
-      const remaining = options.deadlineMs - nowWallMs;
-      if (remaining <= 0) {
-        return rejectImmediate("timeout", `Call deadline expired before dispatch: ${target}.${method}`);
-      }
-      effectiveTimeoutMs =
-        effectiveTimeoutMs === null ? remaining : Math.min(effectiveTimeoutMs, remaining);
-    } else if (effectiveTimeoutMs !== null && effectiveTimeoutMs > 0) {
-      resolvedDeadlineMs = nowWallMs + effectiveTimeoutMs;
+    const effectiveTimeoutMs =
+      options?.deadlineMs !== undefined && Number.isFinite(options.deadlineMs)
+        ? Math.min(timeoutMs, options.deadlineMs - nowWallMs)
+        : timeoutMs;
+    if (effectiveTimeoutMs <= 0) {
+      return rejectImmediate(
+        "timeout",
+        `Call deadline expired before dispatch: ${target}.${method}`,
+      );
     }
-
-    if (effectiveTimeoutMs !== null && effectiveTimeoutMs <= 0) {
-      return rejectImmediate("timeout", `Call timeout expired before dispatch: ${target}.${method}`);
-    }
+    const deadline = startedAt + effectiveTimeoutMs;
+    const expired = () => performance.now() >= deadline;
+    const resolvedDeadlineMs = nowWallMs + effectiveTimeoutMs;
 
     // Admission bounds (count AND retained payload bytes) checked BEFORE allocating a call handle.
     if (this.activeCalls.size >= this.maxOutstanding) {
@@ -319,11 +314,8 @@ export class UnicastRpcRouter {
           return;
         }
         // Enforce deadline BEFORE accepting a late reply (even if timer callback hasn't fired yet).
-        if (resolvedDeadlineMs !== null && Date.now() > resolvedDeadlineMs) {
-          finishErr(
-            "timeout",
-            `Unicast RPC ${target}.${method} reply arrived after deadline`,
-          );
+        if (expired()) {
+          finishErr("timeout", `Unicast RPC ${target}.${method} reply arrived after deadline`);
           return;
         }
         settled = true;
@@ -388,15 +380,19 @@ export class UnicastRpcRouter {
       this.activeCalls.set(callId, handle);
       options?.signal?.addEventListener("abort", onAbort, { once: true });
 
-      if (effectiveTimeoutMs !== null && effectiveTimeoutMs > 0) {
-        timer = setTimeout(() => {
+      const armTimeout = () => {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
           finishErr(
             "timeout",
             `Unicast RPC ${target}.${method} timed out after ${effectiveTimeoutMs}ms`,
           );
-        }, effectiveTimeoutMs);
+          return;
+        }
+        timer = setTimeout(armTimeout, Math.min(Math.ceil(remaining), 2_147_483_647));
         timer.unref?.();
-      }
+      };
+      armTimeout();
 
       const tryStartEffect = (): boolean => {
         if (
@@ -405,7 +401,7 @@ export class UnicastRpcRouter {
           controller.signal.aborted ||
           this.closed ||
           this.activeCalls.get(callId) !== handle ||
-          (resolvedDeadlineMs !== null && Date.now() > resolvedDeadlineMs)
+          expired()
         ) {
           return false;
         }
@@ -430,20 +426,28 @@ export class UnicastRpcRouter {
       Promise.resolve()
         .then(() => {
           if (settled || controller.signal.aborted || this.activeCalls.get(callId) !== handle) {
-            throw new UnicastRpcError("aborted", `Call aborted before execution: ${target}.${method}`);
+            throw new UnicastRpcError(
+              "aborted",
+              `Call aborted before execution: ${target}.${method}`,
+            );
+          }
+          if (expired()) {
+            throw new UnicastRpcError(
+              "timeout",
+              `Call expired before execution: ${target}.${method}`,
+            );
           }
           return responder.handler(input, ctx);
         })
         .then(
           (result) => finishOk(result as TOutput, boundIncarnationId),
           (error) => {
-            if (error instanceof UnicastRpcError) {
+            if (expired()) {
+              finishErr("timeout", `Unicast RPC ${target}.${method} failed after deadline`);
+            } else if (error instanceof UnicastRpcError) {
               finishErr(error.code, error.message);
             } else {
-              finishErr(
-                "handler_error",
-                error instanceof Error ? error.message : String(error),
-              );
+              finishErr("handler_error", error instanceof Error ? error.message : String(error));
             }
           },
         );

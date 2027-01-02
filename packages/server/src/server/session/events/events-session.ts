@@ -233,7 +233,7 @@ export class EventsSession {
             },
           });
         },
-        onLagged: (lagged) => {
+        onLagged: (lagged, cursor) => {
           pushOrBuffer({
             type: "events.control",
             payload: {
@@ -244,6 +244,7 @@ export class EventsSession {
               dropped: lagged.dropped,
               nextSeq: lagged.nextSeq,
               resyncRequired: true,
+              cursor,
               ...(lagged.lagCounter !== undefined ? { lagCounter: lagged.lagCounter } : {}),
               ...(lagged.resyncToken !== undefined ? { resyncToken: lagged.resyncToken } : {}),
             },
@@ -266,6 +267,7 @@ export class EventsSession {
           generation: busHandle.getGeneration(),
           scopeFilterFingerprint: busHandle.scopeFilterFingerprint,
           patterns: [...busHandle.patterns],
+          cursor: busHandle.getCursor(),
           ring: busHandle.ring,
         },
       },
@@ -311,6 +313,9 @@ export class EventsSession {
       resyncComplete: msg.resyncComplete,
       resyncToken: msg.resyncToken,
     });
+    // COMPAT(eventCursor): numeric ACK callers still receive numeric sequences.
+    const deliveredSeq =
+      typeof msg.deliveredSeq === "number" ? entry.busHandle.getAckedSeq() : cursor.deliveredSeq;
     this.options.emitForSource(
       {
         type: "events.ack.response",
@@ -319,14 +324,15 @@ export class EventsSession {
           subscriptionId: msg.subscriptionId,
           busEpoch: cursor.busEpoch,
           generation: cursor.generation,
-          deliveredSeq: cursor.deliveredSeq,
+          deliveredSeq,
           scopeFilterFingerprint: cursor.scopeFilterFingerprint,
           resyncRequired: entry.busHandle.isResyncRequired(),
-          cursor,
+          cursor: { ...cursor, deliveredSeq },
         },
       },
       source,
     );
+    entry.busHandle.flush();
   }
 
   private handleEmit(msg: EventsEmitRequest, source?: object): void {

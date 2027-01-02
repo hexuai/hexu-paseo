@@ -12,7 +12,7 @@ function createHarness(options?: {
 }) {
   const eventBus = new DaemonEventBus({ capacity: options?.capacity ?? 16 });
   const sent: SessionOutboundMessage[] = [];
-  const source = {};
+  let source = {};
   const delivery = new SessionDelivery((_src, msg) => {
     sent.push(msg);
   });
@@ -34,10 +34,83 @@ function createHarness(options?: {
     });
   };
 
-  return { eventBus, session, delivery, sent, handle };
+  const reconnect = async () => {
+    await delivery.detach(source);
+    source = {};
+    delivery.attach(source, true);
+  };
+
+  return { eventBus, session, delivery, sent, handle, reconnect };
 }
 
 describe("EventsSession headless RPCs", () => {
+  it("preserves a verified wire cursor across disconnects until resync succeeds", async () => {
+    const h = createHarness({ capacity: 4 });
+    const publish = () =>
+      h.eventBus.publish({ topic: "agent.turn.started", source: { kind: "daemon" } });
+    const subscribe = (
+      cursor?: import("@getpaseo/protocol/events").EventCursor,
+      pattern = "agent.>",
+    ) => {
+      h.sent.length = 0;
+      h.handle({ type: "events.subscribe.request", requestId: "subscribe", pattern, cursor });
+      const response = h.sent.find((m) => m.type === "events.subscribe.response");
+      if (!response) throw new Error("Missing subscribe response");
+      return response.payload;
+    };
+    const getAck = () => {
+      const response = h.sent.findLast((m) => m.type === "events.ack.response");
+      if (!response) throw new Error("Missing ACK response");
+      return response.payload.cursor;
+    };
+    const first = subscribe();
+    publish();
+    h.handle({
+      type: "events.ack.request",
+      requestId: "ack",
+      subscriptionId: first.subscriptionId,
+      busEpoch: first.busEpoch,
+      generation: first.generation,
+      deliveredSeq: "1",
+    });
+    const verified = getAck();
+    expect(verified).toMatchObject({ deliveredSeq: "1", generation: 0, needsSnapshot: false });
+    await h.reconnect();
+    expect(h.eventBus.activeSubscriptionCount).toBe(0);
+    publish();
+    publish();
+
+    const gap = subscribe(verified, "agent.turn.>");
+    const fenced = { ...verified, needsSnapshot: true };
+    expect(gap.cursor).toEqual(fenced);
+    expect(gap.scopeFilterFingerprint).not.toBe(verified.scopeFilterFingerprint);
+    expect(h.sent.find((m) => m.type === "events.control")?.payload.cursor).toEqual(fenced);
+    await h.reconnect();
+    expect(h.eventBus.activeSubscriptionCount).toBe(0);
+
+    publish();
+    const resumed = subscribe(gap.cursor);
+    expect(resumed.cursor).toEqual(fenced);
+    expect(h.sent.some((m) => m.type === "events.event")).toBe(false);
+    const lag = h.sent.find((m) => m.type === "events.control");
+    h.handle({
+      type: "events.ack.request",
+      requestId: "resync",
+      subscriptionId: resumed.subscriptionId,
+      busEpoch: resumed.busEpoch,
+      generation: resumed.generation,
+      deliveredSeq: "4",
+      resyncComplete: true,
+      resyncToken: lag?.payload.resyncToken,
+    });
+    expect(getAck()).toEqual({
+      ...verified,
+      deliveredSeq: "4",
+      generation: 1,
+      needsSnapshot: false,
+    });
+  });
+
   it("supports catalog, list, subscribe, replay, lag control frames, ack, unsubscribe, and emit", () => {
     const h = createHarness({ capacity: 4 });
 
@@ -66,7 +139,7 @@ describe("EventsSession headless RPCs", () => {
     h.handle({
       type: "events.list.request",
       requestId: "req-list",
-      pattern: "agent.*",
+      pattern: "agent.>",
       sinceSeq: 0,
       limit: 10,
     });
@@ -84,7 +157,7 @@ describe("EventsSession headless RPCs", () => {
     h.handle({
       type: "events.subscribe.request",
       requestId: "req-sub",
-      pattern: "agent.*",
+      pattern: "agent.>",
       sinceSeq: 4,
       busEpoch: h.eventBus.busEpoch,
       scopeFilterFingerprint: fp,
@@ -184,7 +257,7 @@ describe("EventsSession headless RPCs", () => {
     h.handle({
       type: "events.subscribe.request",
       requestId: "req-denied",
-      pattern: "daemon.*",
+      pattern: "daemon.>",
     });
     const err = h.sent.find((m) => m.type === "rpc_error" && m.payload.requestId === "req-denied");
     expect(err?.type).toBe("rpc_error");

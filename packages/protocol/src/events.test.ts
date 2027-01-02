@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   EventEnvelopeSchema,
+  EventCursorSchema,
+  EventSequenceSchema,
   EventsAckRequestSchema,
   EventsAckResponseSchema,
   EventsCatalogRequestSchema,
@@ -41,6 +43,34 @@ describe("events protocol schemas", () => {
     expect(parsed.busEpoch).toBe("epoch-01");
     expect(parsed.correlationId).toBe("corr-1");
     expect(parsed.causalDepth).toBe(1);
+  });
+
+  it("keeps decimal u64 cursors lossless and validates ACK generations", () => {
+    const cursor = {
+      busEpoch: "epoch-01",
+      generation: 3,
+      scopeFilterFingerprint: "fp-01",
+      deliveredSeq: "18446744073709551615",
+      needsSnapshot: true,
+    };
+    expect(EventCursorSchema.parse(cursor)).toEqual(cursor);
+    expect(EventSequenceSchema.safeParse("18446744073709551616").success).toBe(false);
+    expect(EventSequenceSchema.safeParse("99999999999999999999").success).toBe(false);
+    expect(EventSequenceSchema.safeParse("01").success).toBe(false);
+    expect(EventSequenceSchema.parse(12)).toBe(12);
+    const ack = {
+      type: "events.ack.request",
+      requestId: "ack",
+      subscriptionId: "sub-1",
+      busEpoch: cursor.busEpoch,
+      deliveredSeq: cursor.deliveredSeq,
+      resyncComplete: true,
+      resyncToken: "spent",
+    };
+    expect(EventsAckRequestSchema.safeParse(ack).success).toBe(false);
+    expect(EventsAckRequestSchema.parse({ ...ack, generation: 3 }).deliveredSeq).toBe(
+      cursor.deliveredSeq,
+    );
   });
 
   it("registers all events RPCs including canonical cursor and events.ack in session unions", () => {

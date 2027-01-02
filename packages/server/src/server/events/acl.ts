@@ -21,6 +21,7 @@ export const RESERVED_EVENT_NAMESPACES: ReadonlySet<string> = new Set([
   "system",
   "connector",
   "rpc",
+  "_inbox",
 ]);
 
 /**
@@ -138,7 +139,7 @@ export function assertCanPublishEvent(
 ): void {
   const namespace = topicSegments[0];
 
-  if (namespace === "rpc" && topic !== "rpc.completed") {
+  if (namespace === "_inbox" || (namespace === "rpc" && topic !== "rpc.completed")) {
     throw new EventAccessDeniedError(
       `Private RPC topic "${topic}" cannot be published to the public pub/sub bus; use UnicastRpcRouter`,
     );
