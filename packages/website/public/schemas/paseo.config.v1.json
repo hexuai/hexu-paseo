@@ -473,6 +473,82 @@
               },
               "required": {
                 "type": "boolean"
+              },
+              "capabilities": {
+                "type": "object",
+                "properties": {
+                  "loopbackHttp": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "enabled": {
+                            "type": "boolean"
+                          },
+                          "authSecretRef": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128
+                          },
+                          "requireAuth": {
+                            "type": "boolean"
+                          },
+                          "allowedProviders": {
+                            "type": "array",
+                            "maxItems": 32,
+                            "items": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 128
+                            }
+                          },
+                          "allowedModels": {
+                            "type": "array",
+                            "maxItems": 64,
+                            "items": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 256
+                            }
+                          },
+                          "allowTools": {
+                            "type": "boolean"
+                          },
+                          "allowedPorts": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "items": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 65535
+                            }
+                          },
+                          "maxConcurrency": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 32
+                          },
+                          "maxRequestsPerMinute": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 600
+                          },
+                          "maxTokensPerMinute": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10000000
+                          }
+                        },
+                        "required": ["enabled"],
+                        "additionalProperties": false
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "required": ["source", "path"],
