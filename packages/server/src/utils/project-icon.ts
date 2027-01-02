@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import { readdir, readFile, stat } from "fs/promises";
 import { extname, join, resolve } from "path";
 import type { DaemonStateGuard } from "../server/daemon-state-guard.js";
@@ -445,8 +446,17 @@ async function findIconInDir<T>(input: {
     return null;
   }
 
-  for (const candidate of collectIconCandidatePaths(input.dir, entries, input.patterns)) {
-    const result = await input.check(candidate);
+  return findIconInEntries(input.dir, entries, input.patterns, input.check);
+}
+
+async function findIconInEntries<T>(
+  dir: string,
+  entries: string[],
+  patterns: string[],
+  check: CandidateCheck<T>,
+): Promise<T | null> {
+  for (const candidate of collectIconCandidatePaths(dir, entries, patterns)) {
+    const result = await check(candidate);
     if (result !== null) return result;
   }
   return null;
@@ -495,44 +505,38 @@ async function searchDirRecursively<T>(input: {
     return null;
   }
 
-  // First check this directory for icons
-  const found = await findIconInDir({
-    dir: input.dir,
-    patterns: input.patterns,
-    check: input.check,
-  });
-  if (found) {
-    return found;
-  }
-
-  // Then recurse into subdirectories
-  let entries: string[];
+  let entries: Dirent[];
   try {
-    entries = await readdir(input.dir);
+    entries = await readdir(input.dir, { withFileTypes: true });
   } catch {
     return null;
   }
+  const found = await findIconInEntries(
+    input.dir,
+    entries.map((entry) => entry.name),
+    input.patterns,
+    input.check,
+  );
+  if (found !== null || currentDepth === input.maxDepth) return found;
 
-  const candidatePaths = entries
-    .filter((entry) => !input.ignoredDirs.has(entry))
-    .map((entry) => join(input.dir, entry));
-  const isDirResults = await Promise.all(
-    candidatePaths.map((fullPath) => isExistingDirectory(fullPath, input.daemonState)),
+  const children = entries.filter(
+    (entry) =>
+      !input.ignoredDirs.has(entry.name) && (entry.isDirectory() || entry.isSymbolicLink()),
   );
   const recursionResults = await Promise.all(
-    candidatePaths.map((fullPath, index) =>
-      isDirResults[index]
-        ? searchDirRecursively({
-            dir: fullPath,
-            patterns: input.patterns,
-            ignoredDirs: input.ignoredDirs,
-            maxDepth: input.maxDepth,
-            currentDepth: currentDepth + 1,
-            daemonState: input.daemonState,
-            check: input.check,
-          })
-        : Promise.resolve(null),
-    ),
+    children.map(async (entry) => {
+      const fullPath = join(input.dir, entry.name);
+      // The directory listing gives us the type of regular entries. Links still need stat.
+      const allowed = entry.isSymbolicLink()
+        ? await isExistingDirectory(fullPath, input.daemonState)
+        : !(await isBlockedByDaemonState(fullPath, input.daemonState));
+      if (!allowed) return null;
+      return searchDirRecursively({
+        ...input,
+        dir: fullPath,
+        currentDepth: currentDepth + 1,
+      });
+    }),
   );
   return recursionResults.find((result): result is Awaited<T> => result !== null) ?? null;
 }
