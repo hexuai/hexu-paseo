@@ -1,5 +1,7 @@
 # hexu-paseo architecture
 
+The managed worker opens the outbound paired connection through [relay control](../../packages/server/src/server/relay-control.ts) and [relay runtime](../../packages/server/src/server/relay-runtime.ts). These connections belong to the supervised service and bypass its loopback TCP listener. Verify the two paths separately.
+
 ## Summary
 
 This document explains how `hexu-paseo` (`0.23.3-hexu`) integrates behind the `hexu-server` gateway, where Hexu naming meets Paseo interop boundaries, and how Hexu-specific backend subsystems work in current `0.23.3-hexu` source: the `WasmServerHost` ABI v1 plugin runtime, plugin context-budget measurement and storage management, TurboPaseo binary wire transport (TP3), and warm-standby daemon handover.
@@ -37,15 +39,15 @@ Gateway bundles release under `hexu-server-v*` in `hexuai/hexu-server`, independ
 
 Hexu uses `hexu-*` names for Hexu-owned executables and paths while keeping upstream Paseo names strictly at protocol, package, and runtime interop boundaries (per [hexuai/hexu-brand](https://github.com/hexuai/hexu-brand)):
 
-| Boundary | Hexu-owned naming | Preserved Paseo interop |
-| --- | --- | --- |
-| Backend and gateway | `hexu-paseo` and `hexu-server` executables, `hexu-server-<os>-<arch>` downloads | `@getpaseo/*` npm workspace package names |
-| Daemon and worker helpers | `hexu-paseo-daemon`, `hexu-paseo-worker`, `hexu-paseo-terminal-worker` | Fallback resolution for upstream `paseo-*` helper names |
-| Speech and plugin helpers | `hexu-paseo-speech-worker`, `hexu-paseo-transcribe`, `hexu-paseo-plugin-compiler`, `hexu-paseo-wasm` | Legacy name fallback for speech worker and plugin compiler |
-| Native libraries | `libhexu-paseo-pty`, `libhexu-paseo-sherpa` | Legacy name fallback for the PTY library |
-| Worker flags and markers | Release directory layout under `opt/hexu/current` | `--paseo-terminal-worker`, `paseo-terminal-worker-runtime.json`, `PASEO_WORKER_BIN` |
-| Data directory and registry | `~/.hexu/paseo` (links to upstream home), `PASEO_PLUGIN_REGISTRY` | `~/.paseo`, `PASEO_HOME`, `PASEO_LISTEN`, default `https://plugins.paseo.sh` |
-| Wire protocol | Feature-gated extensions (`warmHandover`, `pluginStorage`) and TP3 binary transport | Upstream JSON WebSocket protocol, `server_info.features.*`, `COMPAT(name)` shims |
+| Boundary                    | Hexu-owned naming                                                                                    | Preserved Paseo interop                                                             |
+| --------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Backend and gateway         | `hexu-paseo` and `hexu-server` executables, `hexu-server-<os>-<arch>` downloads                      | `@getpaseo/*` npm workspace package names                                           |
+| Daemon and worker helpers   | `hexu-paseo-daemon`, `hexu-paseo-worker`, `hexu-paseo-terminal-worker`                               | Fallback resolution for upstream `paseo-*` helper names                             |
+| Speech and plugin helpers   | `hexu-paseo-speech-worker`, `hexu-paseo-transcribe`, `hexu-paseo-plugin-compiler`, `hexu-paseo-wasm` | Legacy name fallback for speech worker and plugin compiler                          |
+| Native libraries            | `libhexu-paseo-pty`, `libhexu-paseo-sherpa`                                                          | Legacy name fallback for the PTY library                                            |
+| Worker flags and markers    | Release directory layout under `opt/hexu/current`                                                    | `--paseo-terminal-worker`, `paseo-terminal-worker-runtime.json`, `PASEO_WORKER_BIN` |
+| Data directory and registry | `~/.hexu/paseo` (links to upstream home), `PASEO_PLUGIN_REGISTRY`                                    | `~/.paseo`, `PASEO_HOME`, `PASEO_LISTEN`, default `https://plugins.paseo.sh`        |
+| Wire protocol               | Feature-gated extensions (`warmHandover`, `pluginStorage`) and TP3 binary transport                  | Upstream JSON WebSocket protocol, `server_info.features.*`, `COMPAT(name)` shims    |
 
 ## Plugin host, WASM server runtime, and context stats
 
