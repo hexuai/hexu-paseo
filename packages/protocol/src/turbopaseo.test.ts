@@ -660,10 +660,8 @@ describe("turbopaseo TP3 protocol", () => {
   });
 
   it("streams large UTF-8 text frames across surrogate boundaries and contains inbound handler errors", async () => {
-    const sockPath = join(
-      tmpdir(),
-      `tp3-chunk-test-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.sock`,
-    );
+    const sockPath = `/tmp/tp3-chunk-test-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.sock`;
+    try { unlinkSync(sockPath); } catch {}
     let serverReceived = "";
     let serverAdapter: Tp3UnixSocketAdapter | null = null;
     const server = createTp3UnixServer(sockPath, (ws) => {

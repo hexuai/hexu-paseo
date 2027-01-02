@@ -5733,7 +5733,7 @@ export class VoiceAssistantWebSocketServer {
         try {
           ws.close(1011, "Inbound framing failure");
         } catch {
-          ws.terminate();
+          ws.terminate?.();
         }
       }
     });
