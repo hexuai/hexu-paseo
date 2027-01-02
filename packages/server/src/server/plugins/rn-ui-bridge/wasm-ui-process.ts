@@ -116,6 +116,9 @@ export function checkUiWasmAbi(bytes: Uint8Array): void {
 }
 
 function createUiGuest(encoded: string) {
+  if (typeof WebAssembly === "undefined") {
+    throw new Error("WebAssembly is unavailable in the UI WASM worker");
+  }
   const bytes = Buffer.from(encoded, "base64");
   const module = new WebAssembly.Module(bytes);
   if (WebAssembly.Module.imports(module).length > 0) {

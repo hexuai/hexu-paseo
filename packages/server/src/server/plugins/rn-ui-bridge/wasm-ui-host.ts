@@ -16,6 +16,8 @@ import {
 import { sanitizeBridgePayload, sanitizeEffects } from "./sanitize.js";
 import type { WasmUiReply, WasmUiRequest } from "./wasm-ui-process.js";
 
+const UI_RUNTIME_UNAVAILABLE = "UI WASM requires WebAssembly, which is unavailable in this server runtime";
+
 const MAX_MODULE_BYTES = 512 * 1024;
 const MAX_SESSIONS = 16;
 const MAX_EFFECT_ROUNDS = 4;
@@ -275,7 +277,7 @@ export class WasmUiHost {
   private closed = false;
 
   private constructor(
-    private readonly encodedModule: string,
+    private readonly encodedModule: string | undefined,
     metadata: BridgeMetadata,
   ) {
     this.metadata = metadata;
@@ -294,6 +296,11 @@ export class WasmUiHost {
       throw new Error("UI WASM entry outside plugin directory");
     }
     const bytes = await readBounded(file, MAX_MODULE_BYTES);
+    // The native server's Wasmi helper supports server guests only.
+    // Provide a fallback screen without starting a JS worker.
+    if (typeof WebAssembly === "undefined") {
+      return new WasmUiHost(undefined, extractMetadata(input.pluginId, input.pluginName, undefined));
+    }
     const encoded = bytes.toString("base64");
 
     // Run a single disposable discovery probe so we validate the WASM ABI
@@ -314,6 +321,9 @@ export class WasmUiHost {
 
   private getSession(sessionKey: string): WasmUiSessionWorker {
     if (this.closed) throw new Error("UI WASM host is closed");
+    if (this.encodedModule === undefined || typeof WebAssembly === "undefined") {
+      throw new Error(UI_RUNTIME_UNAVAILABLE);
+    }
     const existing = this.sessions.get(sessionKey);
     if (existing) {
       // Touch LRU order.
