@@ -1,11 +1,24 @@
-import { Ajv } from "ajv";
+import { createRequire } from "node:module";
+import type { Ajv } from "ajv";
 import { z } from "zod";
 import type { SessionMessageInfo } from "@opencode/client";
 import { createJsonSchemaCompiler } from "../../../json-schema-validator.js";
 
 export const STRUCTURED_OUTPUT_TOOL = "paseo_structured_output";
+const require = createRequire(import.meta.url);
+let schemaCompiler: Ajv | undefined;
+
+/** Ajv loads with the first structured turn, not with the daemon. */
+function loadSchemaCompiler(): Ajv {
+  if (!schemaCompiler) {
+    const ajv = require("ajv") as typeof import("ajv");
+    schemaCompiler = new ajv.Ajv({ strict: false, allErrors: true });
+  }
+  return schemaCompiler;
+}
+
 const native = process.versions.v8 === "0.0.0";
-const schemas = native ? null : new Ajv({ strict: false, allErrors: true });
+const schemas = native ? null : loadSchemaCompiler();
 const nativeSchemas = native ? createJsonSchemaCompiler() : null;
 
 export function structuredOutput(input: unknown) {

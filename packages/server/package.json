@@ -29,11 +29,6 @@
       "source": "./src/utils/tool-call-parsers.ts",
       "default": "./dist/server/utils/tool-call-parsers.js"
     },
-    "./agent-hooks": {
-      "types": "./dist/server/terminal/agent-hooks/provider-registry.d.ts",
-      "source": "./src/terminal/agent-hooks/provider-registry.ts",
-      "default": "./dist/server/terminal/agent-hooks/provider-registry.js"
-    },
     "./daemon-control": {
       "types": "./dist/server/server/daemon-instance.d.ts",
       "source": "./src/server/daemon-instance.ts",
@@ -43,6 +38,11 @@
       "types": "./dist/server/server/source-loader.d.ts",
       "source": "./src/server/source-loader.ts",
       "default": "./dist/server/server/source-loader.js"
+    },
+    "./compile-cache": {
+      "types": "./dist/server/server/compile-cache.d.ts",
+      "source": "./src/server/compile-cache.ts",
+      "default": "./dist/server/server/compile-cache.js"
     },
     "./daemon-files": {
       "types": "./dist/server/server/daemon-files.d.ts",
@@ -176,6 +176,7 @@
     "qrcode": "1.5.4",
     "rotating-file-stream": "3.2.9",
     "semver": "7.8.5",
+    "smol-toml": "1.6.0",
     "sherpa-onnx-node": "2.0.4",
     "strip-ansi": "7.1.2",
     "transcribe-cpp": "0.6.0",

@@ -1,8 +1,7 @@
-import { TerminalRenameUnsupportedError } from "./terminal-rename-error.js";
 import { TerminalIdInUseError } from "./terminal-id-in-use-error.js";
 import { createTerminalId } from "@getpaseo/protocol/terminal-id";
 import type { TerminalReplaySink, TerminalReplayMetadata } from "./terminal-replay.js";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
 import { createExternalProcessEnv } from "../server/paseo-env.js";
@@ -45,6 +44,7 @@ import {
   NoTerminalWorkerAvailableError,
   TerminalWorkerIncompatibleError,
   type TerminalWorkerPoolMember,
+  type TerminalWorkerPool,
 } from "./terminal-worker-pool.js";
 import { pruneTerminalWorkerRuntimes } from "./terminal-worker-runtime.js";
 import type {
@@ -127,7 +127,6 @@ interface WorkerTerminalManagerOptions {
   /** Reconnects a surviving worker; null means it is confirmed gone or the owner stopped. */
   reconnect?: () => Promise<TerminalWorkerConnection | null>;
   requestTimeoutMs?: number;
-  getTerminalActivityUrl?: () => string | null;
   resolveCreateEnvironment?: () => TerminalCreateEnvironment;
   // The kill path. The daemon passes the reaper, which verifies every program is gone; the
   // default asks the connected worker to shut down.
@@ -146,10 +145,6 @@ export interface DaemonTerminalManager extends TerminalManager {
    * `afterPendingRequests`, requests already sent get their answers first.
    */
   detach(options?: { afterPendingRequests?: boolean }): Promise<void>;
-}
-
-function createActivityToken(): string {
-  return randomBytes(32).toString("base64url");
 }
 
 function resolveDaemonTerminalCreateEnvironment(): TerminalCreateEnvironment {
@@ -192,7 +187,6 @@ export function createWorkerTerminalManager(
   const recordsById = new Map<string, WorkerTerminalRecord>();
   const terminalsByWorkspace = new TerminalWorkspaceIndex();
   const terminalIdsByCwd = new Map<string, Set<string>>();
-  const terminalActivityTokenById = new Map<string, string>();
   // Creation owns a reference to the session independently of the live-terminal
   // index. Only terminalCreated registers it; terminalExit removes it permanently.
   const pendingCreationsById = new Map<string, { session: TerminalSession | null }>();
@@ -437,8 +431,6 @@ export function createWorkerTerminalManager(
       return undefined;
     }
     recordsById.delete(terminalId);
-    terminalsByWorkspace.delete(record.session);
-    terminalActivityTokenById.delete(terminalId);
     const terminalIds = terminalIdsByCwd.get(record.info.cwd);
     if (terminalIds) {
       terminalIds.delete(terminalId);
@@ -795,13 +787,6 @@ export function createWorkerTerminalManager(
     if (!recordsById.has(id)) return false;
     const manualTitle = title.trim();
     if (!manualTitle) return true;
-    // COMPAT(terminal-worker-title): added in protocol 8; remove once protocol 7 no longer drains.
-    // A v7 worker cannot retain manual titles or answer this request. Its other operations stay usable.
-    if (worker.protocolVersion < 8) {
-      throw new TerminalRenameUnsupportedError(
-        "This terminal was started by an older Paseo worker. Open a new terminal to rename it.",
-      );
-    }
     const renamed = await sendRequest({ type: "setTitle", terminalId: id, title: manualTitle });
     return renamed === true;
   }
@@ -859,10 +844,6 @@ export function createWorkerTerminalManager(
       if (record) {
         record.replayPreamble = item.replayPreamble;
       }
-      // The agent hooks inside each shell keep the token they were started with.
-      if (item.activityToken) {
-        terminalActivityTokenById.set(info.id, item.activityToken);
-      }
       cwds.add(info.cwd);
     }
     for (const cwd of cwds) {
@@ -912,15 +893,11 @@ export function createWorkerTerminalManager(
         throw new TerminalIdInUseError();
       }
       const environment = resolveCreateEnvironment();
-      const activityToken = createActivityToken();
-      const terminalActivityUrl = managerOptions.getTerminalActivityUrl?.() ?? null;
-      terminalActivityTokenById.set(terminalId, activityToken);
       const creation = { session: null as TerminalSession | null };
       pendingCreationsById.set(terminalId, creation);
-      // Not released on a timeout: the terminal can still start, under this id and token.
+      // Not released on a timeout: the terminal can still start under this id.
       const release = () => {
         pendingCreationsById.delete(terminalId);
-        if (!creation.session) terminalActivityTokenById.delete(terminalId);
       };
       await sendRequest(
         {
@@ -928,8 +905,6 @@ export function createWorkerTerminalManager(
           options: {
             ...options,
             id: terminalId,
-            activityToken,
-            activityUrl: terminalActivityUrl,
             baseEnv: environment.baseEnv,
             paseoCliPath: environment.paseoCliPath,
           },
@@ -948,17 +923,6 @@ export function createWorkerTerminalManager(
         cwd: options.cwd,
         env: options.env,
       });
-    },
-
-    validateTerminalActivityToken(
-      terminalId: string,
-      token: string,
-    ): "valid" | "unknown" | "invalid" {
-      const expected = terminalActivityTokenById.get(terminalId);
-      if (!expected) {
-        return "unknown";
-      }
-      return expected === token ? "valid" : "invalid";
     },
 
     getTerminal(id: string): TerminalSession | undefined {
@@ -1086,15 +1050,7 @@ export interface StartWorkerTerminalManagerOptions {
   paseoHome: string;
   paseoVersion: string;
   logger: Logger;
-  getTerminalActivityUrl?: () => string | null;
   requestTimeoutMs?: number;
-  /**
-   * When false, skip launching a fresh terminal worker until the first terminal
-   * is created (existing workers are still adopted). "background" starts the
-   * worker immediately without blocking return; pass onEagerLaunchPromise to await it.
-   */
-  eagerLaunch?: boolean | "background";
-  onEagerLaunchPromise?: (ready: Promise<void>) => void;
   /** Probes whether a drained worker's record is still there. Defaults to `fs.access`. */
   checkRecordAccess?: (recordPath: string) => Promise<void>;
 }
@@ -1115,15 +1071,15 @@ interface LiveWorkerRecord {
  * Connects the daemon to its terminal workers. A worker of this daemon's protocol is adopted
  * (restart, crash, `stop --keep-terminals`); one a protocol older is adopted to drain; anything
  * older is shut down, its terminals closed; one from a newer Paseo is left running and the
- * terminal service reports it as incompatible. A worker is launched only when none is current,
- * none is incompatible and fewer than two run; when two run, the first terminal created after one
- * of them exits launches it. Records that cannot be adopted (a cleanup that
- * never finished, a dead worker whose programs survived it) go through the reaper first, so a
- * daemon never adopts terminals someone asked to close.
+ * terminal service reports it as incompatible. Starting adopts only: `launchWorker` or the first
+ * terminal creation launches a worker, when none is current, none is incompatible and fewer than
+ * two run; when two run, the first terminal created after one of them exits launches it. Records
+ * that cannot be adopted (a cleanup that never finished, a dead worker whose programs survived it)
+ * go through the reaper first, so a daemon never adopts terminals someone asked to close.
  */
 export async function startWorkerTerminalManager(
   options: StartWorkerTerminalManagerOptions,
-): Promise<DaemonTerminalManager> {
+): Promise<TerminalWorkerPool> {
   const logger = options.logger.child({ module: "terminal-worker" });
   const inspector = createTerminalWorkerProcessInspector();
   const log = (message: string, fields?: Record<string, unknown>) => logger.info(fields, message);
@@ -1278,6 +1234,7 @@ export async function startWorkerTerminalManager(
             return await connectTerminalWorker({
               socketPath: record.socketPath,
               secret: record.secret,
+              protocolVersion: record.protocolVersion,
               timeoutMs: 500,
             });
           } catch {
@@ -1296,9 +1253,6 @@ export async function startWorkerTerminalManager(
       ...(options.requestTimeoutMs === undefined
         ? {}
         : { requestTimeoutMs: options.requestTimeoutMs }),
-      ...(options.getTerminalActivityUrl
-        ? { getTerminalActivityUrl: options.getTerminalActivityUrl }
-        : {}),
       closeTerminals: closeAll,
     });
     const count = await manager.adoptTerminals();
@@ -1331,6 +1285,7 @@ export async function startWorkerTerminalManager(
       connection = await connectTerminalWorker({
         socketPath: entry.record.socketPath,
         secret: entry.record.secret,
+        protocolVersion: entry.record.protocolVersion,
       });
     } catch (error) {
       logger.warn(
@@ -1370,6 +1325,7 @@ export async function startWorkerTerminalManager(
     const connection = await connectTerminalWorker({
       socketPath: launched.record.socketPath,
       secret: launched.record.secret,
+      protocolVersion: launched.record.protocolVersion,
     });
     logger.info(
       { pid: launched.record.pid, runtime: launched.record.runtime ?? null },
@@ -1379,19 +1335,24 @@ export async function startWorkerTerminalManager(
   };
 
   await prune();
-  const initial = await resolveInitialTerminalWorker({
-    current,
-    eagerLaunch: options.eagerLaunch,
-    startCurrent,
-    logger,
-  });
-
   return createTerminalWorkerPool({
-    current: initial.current,
+    current,
     draining,
     incompatible: null,
     startCurrent,
     closeAll,
+    onLaunchFailed: (error) => {
+      if (error instanceof NoTerminalWorkerAvailableError) {
+        logger.warn(error.message);
+        return;
+      }
+      // The daemon runs without terminals rather than not at all. The first terminal creation
+      // launches again, and reports the same error if it still cannot.
+      logger.error(
+        { err: error },
+        "Terminal worker did not start; terminals are unavailable until one starts",
+      );
+    },
     onDrained: (member) => {
       log("Released drained terminal worker", { pid: member.workerPid });
       void pruneAfterExit(member.workerPid).catch((error: unknown) => {
@@ -1401,55 +1362,9 @@ export async function startWorkerTerminalManager(
         );
       });
     },
-    eagerStart: initial.eagerStart,
-    onEagerStartError: initial.onEagerStartError,
-    onEagerStartPromise: options.onEagerLaunchPromise,
   });
 }
 
-async function resolveInitialTerminalWorker(input: {
-  current: TerminalWorkerPoolMember | null;
-  eagerLaunch: boolean | "background" | undefined;
-  startCurrent: () => Promise<TerminalWorkerPoolMember>;
-  logger: Logger;
-}): Promise<{
-  current: TerminalWorkerPoolMember | null;
-  eagerStart: boolean;
-  onEagerStartError: (error: unknown) => void;
-}> {
-  const onEagerStartError = (error: unknown) => logEagerTerminalLaunchError(input.logger, error);
-  if (input.current || input.eagerLaunch === false) {
-    return { current: input.current, eagerStart: false, onEagerStartError };
-  }
-  if (input.eagerLaunch === "background") {
-    return { current: null, eagerStart: true, onEagerStartError };
-  }
-  try {
-    return { current: await input.startCurrent(), eagerStart: false, onEagerStartError };
-  } catch (error) {
-    onEagerStartError(error);
-    return { current: null, eagerStart: false, onEagerStartError };
-  }
-}
-
-function logEagerTerminalLaunchError(logger: Logger, error: unknown): void {
-  if (error instanceof NoTerminalWorkerAvailableError) {
-    logger.warn(error.message);
-    return;
-  }
-  // The daemon starts without terminals rather than not at all. A worker that cannot start
-  // here is launched again by the first terminal creation, which reports the same error
-  // if it still cannot.
-  logger.error(
-    { err: error },
-    "Terminal worker did not start; terminals are unavailable until one starts",
-  );
-}
-
-// Every worker that may still run in this home, one per record: a worker and its cleanup record
-// are listed as one. Unreadable records, live workers (accepting or stranded), and workers
-// whose socket probe was inconclusive count; a worker confirmed gone, a pid proven to belong to
-// another process, or an unverified refused-socket record does not.
 async function countRunningTerminalWorkers(
   paseoHome: string,
   inspector: TerminalWorkerProcessInspector,

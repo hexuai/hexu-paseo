@@ -4005,7 +4005,7 @@ test("plugin provider import keeps the stats the plugin reported with its histor
   }
 });
 
-test.each(["goose", "hermes", "mistral-vibe", "microagent"])(
+test.each(["goose", "hermes", "mistral-vibe", "microagent", "grok"])(
   "resumes a %s session saved by the generic ACP provider",
   async (provider) => {
     const logger = createTestLogger();

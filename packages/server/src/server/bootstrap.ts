@@ -1,3 +1,4 @@
+import { LAZY_TOOLS_HEADER } from "../mcp/lazy-tools.js";
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
 import { cleanupPendingWorktreeCreations } from "../utils/worktree.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
@@ -44,7 +45,6 @@ import { getHostName } from "./host-name.js";
 import { applyWindowsNoDefaultCurrentDirectoryInExePath } from "./paseo-env.js";
 import path from "node:path";
 import type { Logger } from "pino";
-import { z } from "zod";
 
 import {
   createDaemonListeners,
@@ -57,7 +57,6 @@ import {
 export { parseListenString, formatListenTarget, type ListenTarget } from "./listeners.js";
 import {
   createLoopbackAgentEndpoint,
-  createTerminalActivityJsonParser,
   isLoopbackRemoteAddress,
   type LoopbackAgentEndpoint,
 } from "./loopback-agent-endpoint.js";
@@ -205,7 +204,7 @@ import {
   type DaemonTerminalManager,
 } from "../terminal/worker-terminal-manager.js";
 import { withTerminalCreateHook } from "../terminal/terminal-create-hook.js";
-import { applyTerminalAgentHookSetting } from "../terminal/agent-hooks/terminal-agent-hook-setting.js";
+import { cleanupLegacyTerminalAgentHooks } from "../terminal/agent-hooks/cleanup-legacy-hooks.js";
 import { daemonKeyFingerprint, loadOrCreateDaemonKeyPair } from "./daemon-keypair.js";
 import { startLanPairing, type LanSessionRuntime } from "./lan-discovery/index.js";
 import { createRelayControl } from "./relay-control.js";
@@ -309,58 +308,6 @@ const MCP_DEBUG_SECRET = "[redacted]";
 const DOWNLOAD_OPEN_FLAGS =
   process.platform === "win32" ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW;
 
-const TerminalActivityReportSchema = z.object({
-  terminalId: z.string().min(1),
-  token: z.string().min(1),
-  state: z.enum(["running", "idle", "needs-input"]),
-});
-
-const TERMINAL_ACTIVITY_STATE_MAP = {
-  running: "working",
-  idle: "idle",
-  "needs-input": "attention",
-} as const;
-
-export function createTerminalActivityRouteHandler(
-  terminalManager: TerminalManager,
-): express.RequestHandler {
-  return async (req, res) => {
-    if (!isLoopbackRemoteAddress(req.socket.remoteAddress)) {
-      res.status(403).json({ error: "Forbidden" });
-      return;
-    }
-
-    const parsed = TerminalActivityReportSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: "Invalid terminal activity report" });
-      return;
-    }
-
-    const validation = terminalManager.validateTerminalActivityToken(
-      parsed.data.terminalId,
-      parsed.data.token,
-    );
-    if (validation !== "valid") {
-      res.status(403).json({ error: "Forbidden" });
-      return;
-    }
-
-    try {
-      const updated = await terminalManager.setTerminalActivity(
-        parsed.data.terminalId,
-        TERMINAL_ACTIVITY_STATE_MAP[parsed.data.state],
-      );
-      if (!updated) {
-        res.status(403).json({ error: "Forbidden" });
-        return;
-      }
-      res.status(204).end();
-    } catch {
-      res.status(500).json({ error: "Failed to update terminal activity" });
-    }
-  };
-}
-
 function describeMcpRequest(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return { shape: value === null ? "null" : typeof value };
@@ -447,7 +394,6 @@ export interface PaseoDaemonConfig {
     useUgit?: boolean;
   };
   autoArchiveAfterMerge?: boolean;
-  enableTerminalAgentHooks?: boolean;
   appendSystemPrompt?: string;
   defaultSystemPrompt?: boolean;
   terminalProfiles?: TerminalProfile[];
@@ -701,7 +647,8 @@ function createInitialMutableDaemonConfig(
     providers,
     metadataGeneration: createInitialMetadataGenerationConfig(config),
     autoArchiveAfterMerge: config.autoArchiveAfterMerge ?? false,
-    enableTerminalAgentHooks: config.enableTerminalAgentHooks ?? false,
+    // COMPAT(terminalAgentHooksRemoved): keep on the wire as false for older clients; OSC 7501 is now native.
+    enableTerminalAgentHooks: false,
     idleRuntimeCleanup: config.idleRuntimeCleanup !== false,
     resumeOnStartup: config.resumeOnStartup === true,
     resumePrompt: config.resumePrompt ?? "Resume working.",
@@ -951,33 +898,14 @@ async function assemblePaseoDaemon({
   let boundListenTarget: ListenTarget | null = null;
   let loopbackAgentEndpoint: LoopbackAgentEndpoint | null = null;
   let workspaceRegistry: SqliteWorkspaceRegistry | null = null;
-  let terminalWorkerReady: Promise<void> = Promise.resolve();
-  const terminalManagerPromise = startWorkerTerminalManager({
+  const terminalWorkers = await startWorkerTerminalManager({
     paseoHome: config.paseoHome,
     paseoVersion: daemonVersion,
     logger,
-    getTerminalActivityUrl: () => loopbackAgentEndpoint?.getTerminalActivityUrl() ?? null,
-    eagerLaunch: dependencies.lazyTerminalWorker ? false : "background",
-    onEagerLaunchPromise: (ready) => {
-      terminalWorkerReady = ready;
-    },
-  }).then((manager) => {
-    const hooked = withTerminalCreateHook(manager, pluginRuntime, workspaceSandbox);
-    onTerminalManagerCreated(hooked);
-    return hooked;
   });
-  const [keyPairResult, terminalManagerResult] = await Promise.allSettled([
-    loadOrCreateDaemonKeyPair(config.paseoHome, logger),
-    terminalManagerPromise,
-  ]);
-  if (keyPairResult.status === "rejected") {
-    throw keyPairResult.reason;
-  }
-  if (terminalManagerResult.status === "rejected") {
-    throw terminalManagerResult.reason;
-  }
-  const daemonKeyPair = keyPairResult.value;
-  const terminalManager = terminalManagerResult.value;
+  const terminalManager = withTerminalCreateHook(terminalWorkers, pluginRuntime, workspaceSandbox);
+  onTerminalManagerCreated(terminalManager);
+  const daemonKeyPair = await loadOrCreateDaemonKeyPair(config.paseoHome, logger);
   const managedProcesses = createBootstrapManagedProcessRegistry(config, logger);
   const agentProcesses = new AgentProcessStore({ paseoHome: config.paseoHome, logger });
   await agentProcesses.collect();
@@ -1047,7 +975,7 @@ async function assemblePaseoDaemon({
   daemonConfigStore.onFieldChange("trustedProxies", (value) => {
     app.set("trust proxy", value ?? ["loopback"]);
   });
-  applyTerminalAgentHookSetting({ store: daemonConfigStore, logger });
+  await cleanupLegacyTerminalAgentHooks({ logger });
 
   const scriptRuntimeStore = new WorkspaceScriptRuntimeStore();
   const workspaceFileObserver = new FileObserver();
@@ -1156,24 +1084,6 @@ async function assemblePaseoDaemon({
     }
     next();
   });
-
-  // Health check endpoint (bearer-free; mounted after Host + CORS checks to skip downstream middleware).
-  app.get("/api/health", (req, res) => {
-    const json = `{"status":"ok","timestamp":"${new Date().toISOString()}"}`;
-    res.statusCode = 200;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.setHeader("Content-Length", String(json.length));
-    res.end(req.method === "HEAD" ? undefined : json);
-  });
-
-  const handleTerminalActivityRequest = createTerminalActivityRouteHandler(terminalManager);
-
-  // Local, harmless, and token-gated; deliberately skips daemon auth.
-  app.post(
-    "/api/terminal-activity",
-    createTerminalActivityJsonParser(),
-    handleTerminalActivityRequest,
-  );
 
   // Serve the bundled browser web UI when enabled. Mounted after host/CORS
   // handling, but before daemon bearer auth, so static app files load without
@@ -2429,7 +2339,7 @@ async function assemblePaseoDaemon({
     // `sessionIdGenerator: undefined` transport.
     const createAgentMcpSession = async (
       callerAgentId?: string,
-      options?: { voiceOnly?: boolean },
+      options?: { voiceOnly?: boolean; lazyTools?: boolean },
     ) => {
       if (callerAgentId && !options?.voiceOnly) {
         await agentManager.refreshPluginTools(callerAgentId);
@@ -2446,6 +2356,7 @@ async function assemblePaseoDaemon({
             : undefined,
           voiceOnly: options?.voiceOnly,
         }),
+        { lazyTools: options?.lazyTools },
       );
 
       const handler = createMcpHandler(() => agentMcpServer, {
@@ -2540,6 +2451,7 @@ async function assemblePaseoDaemon({
         const voiceOnly = voiceActive && !generalPaseoToolsEnabled;
         const { handler, toNodeHandler } = await createAgentMcpSession(callerAgentId, {
           voiceOnly,
+          lazyTools: req.header(LAZY_TOOLS_HEADER) === "1",
         });
         try {
           // express.json() already consumed the stream, so hand the parsed body over.
@@ -2577,7 +2489,6 @@ async function assemblePaseoDaemon({
 
     loopbackAgentEndpoint = createLoopbackAgentEndpoint({
       handleAgentMcpRequest,
-      handleTerminalActivityRequest,
     });
   }
 
@@ -2706,6 +2617,10 @@ async function assemblePaseoDaemon({
             if (config.auth?.password) {
               logger.info("Daemon password authentication enabled");
             }
+            // Not awaited: boot does not wait for the worker, a terminal creation does.
+            if (!dependencies.lazyTerminalWorker) {
+              void terminalWorkers.launchWorker();
+            }
 
             wsServer = new VoiceAssistantWebSocketServer(
               httpServer,
@@ -2786,10 +2701,7 @@ async function assemblePaseoDaemon({
             );
             await wsServer.initializeReceiptStores();
             pluginRuntime.bindPaseoSessionHost(wsServer);
-            const [pluginStartResult] = await Promise.allSettled([
-              pluginRuntime.start(),
-              terminalWorkerReady,
-            ]);
+            const [pluginStartResult] = await Promise.allSettled([pluginRuntime.start()]);
             if (pluginStartResult.status === "rejected") {
               throw pluginStartResult.reason;
             }

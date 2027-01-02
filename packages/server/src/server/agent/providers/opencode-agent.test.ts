@@ -1891,10 +1891,18 @@ describe("OpenCode adapter startTurn error handling", () => {
       expect(events).toContainEqual({
         type: "timeline",
         provider: "opencode",
-        item: {
-          type: "error",
-          message: "Provider retry (attempt 1): model does not exist",
-        },
+        item: expect.objectContaining({
+          type: "tool_call",
+          name: "opencode_retry",
+          status: "running",
+          error: null,
+          detail: {
+            type: "plain_text",
+            label: "Provider retry (attempt 1): model does not exist",
+            icon: "sparkles",
+          },
+          metadata: { synthetic: true, source: "opencode_stream_retry" },
+        }),
         turnId: turnIdAt(events, 0),
       });
       expect(events.some((event) => event.type === "turn_failed")).toBe(false);
@@ -7735,118 +7743,119 @@ test("OpenCode v1 runtime safety retains terminals and busy sessions on its shar
   }
 });
 
-describe("parseOpenCodeToolPartEnvelope parity with OpencodeToolPartTimelineEnvelopeSchema", () => {
-  const cases: Array<{ label: string; input: unknown }> = [
-    {
-      label: "branch 1: callID present with full state and passthrough fields",
-      input: {
-        type: "tool",
-        tool: "  bash  ",
-        callID: "  call-123  ",
-        id: "part-999",
-        extra: true,
-        state: {
-          status: "completed",
-          input: { command: "ls -la" },
-          output: "ok",
-          error: undefined,
-          metadata: { exitCode: 0, cwd: "/tmp" },
-          time: { start: 1, end: 2 },
-        },
-      },
-    },
-    {
-      label: "branch 1: callID present without id or state",
-      input: { tool: "read", callID: "call-only" },
-    },
-    {
-      label: "branch 2: id fallback when callID is omitted",
-      input: {
-        tool: "edit",
-        id: "  part-456  ",
-        state: { status: "running", input: { filePath: "a.ts" } },
-      },
-    },
-    {
-      label: "branch 2: id fallback when callID is whitespace-only",
-      input: {
-        tool: "glob",
-        callID: "   ",
-        id: "part-789",
-        state: { status: "error", error: "boom" },
-      },
-    },
-    {
-      label: "branch 3: neither callID nor id present",
-      input: {
-        tool: "grep",
-        state: { status: "pending", input: { pattern: "foo" } },
-      },
-    },
-    {
-      label: "branch 3: both callID and id are whitespace-only",
-      input: {
-        tool: "  grep  ",
-        callID: " \t ",
-        id: "",
-        state: {},
-      },
-    },
-    { label: "malformed: null", input: null },
-    { label: "malformed: undefined", input: undefined },
-    { label: "malformed: primitive", input: "tool" },
-    { label: "malformed: array", input: [] },
-    { label: "malformed: missing tool", input: { callID: "call-1" } },
-    { label: "malformed: empty tool", input: { tool: "   ", callID: "call-1" } },
-    { label: "malformed: non-string tool", input: { tool: 42, callID: "call-1" } },
-    { label: "malformed: non-string callID", input: { tool: "bash", callID: 123, id: "part-1" } },
-    { label: "malformed: null callID", input: { tool: "bash", callID: null, id: "part-1" } },
-    { label: "malformed: non-string id", input: { tool: "bash", callID: "call-1", id: 99 } },
-    { label: "malformed: null state", input: { tool: "bash", callID: "call-1", state: null } },
-    { label: "malformed: array state", input: { tool: "bash", callID: "call-1", state: [] } },
-    {
-      label: "malformed: non-string state.status",
-      input: { tool: "bash", callID: "call-1", state: { status: 200 } },
-    },
-    {
-      label: "malformed: null state.metadata",
-      input: { tool: "bash", callID: "call-1", state: { metadata: null } },
-    },
-    {
-      label: "malformed: array state.metadata",
-      input: { tool: "bash", callID: "call-1", state: { metadata: ["x"] } },
-    },
-  ];
-
-  test.each(cases)("$label", ({ input }) => {
-    const zodResult = OpencodeToolPartTimelineEnvelopeSchema.safeParse(input);
-    const expected = zodResult.success ? zodResult.data : null;
-    expect(parseOpenCodeToolPartEnvelope(input)).toEqual(expected);
+test("OpenCode v1 gap replay of a stored completed tool does not settle an active retry", async () => {
+  const { parent: session, openCode } = await createParentSession("ses_retry_gap_replay");
+  const collected: AgentStreamEvent[] = [];
+  const unsubscribe = session.subscribe((event) => {
+    collected.push(event);
   });
+  try {
+    openCode.sessionPromptAsyncEvents = [];
+    await session.startTurn("run tool then retry");
+    const dispatchMessageId = openCode.calls.sessionPromptAsync[0]!.messageID!;
+    openCode.sessionMessagesResponse = {
+      data: [
+        {
+          info: { id: dispatchMessageId, sessionID: session.id, role: "user" },
+          parts: [
+            {
+              id: "part_user",
+              sessionID: session.id,
+              messageID: dispatchMessageId,
+              type: "text",
+              text: "run tool then retry",
+            },
+          ],
+        },
+        {
+          info: { id: "msg_asst_1", sessionID: session.id, role: "assistant" },
+          parts: [
+            {
+              id: "part_tool_1",
+              sessionID: session.id,
+              messageID: "msg_asst_1",
+              type: "tool",
+              callID: "call_tool_before_retry",
+              tool: "bash",
+              state: {
+                status: "completed",
+                input: { command: "echo hi" },
+                output: "hi",
+              },
+            },
+          ],
+        },
+      ],
+    };
 
-  test("mapOpenCodeToolPart maps MCP tool names and returns null when callId is absent", () => {
-    const mapped = __openCodeInternals.mapOpenCodeToolPart(
-      {
-        tool: "  github_list_issues  ",
-        callID: "  call-mcp-1  ",
-        state: {
-          status: "completed",
-          input: { repo: "paseo" },
-          output: "[]",
+    openCode.emitEvent({
+      type: "session.status",
+      properties: {
+        sessionID: session.id,
+        status: { type: "retry", attempt: 1, message: "Upstream 503", next: Date.now() + 1000 },
+      },
+    });
+    const collectRetryItems = () =>
+      collected
+        .filter(
+          (event): event is Extract<AgentStreamEvent, { type: "timeline" }> =>
+            event.type === "timeline",
+        )
+        .map((event) => event.item)
+        .filter(
+          (item): item is ToolCallTimelineItem =>
+            item.type === "tool_call" && item.name === "opencode_retry",
+        );
+    await vi.waitFor(() => expect(collectRetryItems()).toHaveLength(1));
+    const originalCallId = collectRetryItems()[0]!.callId;
+
+    // Reconnect while OpenCode still reports retry; gap replay re-emits the earlier tool result.
+    openCode.sessionStatusResponse = {
+      data: {
+        [session.id ?? ""]: {
+          type: "retry",
+          attempt: 1,
+          message: "Upstream 503",
+          next: Date.now() + 1000,
         },
       },
-      ["github"],
+    };
+    openCode.emitEvent({ type: "server.connected", properties: {} });
+    await vi.waitFor(() =>
+      expect(
+        collected.some(
+          (event) =>
+            event.type === "timeline" &&
+            event.item.type === "tool_call" &&
+            event.item.callId === "call_tool_before_retry",
+        ),
+      ).toBe(true),
     );
-    expect(mapped).not.toBeNull();
-    expect(mapped?.name).toBe("github_list_issues");
-    expect(mapped?.callId).toBe("call-mcp-1");
-    expect(mapped?.mcp).toEqual({ server: "github", tool: "list_issues" });
 
-    expect(
-      __openCodeInternals.mapOpenCodeToolPart(
-        { tool: "grep", callID: "   ", id: "  ", state: { status: "running" } },
-        ["github"],
-      ),
-    ).toBeNull();
-  });
+    // Next retry attempt after gap replay must retain the original retry callId without a
+    // premature Reconnected settlement in between.
+    openCode.emitEvent({
+      type: "session.status",
+      properties: {
+        sessionID: session.id,
+        status: { type: "retry", attempt: 2, message: "Still 503", next: Date.now() + 2000 },
+      },
+    });
+    await vi.waitFor(() => expect(collectRetryItems()).toHaveLength(2));
+    expect(collectRetryItems()).toMatchObject([
+      {
+        callId: originalCallId,
+        status: "running",
+        detail: { label: "Provider retry (attempt 1): Upstream 503" },
+      },
+      {
+        callId: originalCallId,
+        status: "running",
+        detail: { label: "Provider retry (attempt 2): Still 503" },
+      },
+    ]);
+  } finally {
+    unsubscribe();
+    await session.close();
+  }
 });
