@@ -274,8 +274,25 @@ function PointerHoverCard({
       // Closing an unmounted overlay restores focus on a microtask, after passive effects have
       // re-attached this listener. Restored focus is not the user moving onto the trigger.
       if (isRestoringOverlayFocus()) return;
-      keyboardFocusedRef.current = (event.target as Element).matches(":focus-visible");
-      if (keyboardFocusedRef.current || openDelayMs === 0) openNow();
+      const target = event.target as Element;
+      keyboardFocusedRef.current = target.matches(":focus-visible");
+      if (trigger.contains(target) && (keyboardFocusedRef.current || openDelayMs === 0)) {
+        openNow();
+      } else if ((contentRef.current as unknown as HTMLElement | null)?.contains(target)) {
+        clearGraceTimer();
+      }
+    };
+    // Only keyboard focus keeps the card open, so only losing keyboard focus closes it. A button
+    // that disables itself on press drops pointer focus while the pointer is still on the card.
+    const focusLeft = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      const next = event.relatedTarget as Node | null;
+      const content = contentRef.current as unknown as HTMLElement | null;
+      const leftCard = trigger.contains(target) || Boolean(content?.contains(target));
+      const stayedInside = trigger.contains(next) || Boolean(content?.contains(next));
+      if (keyboardFocusedRef.current && leftCard && !stayedInside) {
+        scheduleClose();
+      }
     };
     const activateClosedTrigger = (event: KeyboardEvent) => {
       if (
@@ -291,11 +308,20 @@ function PointerHoverCard({
     document.addEventListener("focusout", focusLeft);
     trigger.addEventListener("keydown", activateClosedTrigger);
     return () => {
-      document.removeEventListener("focusin", focusEnteredContent);
+      document.removeEventListener("focusin", focusEntered);
       document.removeEventListener("focusout", focusLeft);
       trigger.removeEventListener("keydown", activateClosedTrigger);
     };
-  }, [clearGraceTimer, closeWithFade, isOpen, scheduleClose]);
+  }, [
+    clearGraceTimer,
+    closeWithFade,
+    enabled,
+    isOpen,
+    openDelayMs,
+    keyPressed,
+    openNow,
+    scheduleClose,
+  ]);
 
   useAnchorMoveDismiss({
     enabled: isOpen,

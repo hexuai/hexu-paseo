@@ -543,3 +543,16 @@ export function createTerminalManager(): LocalTerminalManager {
     },
   };
 }
+export async function listAllTerminalSessions(
+  manager: Pick<TerminalManager, "listTerminalSessions" | "listDirectories" | "getTerminals">,
+  workspaceId?: string,
+): Promise<TerminalSession[]> {
+  if (manager.listTerminalSessions) return manager.listTerminalSessions(workspaceId);
+  const lists = await Promise.all(
+    manager.listDirectories().map((cwd) => manager.getTerminals(cwd)),
+  );
+  const sessions = lists
+    .flat()
+    .filter((session) => workspaceId === undefined || session.workspaceId === workspaceId);
+  return [...new Map(sessions.map((session) => [session.id, session])).values()];
+}

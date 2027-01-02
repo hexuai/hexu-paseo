@@ -1815,7 +1815,6 @@ export function Combobox({
     usesDesktopComboboxPlacement,
     effectiveOptionsPosition,
   });
-  const { height: windowHeight, width: windowWidth } = useWindowDimensions();
   const snapPoints = useMemo(() => ["60%", "90%"], []);
   const [availableSize, setAvailableSize] = useState<{ width?: number; height?: number } | null>(
     null,

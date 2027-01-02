@@ -18,6 +18,7 @@ type SupervisorLifecycleMessage =
       type: "paseo:shutdown";
       reason: string;
       keepTerminals: boolean;
+      keepAgents: boolean;
     }
   | {
       type: "paseo:ready";
@@ -29,11 +30,13 @@ type SupervisorLifecycleMessage =
       type: "paseo:restart";
       reason?: string;
       keepTerminals: boolean;
+      keepAgents: boolean;
     }
   | {
       type: "paseo:fatal";
       reason: string;
       keepTerminals: false;
+      keepAgents: false;
     };
 
 interface BootstrapResult {
@@ -173,14 +176,16 @@ async function main() {
       reason?: string;
       successExitCode?: number;
       keepTerminals?: boolean;
+      keepAgents?: boolean;
     },
   ) => {
     const reason = options?.reason ?? `worker_received_${signal}`;
-    // Signals mean "stop and close terminals"; only an explicit keep request keeps them.
+    // Signals mean "stop and close terminals/agents"; only an explicit keep request keeps them.
     const keepTerminals = options?.keepTerminals === true;
+    const keepAgents = options?.keepAgents === true;
     if (!shutdownPromise) {
       logger.info(
-        { signal, reason, keepTerminals, ...getProcessDiagnostics() },
+        { signal, reason, keepTerminals, keepAgents, ...getProcessDiagnostics() },
         `${signal} received, shutting down gracefully...`,
       );
 
@@ -200,7 +205,7 @@ async function main() {
             return 1;
           }
           try {
-            await daemon.stop({ keepTerminals });
+            await daemon.stop({ keepTerminals, keepAgents });
           } finally {
             // Withdrawn only once the owner listener is closed, as paseo.pid keeps
             // ownerEndpoint until the worker exits under a supervisor that publishes it.
@@ -245,12 +250,14 @@ async function main() {
       const fields = {
         reason: intent.reason,
         keepTerminals: intent.keepTerminals,
+        keepAgents: intent.keepAgents,
       };
       logger.fatal(fields, "Fatal daemon error; shutting down without restart");
       const sent = sendSupervisorLifecycleMessage({
         type: "paseo:fatal",
         reason: intent.reason,
         keepTerminals: false,
+        keepAgents: false,
       });
       recordLifecycleIntentDispatched(intent.type, fields);
       if (sent) {
@@ -260,6 +267,7 @@ async function main() {
         reason: intent.reason,
         successExitCode: 1,
         keepTerminals: false,
+        keepAgents: false,
       });
       return;
     }
@@ -268,6 +276,7 @@ async function main() {
       requestId: intent.requestId,
       reason: intent.reason,
       keepTerminals: intent.keepTerminals,
+      keepAgents: intent.keepAgents,
     };
     if (intent.type === "shutdown") {
       logger.warn(fields, "Shutdown requested via websocket");
@@ -275,6 +284,7 @@ async function main() {
         type: "paseo:shutdown",
         reason: intent.reason,
         keepTerminals: intent.keepTerminals,
+        keepAgents: intent.keepAgents,
       });
       recordLifecycleIntentDispatched(intent.type, fields);
       if (sent) {
@@ -283,6 +293,7 @@ async function main() {
       beginShutdown("shutdown lifecycle intent", {
         reason: intent.reason,
         keepTerminals: intent.keepTerminals,
+        keepAgents: intent.keepAgents,
       });
       return;
     }
@@ -292,6 +303,7 @@ async function main() {
       type: "paseo:restart",
       ...(intent.reason ? { reason: intent.reason } : {}),
       keepTerminals: intent.keepTerminals,
+      keepAgents: intent.keepAgents,
     });
     recordLifecycleIntentDispatched(intent.type, fields);
     if (sent) {
@@ -301,6 +313,7 @@ async function main() {
       reason: intent.reason,
       successExitCode: 0,
       keepTerminals: intent.keepTerminals,
+      keepAgents: intent.keepAgents,
     });
   };
 
@@ -349,10 +362,15 @@ async function main() {
         return;
       }
       if (type === "paseo:graceful-shutdown") {
-        const { reason, keepTerminals } = message as { reason?: unknown; keepTerminals?: unknown };
+        const { reason, keepTerminals, keepAgents } = message as {
+          reason?: unknown;
+          keepTerminals?: unknown;
+          keepAgents?: unknown;
+        };
         beginShutdown("Supervisor shutdown request", {
           reason: typeof reason === "string" ? reason : "supervisor_requested_shutdown",
           keepTerminals: keepTerminals === true,
+          keepAgents: keepAgents === true,
         });
       }
     });

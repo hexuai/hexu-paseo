@@ -17,10 +17,14 @@ function loadSchemaCompiler(): Ajv {
   return schemaCompiler;
 }
 
+const native = process.versions.v8 === "0.0.0";
+const schemas = native ? null : loadSchemaCompiler();
+const nativeSchemas = native ? createJsonSchemaCompiler() : null;
+
 export function structuredOutput(input: unknown) {
   const schema = z.union([z.boolean(), z.record(z.string(), z.json())]).parse(input);
-  const schemas = loadSchemaCompiler();
-  const validate = schemas.compile(schema);
+  const compiled = nativeSchemas ? nativeSchemas.compile(schema) : null;
+  const validate = schemas ? schemas.compile(schema) : null;
   return {
     schema,
     assert(history: SessionMessageInfo[]) {

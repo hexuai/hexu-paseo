@@ -110,6 +110,7 @@ export interface HeadlessTerminalCallbacks {
 }
 
 export interface HeadlessTerminalOptions {
+  engine?: TerminalVtEngine;
   rows: number;
   cols: number;
   /** Defaults to 10_000. */
@@ -225,7 +226,7 @@ export async function createHeadlessTerminalEmulator(
  * the program when that program asked for color scheme updates (DEC mode 2031); each engine
  * supplies whether it did.
  */
-function createPaletteState(initial: ResolvedTerminalPalette) {
+function createPaletteState(initial: ResolvedTerminalPalette | undefined) {
   let current = initial;
   return {
     get current() {
@@ -446,7 +447,7 @@ function createXtermEmulator(options: HeadlessTerminalOptions): HeadlessTerminal
       callbacks.onWritePty(`\x1b[?${buffer.cursorY + 1};${buffer.cursorX + 1}R`);
       return true;
     }
-    if (params[0] === 996) {
+    if (params[0] === 996 && palette.current) {
       callbacks.onWritePty(formatColorSchemeReport(palette.current.colorScheme));
       return true;
     }
@@ -457,7 +458,7 @@ function createXtermEmulator(options: HeadlessTerminalOptions): HeadlessTerminal
       if (data.trim() !== "?") {
         return false;
       }
-      const response = palette.current.oscResponses.get(code);
+      const response = palette.current?.oscResponses.get(code);
       if (!response) {
         return false;
       }

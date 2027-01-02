@@ -23,7 +23,6 @@ const FRAME_TAG_JSON = 0x01;
 const FRAME_TAG_BINARY = 0x02;
 const BINARY_HEADER_LENGTH_BYTES = 4;
 const MAX_JSON_VALIDATION_DEPTH = 64;
-const EMPTY_BUFFER = Buffer.alloc(0);
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 export const NEUTRAL_FRAME_PROTOCOL_VERSION = 10;
@@ -226,14 +225,14 @@ export const NEUTRAL_FRAME_CODEC: TerminalWorkerFrameCodec = {
 export const LEGACY_V8_FRAME_CODEC: TerminalWorkerFrameCodec = {
   kind: "v8",
   encodeFrame(value: unknown): Buffer {
-    const payload = serialize(value);
+    const payload = serializePayload(value);
     const frame = allocateFrameBuffer(payload.length);
     frame.set(payload, FRAME_HEADER_BYTES);
     return frame;
   },
   decodePayload(payload: Buffer): unknown {
     try {
-      return deserialize(payload);
+      return deserializePayload(payload);
     } catch (error) {
       throw new TerminalWorkerFrameError(
         `Malformed legacy v8 terminal worker frame: ${error instanceof Error ? error.message : String(error)}`,
@@ -269,7 +268,11 @@ function readFrameLength(buffer: Buffer, offset: number): number {
 }
 
 export class FrameDecoder {
-  private buffered: Buffer = EMPTY_BUFFER;
+  private readonly header = Buffer.allocUnsafe(FRAME_HEADER_BYTES);
+  private headerUsed = 0;
+  private length: number | null = null;
+  private payload: Buffer | null = null;
+  private payloadUsed = 0;
   private readonly codec: TerminalWorkerFrameCodec;
 
   constructor(codec: TerminalWorkerFrameCodec = NEUTRAL_FRAME_CODEC) {
@@ -295,7 +298,7 @@ export class FrameDecoder {
       }
       const remaining = this.length - this.payloadUsed;
       if (!this.payload && chunk.length - offset >= remaining) {
-        messages.push(deserializePayload(chunk.subarray(offset, offset + remaining)));
+        messages.push(this.codec.decodePayload(chunk.subarray(offset, offset + remaining)));
         offset += remaining;
         this.length = null;
         continue;
@@ -305,16 +308,11 @@ export class FrameDecoder {
       this.appendPayload(chunk, offset, copied, this.length);
       offset += copied;
       if (this.payloadUsed === this.length) {
-        messages.push(deserializePayload(this.payload!.subarray(0, this.length)));
+        messages.push(this.codec.decodePayload(this.payload!.subarray(0, this.length)));
         this.length = null;
         this.payload = null;
         this.payloadUsed = 0;
       }
-      const end = FRAME_HEADER_BYTES + length;
-      if (this.buffered.length < end) break;
-      const payload = this.buffered.subarray(FRAME_HEADER_BYTES, end);
-      this.buffered = end === this.buffered.length ? EMPTY_BUFFER : this.buffered.subarray(end);
-      messages.push(this.codec.decodePayload(payload));
     }
     return messages;
   }

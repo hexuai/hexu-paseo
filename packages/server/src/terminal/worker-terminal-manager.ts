@@ -1336,7 +1336,7 @@ export async function startWorkerTerminalManager(
 
   await prune();
   return createTerminalWorkerPool({
-    current: initial.current,
+    current,
     draining,
     incompatible: null,
     startCurrent,
@@ -1362,55 +1362,9 @@ export async function startWorkerTerminalManager(
         );
       });
     },
-    eagerStart: initial.eagerStart,
-    onEagerStartError: initial.onEagerStartError,
-    onEagerStartPromise: options.onEagerLaunchPromise,
   });
 }
 
-async function resolveInitialTerminalWorker(input: {
-  current: TerminalWorkerPoolMember | null;
-  eagerLaunch: boolean | "background" | undefined;
-  startCurrent: () => Promise<TerminalWorkerPoolMember>;
-  logger: Logger;
-}): Promise<{
-  current: TerminalWorkerPoolMember | null;
-  eagerStart: boolean;
-  onEagerStartError: (error: unknown) => void;
-}> {
-  const onEagerStartError = (error: unknown) => logEagerTerminalLaunchError(input.logger, error);
-  if (input.current || input.eagerLaunch === false) {
-    return { current: input.current, eagerStart: false, onEagerStartError };
-  }
-  if (input.eagerLaunch === "background") {
-    return { current: null, eagerStart: true, onEagerStartError };
-  }
-  try {
-    return { current: await input.startCurrent(), eagerStart: false, onEagerStartError };
-  } catch (error) {
-    onEagerStartError(error);
-    return { current: null, eagerStart: false, onEagerStartError };
-  }
-}
-
-function logEagerTerminalLaunchError(logger: Logger, error: unknown): void {
-  if (error instanceof NoTerminalWorkerAvailableError) {
-    logger.warn(error.message);
-    return;
-  }
-  // The daemon starts without terminals rather than not at all. A worker that cannot start
-  // here is launched again by the first terminal creation, which reports the same error
-  // if it still cannot.
-  logger.error(
-    { err: error },
-    "Terminal worker did not start; terminals are unavailable until one starts",
-  );
-}
-
-// Every worker that may still run in this home, one per record: a worker and its cleanup record
-// are listed as one. Unreadable records, live workers (accepting or stranded), and workers
-// whose socket probe was inconclusive count; a worker confirmed gone, a pid proven to belong to
-// another process, or an unverified refused-socket record does not.
 async function countRunningTerminalWorkers(
   paseoHome: string,
   inspector: TerminalWorkerProcessInspector,

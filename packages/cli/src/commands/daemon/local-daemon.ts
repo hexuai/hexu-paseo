@@ -28,6 +28,21 @@ function resolvePackageRootFromDir(startDir: string, packageName: string): strin
     currentDir = parentDir;
   }
 }
+function resolveServerRunnerFromDir(currentDir: string): string | null {
+  const packageJsonPath = path.join(currentDir, "package.json");
+  if (!existsSync(packageJsonPath)) return null;
+  try {
+    const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf-8")) as { name?: string };
+    if (packageJson.name !== "@getpaseo/server") return null;
+    const distRunner = path.join(currentDir, "dist", "scripts", "supervisor-entrypoint.js");
+    if (existsSync(distRunner)) {
+      return distRunner;
+    }
+    return path.join(currentDir, "scripts", "supervisor-entrypoint.ts");
+  } catch {
+    return null;
+  }
+}
 
 function resolveDaemonRunnerEntry(): string {
   if ("paseoAot" in globalThis || import.meta.url.startsWith("file:///$bunfs/")) {
@@ -151,16 +166,19 @@ export async function launchLocalDaemon(options: {
   process.once("SIGINT", cancel);
   process.once("SIGTERM", cancel);
   try {
-    const entry = resolveDaemonRunnerEntry();
-    const cliExecutable = resolveCliExecutablePath();
+    const native = process.versions.v8 === "0.0.0";
+    const entry = native ? "" : resolveDaemonRunnerEntry();
+    const cliExecutable = native ? process.execPath : resolveCliExecutablePath();
     const daemonEnv: NodeJS.ProcessEnv =
       !process.env.PASEO_CLI?.trim() && cliExecutable
         ? { ...process.env, PASEO_CLI: cliExecutable }
         : process.env;
     return await startDaemonInstance({
       home: resolvePaseoHome({ PASEO_HOME: options.home }),
-      command: process.execPath,
-      args: [...sourceLoaderExecArgv(entry), entry],
+      command: native
+        ? resolveNativeDaemonBinary(path.dirname(process.execPath))
+        : process.execPath,
+      args: native ? [] : [...sourceLoaderExecArgv(entry), entry],
       env: daemonEnv,
       mode: options.foreground ? "deployment" : "managed",
       foreground: options.foreground,

@@ -480,6 +480,7 @@ export class WorkspaceFilesSession {
             mode,
             directory: null,
             file: null,
+            ...(request.binaryTransfer ? { binaryTransfer: null } : {}),
             error: getErrorMessage(error),
             requestId,
           },

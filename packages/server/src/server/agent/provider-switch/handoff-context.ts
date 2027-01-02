@@ -14,6 +14,61 @@ import {
   type ActivityEntry,
 } from "../activity-curator.js";
 
+const execFileAsync = promisify(execFile);
+const GIT_PROBE_TIMEOUT_MS = 2_000;
+const MAX_SAMPLE_DIRTY_FILES = 5;
+
+export interface LocalGitHandoffSummary {
+  branch: string | null;
+  dirtyCount: number;
+  sampleDirtyFiles: string[];
+  unpushedCommits: number | null;
+}
+
+async function runGitRead(cwd: string, args: readonly string[]): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync("git", [...args], {
+      cwd,
+      timeout: GIT_PROBE_TIMEOUT_MS,
+      maxBuffer: 256 * 1024,
+    });
+    return stdout;
+  } catch {
+    return null;
+  }
+}
+
+/** Fast, read-only git summary of `cwd` for local -> cloud handoff context. */
+export async function readLocalGitHandoffSummary(
+  cwd: string,
+): Promise<LocalGitHandoffSummary | null> {
+  const inside = (await runGitRead(cwd, ["rev-parse", "--is-inside-work-tree"]))?.trim();
+  if (inside !== "true") return null;
+  const [rawBranch, rawStatus, rawAhead] = await Promise.all([
+    runGitRead(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]),
+    runGitRead(cwd, ["status", "--porcelain=v1"]),
+    runGitRead(cwd, ["rev-list", "--count", "@{u}..HEAD"]),
+  ]);
+  const branchText = rawBranch?.trim() || null;
+  const branch = branchText && branchText !== "HEAD" ? branchText : null;
+  const dirtyLines = (rawStatus ?? "")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length >= 4);
+  const sampleDirtyFiles = dirtyLines
+    .slice(0, MAX_SAMPLE_DIRTY_FILES)
+    .map((line) => line.slice(3).trim())
+    .filter(Boolean);
+  const parsedAhead = rawAhead !== null ? Number.parseInt(rawAhead.trim(), 10) : Number.NaN;
+  const unpushedCommits = Number.isFinite(parsedAhead) && parsedAhead >= 0 ? parsedAhead : null;
+  return {
+    branch,
+    dirtyCount: dirtyLines.length,
+    sampleDirtyFiles,
+    unpushedCommits,
+  };
+}
+
 const HANDOFF_TAIL_LIMIT = 80;
 export const MAX_HANDOFF_CONTEXT_CHARS = MAX_FORK_CONTEXT_CHARS;
 const MAX_HANDOFF_METADATA_CHARS = 1_000;

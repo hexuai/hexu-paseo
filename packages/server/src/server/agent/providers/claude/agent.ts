@@ -5039,6 +5039,7 @@ class ClaudeAgentSession implements AgentSession {
 
     let paseoMcpServer: McpServer | null = null;
     if (this.paseoTools && !(PASEO_MCP_SERVER_NAME in configuredExternal)) {
+      const { createPaseoMcpServer } = await import("../../mcp-server-core.js");
       paseoMcpServer = await createPaseoMcpServer(this.paseoTools, {
         name: PASEO_MCP_SERVER_NAME,
         version: "2.0.0",
@@ -6913,10 +6914,10 @@ class ClaudeAgentSession implements AgentSession {
       }
     }
     const tagged = turnId ? { ...event, turnId } : event;
-    this.deliver(tagged);
+    this.deliver(tagged, delivery);
   }
 
-  private deliver(tagged: AgentStreamEvent): void {
+  private deliver(tagged: AgentStreamEvent, delivery?: TimelineDelivery): void {
     if (!this.outputGate.admit(tagged)) return;
     this.logger.trace(
       {

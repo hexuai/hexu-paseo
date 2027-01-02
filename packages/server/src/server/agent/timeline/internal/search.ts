@@ -1,17 +1,17 @@
-import { createRequire } from "node:module";
 import type MarkdownIt from "markdown-it";
-import type { ProjectedTimelineRow } from "../../timeline-projection.js";
+import { setImmediate } from "node:timers/promises";
+import type { TimelineSearchPage } from "../../timeline-projection.js";
+import { normalizeSearchText, stripSearchCarriageReturns } from "./search-text.js";
 
-const require = createRequire(import.meta.url);
-let markdown: MarkdownIt | undefined;
+let loadedMarkdown: MarkdownIt | undefined;
+let markdownPromise: Promise<MarkdownIt> | undefined;
 
-/** markdown-it loads with the first timeline search, not with the daemon. */
-function loadMarkdownParser(): MarkdownIt {
-  if (!markdown) {
-    const Parser = require("markdown-it") as typeof MarkdownIt;
-    markdown = new Parser({ html: false });
-  }
-  return markdown;
+function loadMarkdown(): Promise<MarkdownIt> {
+  markdownPromise ??= import("markdown-it").then(({ default: MarkdownItCtor }) => {
+    loadedMarkdown = new MarkdownItCtor({ html: false });
+    return loadedMarkdown;
+  });
+  return markdownPromise;
 }
 
 export const TIMELINE_SEARCH_PAGE_SIZE = 200;
@@ -60,18 +60,22 @@ const WHITESPACE_RE = /\s+/;
 // source is never searched whole, because a match the client cannot highlight — across
 // a block boundary, or on syntax the reader never sees — still inflates the total until
 // navigation reaches that message and drops it.
-function searchableBlocks(text: string): string[] {
-  return loadMarkdownParser()
-    .parse(text, {})
-    .map((token) => {
-      if (token.type === "inline") {
-        return (token.children ?? [])
-          .map((child) => {
-            if (child.type === "text" || child.type === "code_inline") return child.content;
-            if (child.type === "softbreak" || child.type === "hardbreak") return "\n";
-            return "";
-          })
-          .join("");
+function searchableBlocks(markdown: MarkdownIt, text: string): string[] {
+  const tokens = markdown.parse(text, {});
+  const blocks: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.type === "inline") {
+      const children = token.children;
+      if (!children || children.length === 0) continue;
+      let block = "";
+      for (let j = 0; j < children.length; j++) {
+        const child = children[j]!;
+        if (child.type === "text" || child.type === "code_inline") {
+          block += child.content;
+        } else if (child.type === "softbreak" || child.type === "hardbreak") {
+          block += "\n";
+        }
       }
       if (block.length > 0) {
         blocks.push(block);

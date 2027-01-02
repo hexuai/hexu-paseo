@@ -202,11 +202,10 @@ describe("buildProviderSwitchHandoff", () => {
     expect(renderProviderPromptText(combined)).toContain("Continue here");
   });
 
-  it("adds local/cloud environment notes and cloud branch metadata in handoff headers", () => {
+  it("adds local/cloud environment notes and cloud branch metadata in handoff headers", async () => {
     const sampleRows = [row(1, { type: "user_message", text: "Fix tests" })];
-    const toCloud = buildProviderSwitchHandoff({
-      rows: sampleRows,
-      hasOlder: false,
+    const toCloud = await buildProviderSwitchHandoff({
+      newestFirst: newestFirst(sampleRows),
       fromProvider: "claude",
       toProvider: "claude-cloud",
       cwd: "/repo",
@@ -222,9 +221,8 @@ describe("buildProviderSwitchHandoff", () => {
     expect(toCloud.attachment?.text).toContain("1 unpushed commit(s)");
     expect(toCloud.attachment?.text).toContain("Migrated from a local checkout to a cloud sandbox");
 
-    const toLocal = buildProviderSwitchHandoff({
-      rows: sampleRows,
-      hasOlder: false,
+    const toLocal = await buildProviderSwitchHandoff({
+      newestFirst: newestFirst(sampleRows),
       fromProvider: "claude-cloud",
       toProvider: "claude",
       cwd: "/repo",

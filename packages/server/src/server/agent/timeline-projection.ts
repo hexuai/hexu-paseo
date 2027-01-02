@@ -1447,3 +1447,9 @@ export function selectItemsByProjectedLimit(input: {
     shownProjected: window.projectedEntries.length,
   };
 }
+interface ProjectedWindowSelection {
+  projectedEntries: TimelineProjectionEntry[];
+  selectedRows: AgentTimelineRow[];
+  minSeq: number | null;
+  maxSeq: number | null;
+}

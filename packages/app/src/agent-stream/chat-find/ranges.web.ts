@@ -1,6 +1,7 @@
 import { promptMatchRanges } from "@/rich-text";
-import { textRunMatches, type TextRun } from "@/utils/text-run-ranges.web";
-import { findPattern } from "./pattern";
+
+const BLOCK_TAGS = new Set(["p", "pre", "li", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"]);
+const IGNORED_TAGS = new Set(["annotation", "annotation-xml", "button", "svg", "script", "style"]);
 
 const BLOCKS = [
   ...Array.from(BLOCK_TAGS).flatMap((tag) => [tag, `[data-paseo-markdown-tag="${tag}"]`]),
@@ -202,8 +203,12 @@ function collectGroupMatches(
 }
 
 /** Local offsets belong to the DOM that supplied the text, never to a host parser. */
-export function findRenderedMatches(row: HTMLElement, query: string): Range[] {
-  const pattern = findPattern(query);
+export function findRenderedMatches(
+  row: HTMLElement,
+  query: string,
+  compiledPattern?: RegExp,
+): Range[] {
+  const pattern = compiledPattern ?? searchPatternForQuery(query);
   if (!pattern) return [];
   const pluginRow = row.dataset.pluginRow === "true";
   const blocks = pluginRow ? PLUGIN_BLOCKS : BLOCKS;

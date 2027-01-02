@@ -14,8 +14,10 @@ import { daemonLogPath } from "../src/server/daemon-instance.js";
 import { withDefaultThreadpoolSize } from "../src/server/daemon-threadpool.js";
 import { PRIVATE_FILE_MODE } from "../src/server/private-files.js";
 import { loadPersistedConfig } from "../src/server/persisted-config.js";
+import { terminateAgentProcesses } from "../src/server/agent/agent-process/leftover-processes.js";
 import { reapTerminalWorkers } from "../src/terminal/terminal-worker-reaper.js";
 import { sourceLoaderExecArgv } from "../src/server/source-loader.js";
+import { resolveNativeWorkerBinary } from "./native-worker-resolution.js";
 import { runSupervisor } from "./supervisor.js";
 import { resolveSupervisorLogFile } from "./supervisor-log-config.js";
 
@@ -103,8 +105,14 @@ function resolvePackagedNodeEntrypointRunnerPath(currentScriptPath: string): str
 
 async function main(): Promise<void> {
   const config = parseConfig(process.argv.slice(2));
-  const workerEntry = config.devMode ? resolveDevWorkerEntry() : resolveWorkerEntry();
-  const workerExecArgv = resolveWorkerExecArgv(workerEntry, config.devMode);
+  const isNative = process.versions.v8 === "0.0.0";
+  const initialNativeWorker = isNative ? resolveNativeWorkerBinary() : null;
+  if (initialNativeWorker && !existsSync(initialNativeWorker)) {
+    throw new Error(`Paseo daemon worker is missing: ${initialNativeWorker}`);
+  }
+  const workerEntry =
+    initialNativeWorker ?? (config.devMode ? resolveDevWorkerEntry() : resolveWorkerEntry());
+  const workerExecArgv = isNative ? [] : resolveWorkerExecArgv(workerEntry, config.devMode);
   const workerEnv = withDefaultThreadpoolSize({ env: process.env });
   const packagedNodeEntrypointRunner =
     process.env.ELECTRON_RUN_AS_NODE === "1"
@@ -149,28 +157,43 @@ async function main(): Promise<void> {
     });
   };
 
+  let resolveWorkerSpawnSpec: Parameters<typeof runSupervisor>[0]["resolveWorkerSpawnSpec"];
+  if (isNative) {
+    resolveWorkerSpawnSpec = (resolvedWorkerEntry) => ({
+      command: resolvedWorkerEntry,
+      args: config.workerArgs,
+    });
+  } else if (packagedNodeEntrypointRunner) {
+    resolveWorkerSpawnSpec = (resolvedWorkerEntry) => ({
+      command: process.execPath,
+      args: [
+        packagedNodeEntrypointRunner,
+        "node-script",
+        resolvedWorkerEntry,
+        ...config.workerArgs,
+      ],
+      env: {
+        ...workerEnv,
+        ELECTRON_RUN_AS_NODE: "1",
+      },
+    });
+  }
+
   const supervisor = runSupervisor({
     name: "DaemonRunner",
     startupMessage: "Starting daemon worker (IPC restart and crash restart enabled)",
-    resolveWorkerEntry: () => workerEntry,
+    resolveWorkerEntry: () => {
+      if (!isNative) return workerEntry;
+      const resolved = resolveNativeWorkerBinary();
+      if (!existsSync(resolved)) {
+        throw new Error(`Paseo daemon worker is missing: ${resolved}`);
+      }
+      return resolved;
+    },
     workerArgs: config.workerArgs,
     workerEnv,
     workerExecArgv,
-    resolveWorkerSpawnSpec: packagedNodeEntrypointRunner
-      ? (resolvedWorkerEntry) => ({
-          command: process.execPath,
-          args: [
-            packagedNodeEntrypointRunner,
-            "node-script",
-            resolvedWorkerEntry,
-            ...config.workerArgs,
-          ],
-          env: {
-            ...workerEnv,
-            ELECTRON_RUN_AS_NODE: "1",
-          },
-        })
-      : undefined,
+    resolveWorkerSpawnSpec,
     restartOnCrash: true,
     logFile: supervisorLogFile,
     onWorkerReady: async ({ listen, serverId, ownerEndpoint }) => {
@@ -191,6 +214,10 @@ async function main(): Promise<void> {
     cleanupTerminals: async (log) => {
       const result = await reapTerminalWorkers({ paseoHome, log });
       log("Terminal worker cleanup result", { ...result });
+    },
+    cleanupAgents: async (log) => {
+      const ended = await terminateAgentProcesses(paseoHome);
+      if (ended > 0) log("Ended agent processes the worker left running", { ended });
     },
   });
   requestSupervisorShutdown = supervisor.requestShutdown;

@@ -1,3 +1,10 @@
+import type {
+  AgentProcessHost,
+  PreparedAgentProcess,
+} from "../agent-process/agent-process-host.js";
+import { InterruptedOutputGate } from "../agent-process/interrupted-output-gate.js";
+import { jsonRpcProcessProtocol } from "../agent-process/json-rpc-process.js";
+import { withTimeout } from "../../../utils/promise-timeout.js";
 import { withHistory } from "../session-review.js";
 import { codexUpdateEnv } from "./codex-update-home.js";
 import { readCodexModelPages } from "./codex-model-pages.js";
@@ -2195,7 +2202,9 @@ function readCollabReceiverThreadIds(record: Record<string, unknown>): string[] 
   return ids;
 }
 
-function normalizeCollabControlTool(tool: unknown): "spawnAgent" | "sendInput" | "wait" | "closeAgent" | "resumeAgent" | undefined {
+function normalizeCollabControlTool(
+  tool: unknown,
+): "spawnAgent" | "sendInput" | "wait" | "closeAgent" | "resumeAgent" | undefined {
   switch (typeof tool === "string" ? tool.trim() : "") {
     case "spawnAgent":
     case "spawn_agent":

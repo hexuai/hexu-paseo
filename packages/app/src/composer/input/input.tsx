@@ -1,3 +1,4 @@
+import { useWindowMetric } from "@/hooks/use-window-metric";
 import { useActionScope } from "@/actions";
 import {
   supportsConfigurableComposerSendKeys,

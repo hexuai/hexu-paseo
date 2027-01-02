@@ -162,16 +162,24 @@ function resolveColor(input: {
   const mode = input.mode ?? DEFAULT_COLOR_MODE;
   const value = input.value ?? 0;
 
-  if (resolvedMode === ANSI_COLOR_MODE || resolvedMode === INDEXED_COLOR_MODE) {
-    return palette[resolvedValue] ?? fallback;
+  if (mode === ANSI_COLOR_MODE || mode === INDEXED_COLOR_MODE) {
+    return input.palette[value] ?? input.fallback;
   }
-  if (resolvedMode === RGB_COLOR_MODE) {
-    return rgbColor(resolvedValue);
+  if (mode === RGB_COLOR_MODE) {
+    return rgbColor(value);
   }
-  return fallback;
+  return input.fallback;
 }
 
-// cellFlags inlined into resolve(): the frame builder calls resolve once per cell.
+function cellFlags(cell: TerminalCell): number {
+  let flags = 0;
+  if (cell.bold) flags |= PASEO_TERMINAL_STYLE_FLAGS.bold;
+  if (cell.italic) flags |= PASEO_TERMINAL_STYLE_FLAGS.italic;
+  if (cell.underline) flags |= PASEO_TERMINAL_STYLE_FLAGS.underline;
+  if (cell.strikethrough) flags |= PASEO_TERMINAL_STYLE_FLAGS.strikethrough;
+  if (cell.dim) flags |= PASEO_TERMINAL_STYLE_FLAGS.dim;
+  return flags;
+}
 
 export function createTerminalCellStyleResolver(theme: TerminalTheme): TerminalCellStyleResolver {
   const colors = resolveTerminalThemeColors(theme);
@@ -204,7 +212,7 @@ export function createTerminalCellStyleResolver(theme: TerminalTheme): TerminalC
   return {
     backgroundColor,
     cursorColor,
-    resolve(cell: TerminalCell): ResolvedCellStyle {
+    resolve(cell: TerminalCell, into?: ResolvedCellStyle): ResolvedCellStyle {
       const foreground = resolveColor({
         value: cell.fg,
         mode: cell.fgMode,
@@ -235,11 +243,11 @@ export function createTerminalCellStyleResolver(theme: TerminalTheme): TerminalC
           finalForeground = resolvedForeground;
         }
       }
-      return {
-        foreground: finalForeground,
-        background: resolvedBackground === backgroundColor ? 0 : resolvedBackground,
-        flags,
-      };
+      const style = into ?? { foreground: 0, background: 0, flags: 0 };
+      style.foreground = finalForeground;
+      style.background = resolvedBackground === backgroundColor ? 0 : resolvedBackground;
+      style.flags = flags;
+      return style;
     },
   };
 }

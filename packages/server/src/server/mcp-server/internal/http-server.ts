@@ -247,14 +247,13 @@ export function createMcpServerRoutes(
     }
     let handler: ReturnType<typeof createMcpHandler> | null = null;
     try {
-      const mcp = await import("@modelcontextprotocol/server");
-      const { toNodeHandler } = await import("@modelcontextprotocol/node");
+      const mcp = await loadMcpHttpModules();
       const server = await deps.createMcpServer(access.permissions);
       handler = mcp.createMcpHandler(() => server, {
         legacy: "stateless",
         onerror: (err: Error) => deps.logger.warn({ err }, "MCP Server transport error"),
       });
-      await mcpHttp.toNodeHandler(handler)(req, res, req.body);
+      await mcp.toNodeHandler(handler)(req, res, req.body);
     } catch (err) {
       deps.logger.error({ err }, "MCP Server request failed");
       if (!res.headersSent) {

@@ -1,5 +1,5 @@
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { Options, Query, SpawnOptions, query } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, Query, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 
 import {
   createProviderEnvSpec,
@@ -24,16 +24,6 @@ export type ClaudeQueryInput = Parameters<ClaudeAgentSdkModule["query"]>[0] & {
 };
 export type ClaudeQueryFactory = (input: ClaudeQueryInput) => Query;
 
-let cachedSdkPromise: Promise<ClaudeAgentSdkModule> | null = null;
-let cachedQueryFn: ClaudeQueryFactory | null = null;
-
-function loadClaudeSdk(): Promise<ClaudeAgentSdkModule> {
-  cachedSdkPromise ??= import("@anthropic-ai/claude-agent-sdk").then((mod) => {
-    cachedQueryFn = mod.query as ClaudeQueryFactory;
-    return mod;
-  });
-  return cachedSdkPromise;
-}
 /**
  * What one session starts every Claude process with. The keys are required so that a launch
  * cannot drop one by omission.
@@ -194,10 +184,5 @@ export function claudeQuery(input: ClaudeQueryInput, context: ClaudeQueryContext
   return context.queryFactory({
     ...input,
     options: applyRuntimeSettingsToClaudeOptions(input.options, context),
-  };
-  const launchQuery = context.queryFactory ?? cachedQueryFn;
-  if (launchQuery) {
-    return launchQuery(resolvedInput);
-  }
-  return createLazyQuery(resolvedInput);
+  });
 }

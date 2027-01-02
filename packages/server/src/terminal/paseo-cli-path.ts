@@ -1,4 +1,5 @@
-import { dirname, resolve as resolvePath } from "node:path";
+import { existsSync } from "node:fs";
+import { join, dirname, resolve as resolvePath } from "node:path";
 
 // Where the Paseo CLI lives, for the PATH entry every terminal gets. Kept apart from terminal.ts
 // so the daemon can resolve it without loading node-pty.
@@ -16,5 +17,17 @@ export function resolvePaseoCliBinDir(): string | null {
 
 export function resolvePaseoCliExecutablePath(): string | null {
   const configuredCli = process.env.PASEO_CLI?.trim();
-  return configuredCli ? resolvePath(configuredCli) : null;
+  if (configuredCli) return resolvePath(configuredCli);
+  if (process.versions.v8 === "0.0.0") {
+    for (const name of process.platform === "win32"
+      ? ["hexud.exe", "paseo.exe"]
+      : ["hexud", "paseo"]) {
+      const sibling = join(dirname(process.execPath), name);
+      if (existsSync(sibling)) {
+        return sibling;
+      }
+    }
+    return null;
+  }
+  return null;
 }

@@ -898,33 +898,14 @@ async function assemblePaseoDaemon({
   let boundListenTarget: ListenTarget | null = null;
   let loopbackAgentEndpoint: LoopbackAgentEndpoint | null = null;
   let workspaceRegistry: SqliteWorkspaceRegistry | null = null;
-  let terminalWorkerReady: Promise<void> = Promise.resolve();
-  const terminalManagerPromise = startWorkerTerminalManager({
+  const terminalWorkers = await startWorkerTerminalManager({
     paseoHome: config.paseoHome,
     paseoVersion: daemonVersion,
     logger,
-    getTerminalActivityUrl: () => loopbackAgentEndpoint?.getTerminalActivityUrl() ?? null,
-    eagerLaunch: dependencies.lazyTerminalWorker ? false : "background",
-    onEagerLaunchPromise: (ready) => {
-      terminalWorkerReady = ready;
-    },
-  }).then((manager) => {
-    const hooked = withTerminalCreateHook(manager, pluginRuntime, workspaceSandbox);
-    onTerminalManagerCreated(hooked);
-    return hooked;
   });
-  const [keyPairResult, terminalManagerResult] = await Promise.allSettled([
-    loadOrCreateDaemonKeyPair(config.paseoHome, logger),
-    terminalManagerPromise,
-  ]);
-  if (keyPairResult.status === "rejected") {
-    throw keyPairResult.reason;
-  }
-  if (terminalManagerResult.status === "rejected") {
-    throw terminalManagerResult.reason;
-  }
-  const daemonKeyPair = keyPairResult.value;
-  const terminalManager = terminalManagerResult.value;
+  const terminalManager = withTerminalCreateHook(terminalWorkers, pluginRuntime, workspaceSandbox);
+  onTerminalManagerCreated(terminalManager);
+  const daemonKeyPair = await loadOrCreateDaemonKeyPair(config.paseoHome, logger);
   const managedProcesses = createBootstrapManagedProcessRegistry(config, logger);
   const agentProcesses = new AgentProcessStore({ paseoHome: config.paseoHome, logger });
   await agentProcesses.collect();
@@ -994,17 +975,6 @@ async function assemblePaseoDaemon({
   daemonConfigStore.onFieldChange("trustedProxies", (value) => {
     app.set("trust proxy", value ?? ["loopback"]);
   });
-  let boundListenTarget: ListenTarget | null = null;
-  let loopbackAgentEndpoint: LoopbackAgentEndpoint | null = null;
-  let workspaceRegistry: SqliteWorkspaceRegistry | null = null;
-  // Adopts the workers already running, so terminals kept across a restart are there before the
-  // daemon listens. A new worker is launched only after that.
-  const terminalWorkers = await startWorkerTerminalManager({
-    paseoHome: config.paseoHome,
-    paseoVersion: daemonVersion,
-    logger,
-  });
-  const terminalManager = withTerminalCreateHook(terminalWorkers, pluginRuntime);
   await cleanupLegacyTerminalAgentHooks({ logger });
 
   const scriptRuntimeStore = new WorkspaceScriptRuntimeStore();
@@ -2389,7 +2359,6 @@ async function assemblePaseoDaemon({
         { lazyTools: options?.lazyTools },
       );
 
-      const { createMcpHandler } = await import("@modelcontextprotocol/server");
       const handler = createMcpHandler(() => agentMcpServer, {
         legacy: "stateless",
         onerror: (err: Error) => {
@@ -2480,8 +2449,7 @@ async function assemblePaseoDaemon({
         const generalPaseoToolsEnabled =
           mcpEnabled && agentManager.isPaseoToolsEnabled() && isPaseoToolPolicyEnabled(policy);
         const voiceOnly = voiceActive && !generalPaseoToolsEnabled;
-        const { toNodeHandler } = await import("@modelcontextprotocol/node");
-        const { handler } = await createAgentMcpSession(callerAgentId, {
+        const { handler, toNodeHandler } = await createAgentMcpSession(callerAgentId, {
           voiceOnly,
           lazyTools: req.header(LAZY_TOOLS_HEADER) === "1",
         });
@@ -2733,10 +2701,7 @@ async function assemblePaseoDaemon({
             );
             await wsServer.initializeReceiptStores();
             pluginRuntime.bindPaseoSessionHost(wsServer);
-            const [pluginStartResult] = await Promise.allSettled([
-              pluginRuntime.start(),
-              terminalWorkerReady,
-            ]);
+            const [pluginStartResult] = await Promise.allSettled([pluginRuntime.start()]);
             if (pluginStartResult.status === "rejected") {
               throw pluginStartResult.reason;
             }

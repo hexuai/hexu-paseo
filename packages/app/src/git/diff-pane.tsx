@@ -1,4 +1,5 @@
-import type { DiffFileHeader } from "@/git/diff-snapshot";
+import { areAllDiffFilesCollapsed } from "@/git/diff-tree";
+import { sumDiffHeaders, type DiffFileHeader } from "@/git/diff-snapshot";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { floatingActionsClearance } from "@/components/ui/floating-action-button";
 import { useState, useCallback, useMemo, type ReactElement, type ReactNode } from "react";
@@ -18,7 +19,6 @@ import type { Theme } from "@/styles/theme";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import AlignJustify from "lucide-react-native/icons/text-align-justify";
 import Columns2 from "lucide-react-native/icons/columns-2";
-import { type ParsedDiffFile } from "@/git/use-diff-query";
 import type { ChangesState } from "@/panels/changes/state";
 import { defaultChangesState } from "@/panels/changes/state";
 import { ReviewCommentSheet, ReviewFeedbackAction } from "@/review";

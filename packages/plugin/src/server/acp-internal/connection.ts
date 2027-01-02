@@ -233,7 +233,7 @@ export async function createAcpProviderConnection(
     if (closed) return;
     // An older host rejects metrics it did not negotiate.
     if (event.type === "session.metrics" && !capabilities.includes("session.metrics")) return;
-    const parsed = ProviderEventSchema.parse(rewriteError(event, options.transformers ?? []));
+    const parsed = parseStrictProviderEvent(rewriteError(event, options.transformers ?? []));
     for (const listener of listeners) listener(parsed);
   };
   const state: AcpConnectionState = {
@@ -572,15 +572,28 @@ async function listSessions(
   await withRequestRuntime(state, {
     boundarySessionId: "sessions",
     signal,
-    run: (runtime) =>
-      runtime.listSessions({
+    async run(runtime) {
+      const selected = await runtime.listSessions({
         cwd: input.cwd,
         query: normalizeImportSessionQuery(input.query),
         limit: input.limit,
         extraScanDeadline,
         signal,
-      }),
-    publish(selected) {
+      });
+      let summaries: ProviderSessionSummary[] = selected.map((session) => ({
+        persistence: nativePersistence(session.sessionId),
+        cwd: session.cwd,
+        title: session.title ?? undefined,
+        updatedAt: session.updatedAt ?? undefined,
+      }));
+      for (const transformer of state.options.transformers ?? []) {
+        if (transformer.sessions) {
+          summaries = await transformer.sessions(summaries, { launch: state.launch });
+        }
+      }
+      return summaries;
+    },
+    publish(sessions) {
       state.emit({
         type: "sessions",
         requestId: input.requestId,
@@ -588,6 +601,10 @@ async function listSessions(
       });
     },
   });
+}
+
+function sessionUpdatedAt(session: SessionInfo): number {
+  return Date.parse(session.updatedAt ?? "") || 0;
 }
 
 async function openSession(
@@ -885,6 +902,7 @@ class AcpRuntime {
   private incomingWireSeq = 0;
   private readonly sessionUpdateWireSeqs: number[] = [];
   private sessionUpdateWireSeqHead = 0;
+  private readonly afterUpdate = new Map<number, Array<() => void>>();
   private readonly pendingWirePromptIds = new Set<string | number>();
   private autoAccept = false;
   private activePrompt: ActivePrompt | null = null;
@@ -1043,13 +1061,19 @@ class AcpRuntime {
         } else {
           wireSeq = ++this.incomingWireSeq;
         }
+        const applyUpdate = () => {
+          const pending = this.afterUpdate.get(wireSeq);
+          this.afterUpdate.delete(wireSeq);
+          this.sessionUpdate(notification, wireSeq);
+          pending?.forEach((notify) => notify());
+        };
         const load = this.orderedLoad;
         if (load?.responseSequence !== undefined && wireSeq > load.responseSequence) {
           return this.enqueueNotification(async () => {
-            if (await load.liveReady) this.sessionUpdate(notification, wireSeq);
+            if (await load.liveReady) applyUpdate();
           });
         }
-        const result = this.enqueueNotification(() => this.sessionUpdate(notification, wireSeq));
+        const result = this.enqueueNotification(applyUpdate);
         if (load) load.historyLane = this.notificationLane;
         return result;
       },
@@ -1131,6 +1155,8 @@ class AcpRuntime {
       }, DEFAULT_CHILD_EXIT_CLOSE_GRACE_MS);
       this.exitCloseGraceTimer.unref?.();
     });
+    child?.once("close", onProcessExit);
+    void hosted?.exited.then((reason) => this.handleUnexpectedExit(reason));
     if (options.signal?.aborted) this.onShutdown();
     else options.signal?.addEventListener("abort", this.onShutdown, { once: true });
   }
@@ -1293,13 +1319,15 @@ class AcpRuntime {
     const response = await this.withAuthentication(() => {
       // A refused attempt's response must not count as the end of the history.
       if (load) load.responseSequence = undefined;
-      return this.call(
+      return this.callWithActivityTimeout(
         this.connection.loadSession({
           sessionId: nativeSessionId,
           cwd: input.config.cwd,
           mcpServers,
           ...(meta ? { _meta: meta } : {}),
         }),
+        this.options.options.acpOptions?.sessionLoadTimeoutMs ?? DEFAULT_SESSION_LOAD_TIMEOUT_MS,
+        "session/load",
       );
     });
     if (load) {
@@ -1342,12 +1370,14 @@ class AcpRuntime {
     meta: Record<string, unknown> | undefined,
   ): Promise<SessionSetup> {
     const newSession = await this.withAuthentication(() =>
-      this.call(
+      this.callBounded(
         this.connection.newSession({
           cwd,
           mcpServers,
           ...(meta ? { _meta: meta } : {}),
         }),
+        this.options.options.acpOptions?.sessionSetupTimeoutMs ?? DEFAULT_SESSION_SETUP_TIMEOUT_MS,
+        "session/new",
       ),
     );
     this.nativeSessionId = newSession.sessionId;
@@ -1771,7 +1801,7 @@ class AcpRuntime {
         }
         const session = page.sessions[index];
         if (!matchesSessionQuery(session, query)) continue;
-        candidates.push({ session, updatedAt: Date.parse(session.updatedAt ?? "") || 0 });
+        candidates.push({ session, updatedAt: sessionUpdatedAt(session) });
         // ACP pages can be unordered and arbitrarily large. Stable sorts preserve ties.
         if (candidates.length === 2 * SESSION_SCAN_LIMIT) keepNewest();
       }
@@ -2324,6 +2354,9 @@ class AcpRuntime {
     options: readonly SessionConfigOption[],
     models: AcpSessionModels | null,
   ): Promise<void> {
+    const timeoutMs =
+      this.options.options.acpOptions?.controlRequestTimeoutMs ??
+      DEFAULT_CONTROL_REQUEST_TIMEOUT_MS;
     const listed = listedSessionModels(options, models);
     if (listed && this.models?.currentModelId !== listed.currentModelId) {
       await this.setSessionModel(listed.currentModelId);
@@ -2675,7 +2708,12 @@ class AcpRuntime {
       this.publishUsage({
         contextWindowUsedTokens: update.used,
         contextWindowMaxTokens: update.size,
-        totalCostUsd: update.cost?.currency === "USD" ? update.cost.amount : undefined,
+        totalCostUsd:
+          update.cost?.currency === "USD" &&
+          Number.isFinite(update.cost.amount) &&
+          update.cost.amount >= 0
+            ? update.cost.amount
+            : undefined,
       });
       this.noteDeferredUsageUpdate(wireSeq);
       return;
@@ -3038,14 +3076,20 @@ class AcpRuntime {
    * Sees every notification in wire order. Returns "forward" for the ones the SDK should handle:
    * ACP's own notifications about this session.
    *
-   * Observers are told through the notification lane, behind the session updates read before this
-   * message, so a call reaches `onToolCall` before any later notification reaches them. The SDK
-   * dispatches an update before it reads the next message.
+   * The SDK may read ahead. Anchor observer notifications to the last undispatched update.
    */
   private receiveNotification(method: string, params: unknown): "forward" | "consumed" {
     if (this.observerBacklog) this.observerBacklog.push({ method, params });
     else if (this.observers.length > 0) {
-      void this.enqueueNotification(() => this.notifyObservers(method, params));
+      const notify = () => this.notifyObservers(method, params);
+      const previous = this.sessionUpdateWireSeqs.at(-1);
+      if (previous === undefined) {
+        void this.enqueueNotification(notify);
+      } else {
+        const pending = this.afterUpdate.get(previous) ?? [];
+        pending.push(notify);
+        this.afterUpdate.set(previous, pending);
+      }
     }
     return this.routeNotification(method, params);
   }
@@ -3080,6 +3124,21 @@ class AcpRuntime {
         observer.onNotification?.({ method, params: jsonValue(params ?? null) }),
       );
     }
+  }
+
+  private async returnProcessMark({ id, replayEnded }: ProcessMark): Promise<void> {
+    const load = this.orderedLoad;
+    if (load) {
+      await load.historyLane;
+    } else {
+      await this.drainNotifications();
+      await this.drainNotifications();
+    }
+    if (replayEnded) {
+      await this.startObserversAfterReplay?.();
+      this.startObserversAfterReplay = null;
+    }
+    await this.connection.extNotification(PROCESS_MARK_METHOD, { id });
   }
 
   private vendorNotification(method: string, params: unknown): void {
@@ -3177,7 +3236,9 @@ class AcpRuntime {
     } catch (error) {
       if (timedOut && options?.retireIdleOnTimeout && !this.activePrompt && !this.closing) {
         this.handleUnexpectedExit(timeoutMessage, { allowIdleReopen: true });
-        void this.close({ force: true, timeoutMs: 1_000, killGraceMs: 1_000 }).catch(() => undefined);
+        void this.close({ force: true, timeoutMs: 1_000, killGraceMs: 1_000 }).catch(
+          () => undefined,
+        );
       }
       throw error;
     } finally {

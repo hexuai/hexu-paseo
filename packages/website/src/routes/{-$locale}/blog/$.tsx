@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { UntranslatedNotice } from "~/components/untranslated-notice";
 import { getTranslator, type Locale, localizePath, routeLocale, useLocale } from "~/i18n";

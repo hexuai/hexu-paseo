@@ -108,6 +108,37 @@ describe("terminal worker runtime copy", () => {
     }
   });
 
+  it("copies the native executable and preserves earlier native runtime versions", () => {
+    const paseoHome = makeDir("tw-porffor-home-");
+    const { bundleDirectory } = makeSources();
+    const bundleName =
+      process.platform === "win32" ? "paseo-terminal-worker.exe" : "paseo-terminal-worker";
+    const library = `libpaseo-pty.${nativeLibraryExtension()}`;
+    writeFileSync(path.join(bundleDirectory, bundleName), "native worker", {
+      mode: 0o755,
+    });
+    const input = { paseoHome, paseoVersion: "1.0.0", bundleDirectory };
+    const withoutLibrary = preparePorfforTerminalWorkerRuntime(input);
+    expect(existsSync(withoutLibrary.scriptPath)).toBe(true);
+    expect(existsSync(path.join(path.dirname(withoutLibrary.scriptPath), library))).toBe(false);
+    writeFileSync(path.join(bundleDirectory, library), "library v1");
+    const first = preparePorfforTerminalWorkerRuntime(input);
+    expect(first.runtime).not.toBe(withoutLibrary.runtime);
+    expect(preparePorfforTerminalWorkerRuntime(input)).toEqual(first);
+    writeFileSync(path.join(bundleDirectory, library), "library v2");
+    const second = preparePorfforTerminalWorkerRuntime(input);
+    expect(second.runtime).not.toBe(first.runtime);
+    expect(readFileSync(path.join(path.dirname(first.scriptPath), library), "utf8")).toBe(
+      "library v1",
+    );
+    expect(readFileSync(path.join(path.dirname(second.scriptPath), library), "utf8")).toBe(
+      "library v2",
+    );
+    expect(
+      existsSync(path.join(path.dirname(second.scriptPath), "shell-integration", "zsh", ".zshenv")),
+    ).toBe(true);
+  });
+
   it("copies nested native subdirectories such as Windows conpty/ into the runtime copy", () => {
     const home = makeDir("tw-runtime-home-");
     const sources = makeSources();

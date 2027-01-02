@@ -17,8 +17,8 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  FlatList,
-  type FlatListProps,
+  VirtualizedList,
+  type VirtualizedListProps,
   Keyboard,
   type LayoutChangeEvent,
   ListRenderItemInfo,
@@ -119,9 +119,10 @@ const SORT_OPTIONS: { value: SortOption }[] = [
   { value: "size" },
 ];
 
-const TreeFlatList = withContentDrag<FlatListProps<ExplorerListRow>, FlatList<ExplorerListRow>>(
-  FlatList,
-);
+const TreeVirtualizedList = withContentDrag<
+  VirtualizedListProps<ExplorerListRow>,
+  VirtualizedList<ExplorerListRow>
+>(VirtualizedList);
 
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 const ThemedFolder = withUnistyles(Folder);
@@ -1520,7 +1521,7 @@ function FileExplorerPaneContent(props: FileExplorerPaneContentProps) {
                 <Text style={styles.emptyText}>{emptyLabel}</Text>
               </View>
             ) : (
-              <TreeFlatList
+              <TreeVirtualizedList
                 ref={treeListRef}
                 style={styles.treeList}
                 data={listRows}
@@ -1778,6 +1779,16 @@ function getErrorRecoveryPath(state: AgentFileExplorerState | undefined): string
 }
 
 const styles = StyleSheet.create((theme) => ({
+  webRowHover: {
+    _web: {
+      _hover: {
+        "--explorer-name-opacity": "1",
+      } as CSSProperties & { "--explorer-name-opacity": string },
+    },
+  },
+  webNameHover: {
+    _web: { opacity: "var(--explorer-name-opacity, 0.76)" },
+  },
   container: {
     flex: 1,
   },

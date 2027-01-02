@@ -16,7 +16,7 @@ export async function renderPairingQr(url: string): Promise<string> {
     margin: 4,
   };
 
-  const QRCode = await import("qrcode");
+  const QRCode = await loadQrCode();
   const qr = await QRCode.toString(url, utf8Options);
   return qr
     .split("\n")

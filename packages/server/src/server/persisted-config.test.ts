@@ -1127,6 +1127,8 @@ test.each([
   ["hermes", ["/opt/bin/hermes", "acp"], false],
   ["mistral-vibe", ["vibe-acp"], true],
   ["mistral-vibe", ["/opt/bin/vibe-acp"], false],
+  ["microagent", ["microagent", "acp"], true],
+  ["microagent", ["/opt/bin/microagent", "acp"], false],
   ["grok", ["grok", "agent", "stdio"], true],
   ["grok", ["/opt/bin/grok", "agent", "stdio"], false],
 ] as const)(

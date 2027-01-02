@@ -17,6 +17,7 @@ import type {
 import type {
   CommittedTimelineEntry,
   ProjectedTimelineRow,
+  TimelineSearchPage,
   TimelineRetirement,
 } from "../../timeline-projection.js";
 export type { CommittedTimelineEntry };

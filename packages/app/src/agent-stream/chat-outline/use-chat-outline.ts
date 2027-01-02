@@ -1,11 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { AgentTimelinePromptIndexPayload } from "@getpaseo/client/internal/daemon-client";
+import { isWeb } from "@/constants/platform";
 import { useStableEvent } from "@/hooks/use-stable-event";
-import {
-  getHostRuntimeStore,
-  useHostRuntimeClient,
-  useHostRuntimeIsConnected,
-} from "@/runtime/host-runtime";
+import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { planTimelinePromptJump } from "@/timeline/timeline-sync-plan";
 import type { StreamItem } from "@/types/stream";
 import type { StreamViewportHandle } from "../strategy";
@@ -84,41 +81,25 @@ function usePromptIndex(
   const [page, setPage] = useState<PromptPage | null>(null);
   const [loadedPage, setLoadedPage] = useState<PromptPage | null>(null);
   const nextIndexRequestIdRef = useRef(0);
-  // The newest loaded prompt the held index was requested for.
-  const indexedPromptSeqRef = useRef<number | null>(null);
-  const client = useHostRuntimeClient(serverId);
-  const isConnected = useHostRuntimeIsConnected(serverId);
-  // A disabled outline (every native viewport) must not pay for the timeline per delta.
-  const loadedTail = enabled ? tail : NO_STREAM_ITEMS;
-  const loadedHead = enabled ? (head ?? NO_STREAM_ITEMS) : NO_STREAM_ITEMS;
   const prompts = enabled ? (index?.prompts ?? NO_PROMPTS) : NO_PROMPTS;
   const refreshSeq = page === null ? latestPromptSeq : null;
   const revertPage = useStableEvent(() => setPage(loadedPage));
 
-  // The viewed timeline already owns live delivery and reconnect catch-up. Its complete
-  // loaded items (including rows outside the mounted window) invalidate the prompt index.
-  // Only the head changes per streamed delta, so the tail's contribution is memoized.
-  const tailPromptSeq = useMemo(
-    () => latestPromptSeqIn(loadedTail, timelineEpoch),
-    [loadedTail, timelineEpoch],
-  );
-  const latestPromptSeq = Math.max(tailPromptSeq, latestPromptSeqIn(loadedHead, timelineEpoch));
-
   useEffect(() => {
-    indexedPromptSeqRef.current = null;
     setIndex(null);
+    setPage(null);
+    setLoadedPage(null);
   }, [agentId, enabled, serverId, timelineEpoch]);
 
   // Only a timeline the daemon has served can be indexed. A draft's optimistic stream has no
-  // epoch, and its id names no agent the daemon knows. A cached timeline can be on screen while
-  // the host is away, so the request waits for the connection. A reconnect repeats only a request
-  // that never answered; prompts sent meanwhile arrive through the timeline and move the seq.
+  // epoch, and its id names no agent the daemon knows.
   useEffect(() => {
-    if (!enabled || timelineEpoch === null) {
+    if (!isWeb || !enabled || timelineEpoch === null) {
       setIndex(null);
       return;
     }
-    if (!client || !isConnected || indexedPromptSeqRef.current === latestPromptSeq) return;
+    const client = getHostRuntimeStore().getClient(serverId);
+    if (!client) return;
     let active = true;
     const refresh = () => {
       const requestId = ++nextIndexRequestIdRef.current;
@@ -130,8 +111,14 @@ function usePromptIndex(
             requestId === nextIndexRequestIdRef.current &&
             shouldAcceptPromptIndexEpoch(timelineEpoch, payload.epoch)
           ) {
-            indexedPromptSeqRef.current = latestPromptSeq;
-            setIndex(payload);
+            if (page?.direction === "after" && payload.more === false) {
+              setIndex({ ...payload, more: true });
+              setLoadedPage(null);
+              setPage(null);
+            } else {
+              setIndex(payload);
+              setLoadedPage(page);
+            }
           }
           return undefined;
         })
@@ -145,7 +132,67 @@ function usePromptIndex(
     return () => {
       active = false;
     };
-  }, [agentId, client, enabled, isConnected, timelineEpoch, latestPromptSeq]);
+  }, [agentId, enabled, serverId, timelineEpoch, refreshSeq, page, revertPage]);
+
+  const canPage = index?.more !== undefined && prompts.length > 0;
+  const hasOlder = canPage && (loadedPage?.direction === "after" || index?.more);
+  const hasNewer =
+    canPage &&
+    (loadedPage?.direction === "before" || (loadedPage?.direction === "after" && index?.more));
+  const loadOlder = useStableEvent(() => {
+    if (page === loadedPage && hasOlder)
+      setPage({ direction: "before", cursorSeq: prompts[0].seq });
+  });
+  const loadNewer = useStableEvent(() => {
+    const cursorSeq = prompts.at(-1)?.seq;
+    if (page === loadedPage && hasNewer && cursorSeq !== undefined) {
+      setPage({ direction: "after", cursorSeq });
+    }
+  });
+
+  return {
+    index,
+    prompts,
+    loadOlder: hasOlder ? loadOlder : undefined,
+    loadNewer: hasNewer ? loadNewer : undefined,
+  };
+}
+
+export function useChatOutline({
+  agentId,
+  serverId,
+  timelineEpoch,
+  tail,
+  head,
+  enabled,
+  viewportRef,
+  onJumpError,
+  mountedHistoryMessageIds,
+  revealLoadedMessage,
+}: UseChatOutlineInput): ChatOutline {
+  const [pendingJump, setPendingJump] = useState<PendingPromptJump | null>(null);
+  const [activePrompt] = useState(createActivePromptPublisher);
+  const readingSeqRef = useRef<number | null>(null);
+  const nextJumpRequestIdRef = useRef(0);
+  // A disabled outline (every native viewport) must not pay for the timeline per delta.
+  const loadedTail = enabled ? tail : NO_STREAM_ITEMS;
+  const loadedHead = enabled ? (head ?? NO_STREAM_ITEMS) : NO_STREAM_ITEMS;
+
+  // The viewed timeline already owns live delivery and reconnect catch-up. Its complete
+  // loaded items (including rows outside the mounted window) invalidate the prompt index.
+  // Only the head changes per streamed delta, so the tail's contribution is memoized.
+  const tailPromptSeq = useMemo(
+    () => latestPromptSeqIn(loadedTail, timelineEpoch),
+    [loadedTail, timelineEpoch],
+  );
+  const latestPromptSeq = Math.max(tailPromptSeq, latestPromptSeqIn(loadedHead, timelineEpoch));
+  const { index, prompts, loadOlder, loadNewer } = usePromptIndex(
+    agentId,
+    serverId,
+    timelineEpoch,
+    enabled,
+    latestPromptSeq,
+  );
 
   // The transcript resolves display rows (including Markdown blocks and plugin cards) to
   // timeline positions. The outline includes prompts outside the loaded transcript.
@@ -188,7 +235,7 @@ function usePromptIndex(
         revealLoadedMessage?.(target.id);
         return;
       }
-      viewportRef.current?.scrollToMessage(target.id);
+      viewportRef.current?.scrollToMessage?.(target.id);
       setPendingJump((current) => {
         if (current?.requestId !== pendingJump.requestId) return current;
         return { ...current, hasScrolled: true };
@@ -219,7 +266,7 @@ function usePromptIndex(
         setPendingJump({ requestId, seq, fetchSettled: true, hasScrolled: false });
         return;
       }
-      viewportRef.current?.scrollToMessage(loaded.id);
+      viewportRef.current?.scrollToMessage?.(loaded.id);
       return;
     }
     if (!index) return;
