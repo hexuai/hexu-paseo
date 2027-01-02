@@ -1,5 +1,6 @@
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
 import { timingSafeEqual } from "node:crypto";
+import { createConnection } from "node:net";
 import { cleanupPendingWorktreeCreations } from "../utils/worktree.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
 import { createRestartRecovery, createResumeDispatch } from "./agent/restart-recovery/index.js";
@@ -508,6 +509,8 @@ export interface PaseoDaemonConfig {
   warmStandby?: boolean;
   /** Ephemeral loopback secret authenticating /api/internal/warm-* control requests. */
   handoverToken?: string;
+  /** Optional local Unix socket path or host:port to receive a single-shot warm-readiness event. */
+  warmReadyEndpoint?: string;
   /** Invoked once a warm-standby daemon completes activation and owns local endpoints. */
   onWarmActivated?: () => Promise<void> | void;
   /** Invoked when a live daemon quiesces for warm handover so supervisor keeps terminals/agents. */
@@ -919,8 +922,14 @@ async function assemblePaseoDaemon({
     (process.env.HEXU_HANDOVER_TOKEN && process.env.HEXU_HANDOVER_TOKEN.length > 0
       ? process.env.HEXU_HANDOVER_TOKEN
       : undefined);
+  const warmReadyEndpoint =
+    config.warmReadyEndpoint ??
+    (process.env.HEXU_WARM_READY_ENDPOINT && process.env.HEXU_WARM_READY_ENDPOINT.length > 0
+      ? process.env.HEXU_WARM_READY_ENDPOINT
+      : undefined);
   delete process.env.HEXU_WARM_STANDBY;
   delete process.env.HEXU_HANDOVER_TOKEN;
+  delete process.env.HEXU_WARM_READY_ENDPOINT;
 
   const pluginRuntime: PluginService = new PluginService(logger, daemonConfigStore, daemonVersion, {
     ...(warmStandby ? { startupGraceMs: 0 } : {}),
@@ -1241,6 +1250,10 @@ async function assemblePaseoDaemon({
   let warmQuiesced = false;
   let warmQuiescePromise: Promise<{ quiesced: boolean; pid: number }> | null = null;
   let activateLiveFn: (() => Promise<void>) | null = null;
+  let resolveWsServerReady!: () => void;
+  const wsServerReady = new Promise<void>((resolve) => {
+    resolveWsServerReady = resolve;
+  });
 
   const getWarmStatus = () => {
     const plugins = pluginRuntime.getWarmReadiness();
@@ -1255,6 +1268,68 @@ async function assemblePaseoDaemon({
       plugins,
     };
   };
+
+  const waitForWarmStatus = async (timeoutMs: number, signal?: AbortSignal) => {
+    const deadlineMs = Date.now() + timeoutMs;
+    if (wsServer === null && !stopping && !signal?.aborted) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        wsServerReady,
+        new Promise<void>((resolve) => {
+          const onAbort = () => resolve();
+          signal?.addEventListener("abort", onAbort, { once: true });
+          timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, Math.max(0, deadlineMs - Date.now()));
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    if (!stopping && !signal?.aborted) {
+      const remaining = Math.max(0, deadlineMs - Date.now());
+      await pluginRuntime.waitForWarmReady({ timeoutMs: remaining, signal });
+    }
+    return getWarmStatus();
+  };
+
+  const notifyWarmReadyEndpoint = (
+    endpoint: string,
+    token: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> =>
+    new Promise((resolve) => {
+      const connectOpts = (() => {
+        if (process.platform === "win32" || !endpoint.startsWith("/")) {
+          const colon = endpoint.lastIndexOf(":");
+          const port = colon > 0 ? Number(endpoint.slice(colon + 1)) : Number.NaN;
+          if (Number.isInteger(port) && port > 0 && port <= 65535) {
+            const host = endpoint.slice(0, colon).replace(/^\[|\]$/g, "") || "127.0.0.1";
+            return { host, port };
+          }
+        }
+        return { path: endpoint };
+      })();
+      const socket = createConnection(connectOpts);
+      const done = () => {
+        socket.removeAllListeners();
+        resolve();
+      };
+      socket.once("error", (err) => {
+        logger.debug({ err, endpoint }, "Single-shot warm-readiness notification skipped");
+        done();
+      });
+      socket.once("close", done);
+      socket.once("connect", () => {
+        const line = `${JSON.stringify({ token, ...payload })}\n`;
+        socket.end(line);
+      });
+      socket.setTimeout(5000, () => {
+        socket.destroy();
+        done();
+      });
+    });
 
   const activate = async () => {
     if (warmActivated) {
@@ -1291,6 +1366,31 @@ async function assemblePaseoDaemon({
     if (!verifyHandoverRequest(req, res)) return;
     const status = getWarmStatus();
     res.status(status.fatal ? 503 : 200).json(status);
+  });
+
+  app.get("/api/internal/warm-ready", (req, res) => {
+    if (!verifyHandoverRequest(req, res)) return;
+    const rawTimeout = Number(req.query.timeoutMs);
+    const timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout >= 0
+        ? Math.min(rawTimeout, 600_000)
+        : 60_000;
+    const controller = new AbortController();
+    req.once("close", () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    void waitForWarmStatus(timeoutMs, controller.signal).then(
+      (status) => {
+        if (res.writableEnded) return;
+        const code = status.fatal ? 503 : status.ready ? 200 : 408;
+        res.status(code).json(status);
+      },
+      (err: unknown) => {
+        if (res.writableEnded) return;
+        const message = err instanceof Error ? err.message : String(err);
+        res.status(500).json({ ready: false, fatal: true, error: message });
+      },
+    );
   });
 
   app.post("/api/internal/warm-activate", (req, res) => {
@@ -3035,10 +3135,18 @@ async function assemblePaseoDaemon({
             };
 
             activateLiveFn = startLiveServices;
+            resolveWsServerReady();
             if (!warmStandby) {
               await startLiveServices();
             } else {
               logger.info({ elapsed: elapsed() }, "Warm-standby daemon initialized; awaiting handover activation");
+              if (warmReadyEndpoint && handoverToken) {
+                void waitForWarmStatus(600_000)
+                  .then((status) => notifyWarmReadyEndpoint(warmReadyEndpoint, handoverToken, status))
+                  .catch((err) => {
+                    logger.debug({ err }, "Warm-standby readiness notification failed");
+                  });
+              }
             }
           };
 
@@ -3067,6 +3175,7 @@ async function assemblePaseoDaemon({
       }
     } catch (error) {
       stopping = true;
+      resolveWsServerReady();
       // First, as in stop(): the resumes not yet started stay owed to the next start.
       restartRecovery.close();
       await disposeWorkspaceReconciliation();

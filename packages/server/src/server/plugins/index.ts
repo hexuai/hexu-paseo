@@ -177,6 +177,7 @@ export class PluginService {
   /** Restarts of required plugins in progress; pre-launch hooks wait so launches never skip a required plugin. */
   private readonly requiredRestarts = new Set<Promise<void>>();
   private readonly listeners = new Set<(pluginId: string) => void>();
+  private readonly warmReadinessListeners = new Set<() => void>();
   private readonly providers = new Map<string, HostedProviderRegistration>();
   private readonly usageSources: UsageSourceRegistry;
   private readonly usageSourceIdsByPlugin = new Map<string, string[]>();
@@ -610,6 +611,99 @@ export class PluginService {
     };
   }
 
+  /**
+   * Event-driven single-shot wait for warm-handover readiness (zero polling).
+   * Resolves immediately once required/core plugins are ready (plus any bounded
+   * slow-plugin grace window), a required plugin fails fatally, or timeoutMs elapses.
+   */
+  waitForWarmReady(options?: {
+    timeoutMs?: number;
+    slowPluginGraceMs?: number;
+    requiredPlugins?: readonly string[];
+    waitAll?: boolean;
+    signal?: AbortSignal;
+  }): Promise<WarmReadinessStatus> {
+    const initial = this.getWarmReadiness(options);
+    if (initial.ready || initial.fatal || options?.signal?.aborted) {
+      return Promise.resolve(initial);
+    }
+
+    const parsedGrace = Number(process.env.HEXU_WARM_SLOW_PLUGIN_GRACE_MS);
+    const slowPluginGraceMs =
+      options?.slowPluginGraceMs ??
+      (Number.isFinite(parsedGrace) && parsedGrace >= 0
+        ? parsedGrace
+        : DEFAULT_WARM_SLOW_PLUGIN_GRACE_MS);
+
+    return new Promise<WarmReadinessStatus>((resolve) => {
+      let settled = false;
+      let graceTimer: ReturnType<typeof setTimeout> | null = null;
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanup = () => {
+        this.warmReadinessListeners.delete(check);
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        options?.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const finish = (status: WarmReadinessStatus) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(status);
+      };
+
+      const onAbort = () => {
+        finish(this.getWarmReadiness(options));
+      };
+
+      const check = () => {
+        if (settled) return;
+        const status = this.getWarmReadiness(options);
+        if (status.ready || status.fatal) {
+          finish(status);
+          return;
+        }
+        if (
+          this.startupComplete &&
+          status.coreStarting.length === 0 &&
+          this.coreSettledAtMs !== null &&
+          graceTimer === null
+        ) {
+          const remainingGrace = Math.max(
+            0,
+            this.coreSettledAtMs + slowPluginGraceMs - Date.now(),
+          );
+          graceTimer = setTimeout(() => {
+            graceTimer = null;
+            check();
+          }, remainingGrace);
+          graceTimer.unref?.();
+        }
+      };
+
+      this.warmReadinessListeners.add(check);
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
+
+      const timeoutMs = options?.timeoutMs;
+      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs >= 0) {
+        timeoutTimer = setTimeout(() => {
+          finish(this.getWarmReadiness(options));
+        }, timeoutMs);
+        timeoutTimer.unref?.();
+      }
+
+      check();
+    });
+  }
+
   private isFastCorePlugin(rawPath: string): boolean {
     if (!isNativeBuild()) return true;
     const resolved = path.resolve(expandTilde(rawPath));
@@ -673,6 +767,7 @@ export class PluginService {
       }
     }
     this.startupComplete = true;
+    this.notifyWarmReadiness();
     this.configStore.onFieldChange("pluginsEnabled", (value) => {
       this.usageSources.invalidateDiscovery();
       this.handleGlobalSwitch(value === true);
@@ -1803,6 +1898,11 @@ export class PluginService {
 
   private notify(pluginId: string): void {
     for (const listener of this.listeners) listener(pluginId);
+    this.notifyWarmReadiness();
+  }
+
+  private notifyWarmReadiness(): void {
+    for (const listener of this.warmReadinessListeners) listener();
   }
 
   private isPluginRunning(pluginId: string): boolean {

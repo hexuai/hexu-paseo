@@ -7,6 +7,7 @@ import { openDaemonDatabase } from "./database/internal/daemon-database.js";
 import { AgentStorage, agentStorageSchema } from "./agent/agent-storage.js";
 import { SqliteWorkspaceRegistry, workspaceRegistrySchema } from "./sqlite-workspace-registry.js";
 import { acquirePidLock, getPidLockInfo, releasePidLock, takeoverPidLock } from "./pid-lock.js";
+import { ServerInfoStatusPayloadSchema } from "@getpaseo/protocol/messages";
 
 const silentLogger = pino({ level: "silent" });
 
@@ -115,5 +116,25 @@ describe("warm handover primitives", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("advertises warmHandover in server_info features for client feature detection", () => {
+    const parsed = ServerInfoStatusPayloadSchema.parse({
+      status: "server_info",
+      serverId: "srv_1",
+      hostname: "host-1",
+      version: "1.0.0",
+      features: { warmHandover: true },
+    });
+    expect(parsed.features?.warmHandover).toBe(true);
+
+    const stock = ServerInfoStatusPayloadSchema.parse({
+      status: "server_info",
+      serverId: "srv_stock",
+      hostname: "host-stock",
+      version: "0.23.0",
+      features: {},
+    });
+    expect(stock.features?.warmHandover).toBeUndefined();
   });
 });
