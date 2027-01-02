@@ -577,6 +577,7 @@ export function spawnPluginChild(forkChild: typeof fork = fork): PluginChild {
       env: aotEnv,
       serialization: "advanced",
       stdio: ["ignore", "pipe", "pipe", "ipc"],
+      windowsHide: true,
     }) as PluginChild;
   }
   return forkChild(workerPath, [], {

@@ -4,6 +4,7 @@ import { initializeEnvironmentProxy } from "./network/index.js";
 import { createPaseoDaemon, formatListenTarget } from "./bootstrap.js";
 import { loadConfig } from "./config.js";
 import { resolvePaseoHome } from "./paseo-home.js";
+import { safeMemoryUsage, serializeCrashError } from "./crash-error.js";
 import { createRootLogger } from "./logger.js";
 import type { DaemonLifecycleIntent } from "./bootstrap.js";
 import { getProcessDiagnostics } from "./process-diagnostics.js";
@@ -484,13 +485,30 @@ async function main() {
   process.on("SIGTERM", () => beginShutdown("SIGTERM"));
   process.on("SIGINT", () => beginShutdown("SIGINT"));
 
-  process.on("uncaughtException", (err) => {
-    logger.fatal({ err }, "Uncaught exception — daemon crashing");
+  process.on("uncaughtException", (err, origin) => {
+    const serialized = serializeCrashError(err);
+    const memory = safeMemoryUsage();
+    logger.fatal(
+      {
+        err: serialized,
+        origin,
+        ...(memory ? { memory } : {}),
+      },
+      "Uncaught exception - daemon crashing",
+    );
     exitAfterPinoFlush();
   });
 
   process.on("unhandledRejection", (reason) => {
-    logger.fatal({ err: reason }, "Unhandled promise rejection — daemon crashing");
+    const serialized = serializeCrashError(reason);
+    const memory = safeMemoryUsage();
+    logger.fatal(
+      {
+        err: serialized,
+        ...(memory ? { memory } : {}),
+      },
+      "Unhandled promise rejection - daemon crashing",
+    );
     exitAfterPinoFlush();
   });
 }
