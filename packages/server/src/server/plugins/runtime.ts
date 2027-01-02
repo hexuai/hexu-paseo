@@ -12,6 +12,15 @@ import type {
   PluginLifecycleBridgeEvent,
 } from "../events/index.js";
 import type { EventEnvelope, EventLaggedFrame } from "@getpaseo/protocol/events";
+import {
+  RnUiBridgeHost,
+  synthesizeRnClientBridgeBundle,
+  UI_BRIDGE_ACTION_METHOD,
+  UI_BRIDGE_RENDER_METHOD,
+  type DeclarativeUiConfig,
+} from "./rn-ui-bridge/index.js";
+import { findClientEntry, findHexuUiEntry } from "./compiler-build.js";
+import { readFile } from "node:fs/promises";
 import { PluginSettingsStore } from "./settings/index.js";
 import type { PluginServerContribution } from "@getpaseo/plugin/server";
 import type { WorkerInstanceRequest } from "../agent/provider-instances/worker.js";
@@ -106,7 +115,7 @@ import {
   type ProviderInput,
 } from "@getpaseo/plugin/server/provider";
 import type { PluginLogEntry } from "@getpaseo/protocol/messages";
-import { compileDirectoryPlugin } from "./compiler.js";
+import { compileDirectoryPlugin, compilePlugin } from "./compiler.js";
 import { loadBuiltinPlugin, type BuiltinPlugin } from "./builtin/index.js";
 import type { PluginRequirements, WorkspaceArchiveWarning } from "@getpaseo/protocol/messages";
 import type {
@@ -298,6 +307,7 @@ interface PluginRequestOptions {
 
 interface LoadedPlugin {
   wasm?: WasmServerHost;
+  uiBridge?: RnUiBridgeHost;
   id: string;
   /** The manifest name, or the id when the manifest has none. */
   name: string;
@@ -595,6 +605,69 @@ function terminatePluginChild(child: PluginChild): void {
 
 function hashClientBundle(clientBundle: string): string {
   return createHash("sha256").update(clientBundle).digest("hex");
+}
+
+async function extractHexuEntryScreens(
+  directory: string,
+): Promise<NonNullable<DeclarativeUiConfig["screens"]>> {
+  const entry = await findHexuUiEntry(directory);
+  if (!entry) return [];
+  const source = await readFile(entry, "utf8").catch(() => "");
+  if (!source) return [];
+  const screens: NonNullable<DeclarativeUiConfig["screens"]> = [];
+  const pattern =
+    /\.(?:page|screen|settings)\s*\(\s*\{[^}]*?\bid\s*:\s*["']([^"']+)["'][^}]*?\btitle\s*:\s*["']([^"']+)["']/g;
+  for (const match of source.matchAll(pattern)) {
+    const id = match[1]?.trim();
+    const title = match[2]?.trim();
+    if (id && title) {
+      screens.push({ id, title });
+    }
+    if (screens.length >= 16) break;
+  }
+  return screens;
+}
+
+function resolveDeclarativeUiBridgeConfig(input: {
+  pluginId: string;
+  pluginName: string;
+  manifest: PluginManifest;
+  availableMethods: ReadonlyMap<string, unknown>;
+  availableSubscriptions: ReadonlyMap<string, unknown> | ReadonlySet<string>;
+  fallbackScreens?: NonNullable<DeclarativeUiConfig["screens"]>;
+}): DeclarativeUiConfig | undefined {
+  const { manifest, availableMethods, availableSubscriptions } = input;
+  const renderCandidates = [manifest.ui?.renderMethod, "hexu.ui.render", "ui.render"].filter(
+    (name): name is string => Boolean(name),
+  );
+  const renderMethod = renderCandidates.find((name) => availableMethods.has(name));
+  if (!renderMethod) return undefined;
+
+  const actionCandidates = [manifest.ui?.actionMethod, "hexu.ui.action", "ui.action"].filter(
+    (name): name is string => Boolean(name),
+  );
+  const actionMethod = actionCandidates.find((name) => availableMethods.has(name));
+
+  const subCandidates = [manifest.ui?.subscriptionMethod, "hexu.ui.watch", "ui.watch"].filter(
+    (name): name is string => Boolean(name),
+  );
+  const subscriptionMethod = subCandidates.find((name) => availableSubscriptions.has(name));
+
+  const screens =
+    manifest.ui?.screens && manifest.ui.screens.length > 0
+      ? manifest.ui.screens
+      : input.fallbackScreens && input.fallbackScreens.length > 0
+        ? input.fallbackScreens
+        : undefined;
+
+  return {
+    pluginId: input.pluginId,
+    pluginName: input.pluginName,
+    renderMethod,
+    ...(actionMethod ? { actionMethod } : {}),
+    ...(subscriptionMethod ? { subscriptionMethod } : {}),
+    ...(screens ? { screens } : {}),
+  };
 }
 
 function describeError(error: unknown): string {
@@ -895,8 +968,21 @@ export class PluginRuntime {
       await compileDirectoryPlugin(directory, this.daemonVersion);
       return;
     }
+    const nativeClient = await findClientEntry(directory);
+    if (nativeClient) {
+      await compilePlugin({ client: nativeClient, server: null });
+    }
     const host = await WasmServerHost.load(directory, manifest);
     await host?.close();
+    if (manifest.wasm.ui) {
+      const uiBridge = await RnUiBridgeHost.fromWasmUi({
+        directory,
+        uiRelativePath: manifest.wasm.ui,
+        pluginId: manifest.id,
+        pluginName: manifest.name ?? manifest.id,
+      });
+      await uiBridge.close();
+    }
   }
 
   async stopPluginById(pluginId: string): Promise<boolean> {
@@ -1365,6 +1451,65 @@ export class PluginRuntime {
       }
       const actions = await this.describePluginActions(loaded, caller, session, actionId);
       return { output: { actions }, requiredPermissions };
+    }
+    if (method === UI_BRIDGE_RENDER_METHOD || method === UI_BRIDGE_ACTION_METHOD) {
+      const loaded = this.plugins.get(pluginId);
+      if (!loaded) throw new Error(`Plugin is not available: ${pluginId}`);
+      if (!loaded.uiBridge) {
+        throw new Error(`Plugin ${pluginId} does not contribute RPC ${method}`);
+      }
+      const targetMethod =
+        method === UI_BRIDGE_RENDER_METHOD
+          ? loaded.uiBridge.renderMethod
+          : (loaded.uiBridge.actionMethod ?? loaded.uiBridge.renderMethod);
+      const requiredPermissions =
+        (targetMethod ? loaded.methodPermissions.get(targetMethod) : undefined) ??
+        DEFAULT_PLUGIN_RPC_PERMISSIONS;
+      if (
+        !caller ||
+        !requiredPermissions.some((permission) => caller.account.permissions.includes(permission))
+      ) {
+        throw new PluginAccessDeniedError(pluginId, method, requiredPermissions);
+      }
+      const invokeRpc = async (
+        rpcMethod: string,
+        rpcInput: unknown,
+        rpcSignal?: AbortSignal,
+      ): Promise<unknown> => {
+        if (
+          rpcMethod === UI_BRIDGE_RENDER_METHOD ||
+          rpcMethod === UI_BRIDGE_ACTION_METHOD ||
+          rpcMethod.startsWith("hexu.actions.")
+        ) {
+          throw new PluginAccessDeniedError(pluginId, rpcMethod, requiredPermissions);
+        }
+        const reply = await this.invokeReadyPlugin(
+          pluginId,
+          rpcMethod,
+          rpcInput,
+          caller,
+          rpcSignal,
+        );
+        return reply.output;
+      };
+      const isAccessDenied = (error: unknown): boolean => error instanceof PluginAccessDeniedError;
+      const output =
+        method === UI_BRIDGE_RENDER_METHOD
+          ? await loaded.uiBridge.render({
+              callerKey: caller.account.id,
+              rawInput: input,
+              invokeRpc,
+              isAccessDenied,
+              signal,
+            })
+          : await loaded.uiBridge.action({
+              callerKey: caller.account.id,
+              rawInput: input,
+              invokeRpc,
+              isAccessDenied,
+              signal,
+            });
+      return { output, requiredPermissions };
     }
     const { loaded, requiredPermissions } = this.resolveContract(pluginId, "rpc", method, caller);
     if (loaded.wasm) {
@@ -2191,16 +2336,32 @@ export class PluginRuntime {
   ): Promise<LoadedPlugin> {
     const directory = path.resolve(configuredPath);
     const declared = await readDaemonPluginManifest({ directory, version: this.daemonVersion });
-    const bundles = declared.wasm
-      ? { manifest: declared, serverBundle: undefined, clientBundle: undefined }
-      : await compileDirectoryPlugin(directory, this.daemonVersion);
+    let bundles: {
+      manifest: PluginManifest;
+      serverBundle: string | null | undefined;
+      clientBundle: string | null | undefined;
+    };
+    if (declared.wasm) {
+      // Preserve native index.client.tsx precedence even when a plugin also declares wasm.ui.
+      const nativeClient = await findClientEntry(directory);
+      const compiledNative = nativeClient
+        ? await compilePlugin({ client: nativeClient, server: null })
+        : { clientBundle: undefined };
+      bundles = {
+        manifest: declared,
+        serverBundle: undefined,
+        clientBundle: compiledNative.clientBundle,
+      };
+    } else {
+      bundles = await compileDirectoryPlugin(directory, this.daemonVersion);
+    }
     const { manifest } = bundles;
     if (!canPublish()) throw new Error(`Plugin start cancelled: ${pluginId}`);
     await this.restoreLegacyStorage(pluginId);
     if (!canPublish()) throw new Error(`Plugin start cancelled: ${pluginId}`);
     const serverBundle = bundles.serverBundle;
     if (!serverBundle) {
-      const clientBundle = bundles.clientBundle ?? "";
+      let clientBundle = bundles.clientBundle ?? "";
       const wasm = manifest.wasm?.server
         ? await this.launchSlots(() =>
             WasmServerHost.load(
@@ -2218,8 +2379,39 @@ export class PluginRuntime {
             ),
           )
         : undefined;
+      let uiBridge: RnUiBridgeHost | undefined;
+      if (!clientBundle) {
+        try {
+          if (manifest.wasm?.ui) {
+            uiBridge = await RnUiBridgeHost.fromWasmUi({
+              directory,
+              uiRelativePath: manifest.wasm.ui,
+              pluginId,
+              pluginName: manifest.name ?? pluginId,
+              subscriptionMethod: manifest.ui?.subscriptionMethod ?? wasm?.settings?.watch,
+            });
+            clientBundle = synthesizeRnClientBridgeBundle(uiBridge.metadata);
+          } else if (wasm) {
+            const declaredRender = resolveDeclarativeUiBridgeConfig({
+              pluginId,
+              pluginName: manifest.name ?? pluginId,
+              manifest,
+              availableMethods: wasm.methods,
+              availableSubscriptions: new Set(wasm.settings ? [wasm.settings.watch] : []),
+            });
+            if (declaredRender) {
+              uiBridge = RnUiBridgeHost.fromDeclarativeUi(declaredRender);
+              clientBundle = synthesizeRnClientBridgeBundle(uiBridge.metadata);
+            }
+          }
+        } catch (error) {
+          await wasm?.close().catch(() => undefined);
+          throw error;
+        }
+      }
       return {
         wasm,
+        uiBridge,
         id: pluginId,
         name: manifest.name ?? pluginId,
         instanceId: randomUUID(),
@@ -2259,7 +2451,7 @@ export class PluginRuntime {
       if (!canPublish()) throw new Error(`Plugin start cancelled: ${pluginId}`);
       // A native build's compiler returns the plugin's executable instead of its code.
       const native = isNativeBuild();
-      return this.launchPlugin({
+      const loaded = await this.launchPlugin({
         pluginId,
         name: manifest.name ?? pluginId,
         pluginDirectory: directory,
@@ -2271,6 +2463,23 @@ export class PluginRuntime {
         bundle: native ? "" : serverBundle,
         clientBundle: bundles.clientBundle ?? "",
       });
+      if (!loaded.clientBundle) {
+        const hexuScreens = await extractHexuEntryScreens(directory);
+        const declarative = resolveDeclarativeUiBridgeConfig({
+          pluginId,
+          pluginName: manifest.name ?? pluginId,
+          manifest,
+          availableMethods: loaded.methodPermissions,
+          availableSubscriptions: loaded.subscriptionPermissions,
+          fallbackScreens: hexuScreens,
+        });
+        if (declarative) {
+          loaded.uiBridge = RnUiBridgeHost.fromDeclarativeUi(declarative);
+          loaded.clientBundle = synthesizeRnClientBridgeBundle(loaded.uiBridge.metadata);
+          loaded.clientBundleHash = hashClientBundle(loaded.clientBundle);
+        }
+      }
+      return loaded;
     });
   }
 
@@ -3286,6 +3495,7 @@ export class PluginRuntime {
       runtime: runtimeKind,
     });
     this.detachPluginEvents(loaded);
+    await loaded.uiBridge?.close();
     await loaded.wasm?.close();
     loaded.authenticationBridge?.withdraw();
     this.appendLog(loaded.id, "stdout", "[hexu] Stopping plugin");
