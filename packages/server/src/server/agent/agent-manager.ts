@@ -5877,7 +5877,7 @@ export class AgentManager {
     return this.runLifecycleMutation(agentId, async () => {
       const liveAgent = this.agents.get(agentId);
       if (liveAgent) {
-        const metadata = applyRecordPatch(liveAgent.metadata, patch);
+        const metadata = applyRecordPatch<JsonValue>(liveAgent.metadata, patch);
         if (isDeepStrictEqual(metadata, liveAgent.metadata)) return liveAgent.metadata;
         await this.persistAndEmitState(liveAgent, { pendingFields: { metadata } });
         return liveAgent.metadata;
@@ -5885,7 +5885,7 @@ export class AgentManager {
       const registry = this.requireRegistry();
       const record = await registry.get(agentId);
       if (!record) throw new Error(`Agent not found: ${agentId}`);
-      const metadata = applyRecordPatch(record.metadata, patch);
+      const metadata = applyRecordPatch<JsonValue>(record.metadata, patch);
       if (isDeepStrictEqual(metadata, record.metadata)) return record.metadata;
       const nextRecord = { ...record, metadata, updatedAt: this.nextStoredUpdatedAt(record) };
       await registry.upsert(nextRecord);
