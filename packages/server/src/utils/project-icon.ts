@@ -77,9 +77,12 @@ export interface FindProjectIconOptions extends ProjectIconSearchOptions {
   maxDepth?: number;
 }
 
-function isBlockedByDaemonState(candidatePath: string, daemonState?: DaemonStateGuard): boolean {
+async function isBlockedByDaemonState(
+  candidatePath: string,
+  daemonState?: DaemonStateGuard,
+): Promise<boolean> {
   if (!daemonState) return false;
-  return daemonState.reachesDaemonState({ cwd: resolve(candidatePath) });
+  return daemonState.reachesDaemonStateAsync({ cwd: resolve(candidatePath) });
 }
 
 const MAX_ICON_SIZE = 32 * 1024; // 32KB max
@@ -408,7 +411,7 @@ async function isExistingFile(fullPath: string, daemonState?: DaemonStateGuard):
   } catch {
     return false;
   }
-  return !isBlockedByDaemonState(fullPath, daemonState);
+  return !(await isBlockedByDaemonState(fullPath, daemonState));
 }
 
 async function isExistingDirectory(
@@ -421,7 +424,7 @@ async function isExistingDirectory(
   } catch {
     return false;
   }
-  return !isBlockedByDaemonState(fullPath, daemonState);
+  return !(await isBlockedByDaemonState(fullPath, daemonState));
 }
 
 /**
@@ -562,7 +565,7 @@ async function searchProjectIcon<T>(input: {
   check: CandidateCheck<T>;
 }): Promise<T | null> {
   const { projectDir, maxDepth, daemonState, check } = input;
-  if (isBlockedByDaemonState(projectDir, daemonState)) {
+  if (await isBlockedByDaemonState(projectDir, daemonState)) {
     return null;
   }
 

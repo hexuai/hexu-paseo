@@ -30,6 +30,21 @@ import {
 } from "../../auth/daemon-password-store.js";
 import { PermissionCeilingError, type DaemonPermission } from "../../authorization/index.js";
 
+const terminalCleanupReads = new Map<
+  string,
+  ReturnType<typeof readUnconfirmedTerminalCleanup>
+>();
+
+function readTerminalCleanupForStatus(paseoHome: string) {
+  const pending = terminalCleanupReads.get(paseoHome);
+  if (pending) return pending;
+  const read = readUnconfirmedTerminalCleanup(paseoHome).finally(() => {
+    terminalCleanupReads.delete(paseoHome);
+  });
+  terminalCleanupReads.set(paseoHome, read);
+  return read;
+}
+
 export interface DaemonRuntimeConfig {
   listen: string | null;
   worktreesRoot?: string;
@@ -367,7 +382,7 @@ export class DaemonSession {
     // Read outside the degraded-status fallback below: a status that cannot say whether
     // terminal cleanup finished must fail the request, not report that nothing is left.
     const [unconfirmedRecords, listenStatus] = await Promise.all([
-      readUnconfirmedTerminalCleanup(this.paseoHome),
+      readTerminalCleanupForStatus(this.paseoHome),
       this.daemonRuntimeConfig?.getListenStatus?.(caller.localEndpoint),
     ]);
     const terminalCleanupUnconfirmed = unconfirmedRecords.map(({ pid, role, reason, detail }) => ({
