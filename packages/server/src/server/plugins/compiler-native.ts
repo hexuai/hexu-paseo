@@ -15,11 +15,6 @@ import {
 import { availableParallelism } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import {
-  resolveNativePluginCache,
-  resolveNativePluginRuntime,
-  withNativeRuntimePath,
-} from "./native-sidecar.js";
 
 const OUTPUT_LIMIT = 4_000;
 /** Built executables kept in the cache, newest first. */
@@ -43,26 +38,32 @@ export function nativePluginExecutableName(
   return `${key.slice(0, 32)}.plugin${exe}`;
 }
 
-/**
- * Compiles a plugin's ESM server bundle to an executable and returns its path.
- * Checks precompiled executables shipped in `plugin-runtime/prebuilt/` first,
- * then the local cache, before falling back to compiling via Porffor + clang.
- */
-export async function compileNativePlugin(
+/** Locates a shipped or cached executable without acquiring the build lock. */
+export async function resolveNativePluginExecutable(
   bundle: string,
-  runtime = resolveNativePluginRuntime(),
-  cache = resolveNativePluginCache(),
-): Promise<string> {
+  runtime: string,
+  cache: string,
+) {
   const revision = await readFile(path.join(runtime, "revision"), "utf8");
-  const isWin = process.platform === "win32";
-  const exe = isWin ? ".exe" : "";
   const fileName = nativePluginExecutableName(revision, bundle);
   const prebuilt = path.join(runtime, NATIVE_PLUGIN_PREBUILT_DIR, fileName);
-  if (await exists(prebuilt)) return prebuilt;
+  if (await exists(prebuilt)) return { path: prebuilt, ready: true };
 
   const executable = path.join(cache, fileName);
-  if (await exists(executable)) return executable;
+  return { path: executable, ready: await exists(executable) };
+}
 
+/** Runs in the native compilation sidecar, which owns the build lock for the lifetime of Porffor. */
+export async function compileNativePlugin(
+  bundle: string,
+  runtime: string,
+  cache: string,
+): Promise<string> {
+  const { path: executable, ready } = await resolveNativePluginExecutable(bundle, runtime, cache);
+  if (ready) return executable;
+
+  const isWin = process.platform === "win32";
+  const exe = isWin ? ".exe" : "";
   // One fixed entry path: Porffor keys its object cache by it, so plugins share the SDK's objects.
   // Serialize access across workers/processes so concurrent builds never clobber shared files.
   return await withBuildLock(cache, async () => {
@@ -141,7 +142,7 @@ function runPorffor(porffor: string, work: string, output: string): Promise<void
     const child = spawn(porffor, args, {
       cwd: work,
       // Porffor caches objects and dependencies under HOME.
-      env: withNativeRuntimePath({ ...process.env, HOME: work, USERPROFILE: work, TMPDIR: work }),
+      env: { ...process.env, HOME: work, USERPROFILE: work, TMPDIR: work },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let log = "";
