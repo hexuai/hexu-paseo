@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import pino from "pino";
+import { createTempDir } from "../test-utils/temp-dir.js";
 import { openDaemonDatabase } from "./database/internal/daemon-database.js";
 import { AgentStorage, agentStorageSchema } from "./agent/agent-storage.js";
 import { SqliteWorkspaceRegistry, workspaceRegistrySchema } from "./sqlite-workspace-registry.js";
@@ -13,7 +12,7 @@ const silentLogger = pino({ level: "silent" });
 
 describe("warm handover primitives", () => {
   it("opens an already-WAL database concurrently and reloads WAL writes made during warm-up", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "paseo-warm-wal-"));
+    const dir = await createTempDir("paseo-warm-wal-");
     const dbPath = path.join(dir, "paseo.db");
     const modules = [agentStorageSchema, workspaceRegistrySchema];
     const oldDb = openDaemonDatabase({ path: dbPath, modules, logger: silentLogger });
@@ -85,37 +84,32 @@ describe("warm handover primitives", () => {
     } finally {
       newDb.close();
       oldDb.close();
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("atomically hands over paseo.pid without letting the old owner remove the new lock", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "paseo-warm-pid-"));
-    try {
-      await acquirePidLock(dir, "127.0.0.1:6767", { ownerPid: 11111 });
-      const before = await getPidLockInfo(dir);
-      expect(before?.pid).toBe(11111);
+    const dir = await createTempDir("paseo-warm-pid-");
+    await acquirePidLock(dir, "127.0.0.1:6767", { ownerPid: 11111 });
+    const before = await getPidLockInfo(dir);
+    expect(before?.pid).toBe(11111);
 
-      await takeoverPidLock(
-        dir,
-        {
-          listen: "127.0.0.1:6767",
-          serverId: "srv_test",
-          ownerEndpoint: "/tmp/owner-test.sock",
-        },
-        { ownerPid: 22222 },
-      );
+    await takeoverPidLock(
+      dir,
+      {
+        listen: "127.0.0.1:6767",
+        serverId: "srv_test",
+        ownerEndpoint: "/tmp/owner-test.sock",
+      },
+      { ownerPid: 22222 },
+    );
 
-      // Old daemon releasing its lock after handover must leave the new owner intact.
-      await releasePidLock(dir, { ownerPid: 11111 });
+    // Old daemon releasing its lock after handover must leave the new owner intact.
+    await releasePidLock(dir, { ownerPid: 11111 });
 
-      const after = await getPidLockInfo(dir);
-      expect(after?.pid).toBe(22222);
-      expect(after?.serverId).toBe("srv_test");
-      expect(after?.ownerEndpoint).toBe("/tmp/owner-test.sock");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const after = await getPidLockInfo(dir);
+    expect(after?.pid).toBe(22222);
+    expect(after?.serverId).toBe("srv_test");
+    expect(after?.ownerEndpoint).toBe("/tmp/owner-test.sock");
   });
 
   it("advertises warmHandover in server_info features for client feature detection", () => {

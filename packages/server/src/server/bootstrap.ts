@@ -1382,7 +1382,9 @@ async function assemblePaseoDaemon({
     void waitForWarmStatus(timeoutMs, controller.signal).then(
       (status) => {
         if (res.writableEnded) return;
-        const code = status.fatal ? 503 : status.ready ? 200 : 408;
+        let code = 408;
+        if (status.fatal) code = 503;
+        else if (status.ready) code = 200;
         res.status(code).json(status);
       },
       (err: unknown) => {
