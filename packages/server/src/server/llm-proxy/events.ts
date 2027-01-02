@@ -26,6 +26,25 @@ export class UpstreamFailure extends Error {
   }
 }
 
+function hasOutput(data: string, lines: string[]): boolean {
+  const event = JSON.parse(data);
+  if (event?.error || lines.some((line) => /^event: ?error$/u.test(line))) {
+    const canFallback = retryable(0, event?.error ?? event);
+    throw new UpstreamFailure(canFallback ? 503 : 502, canFallback);
+  }
+  if (!Array.isArray(event?.choices)) throw new UpstreamFailure(502);
+  return event.choices.some(
+    (choice: { delta?: Record<string, unknown>; finish_reason?: unknown }) =>
+      choice.finish_reason != null ||
+      Object.entries(choice.delta ?? {}).some(
+        ([key, value]) =>
+          key !== "role" &&
+          value != null &&
+          (Array.isArray(value) ? value.length > 0 : value !== ""),
+      ),
+  );
+}
+
 export async function* completionEvents(body: ReadableStream<Uint8Array>) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -53,23 +72,7 @@ export async function* completionEvents(body: ReadableStream<Uint8Array>) {
           yield { raw, output: false };
           continue;
         }
-        const event = JSON.parse(data);
-        if (event?.error || lines.some((line) => /^event: ?error$/u.test(line))) {
-          const canFallback = retryable(0, event?.error ?? event);
-          throw new UpstreamFailure(canFallback ? 503 : 502, canFallback);
-        }
-        if (!Array.isArray(event?.choices)) throw new UpstreamFailure(502);
-        const output = event.choices.some(
-          (choice: { delta?: Record<string, unknown>; finish_reason?: unknown }) =>
-            choice.finish_reason != null ||
-            Object.entries(choice.delta ?? {}).some(
-              ([key, value]) =>
-                key !== "role" &&
-                value != null &&
-                (Array.isArray(value) ? value.length > 0 : value !== ""),
-            ),
-        );
-        yield { raw, output };
+        yield { raw, output: hasOutput(data, lines) };
       }
       if (pending.length > 1024 * 1024) throw new UpstreamFailure(502);
     }

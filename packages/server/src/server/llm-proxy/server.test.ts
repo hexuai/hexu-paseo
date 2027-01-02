@@ -12,10 +12,10 @@ const messages = [{ role: "user", content: "Hello" }];
 const role =
   'data: {"choices":[{"delta":{"role":"assistant","content":"","tool_calls":[]}}]}\r\n\r\n';
 const token = 'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n';
-const done = "data: [DONE]\n\n";
+const doneEvent = "data: [DONE]\n\n";
 
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
   vi.clearAllMocks();
 });
 
@@ -68,12 +68,12 @@ function getStatus(port: number, host: string | string[], hostname = LOOPBACK): 
   });
 }
 
-function chat(url: string, input: Record<string, unknown> = {}, token?: string) {
+function chat(url: string, input: Record<string, unknown> = {}, bearer?: string) {
   return fetch(`${url}/chat/completions`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
     },
     body: JSON.stringify({ model: "chat", messages, ...input }),
   });
@@ -256,7 +256,7 @@ test.each(["early close", "quota error", "late close", "success"])(
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       res.write(role.slice(0, 12));
       res.write(role.slice(12));
-      if (scenario === "success") res.end(token + done);
+      if (scenario === "success") res.end(token + doneEvent);
       else if (scenario === "early close") res.end();
       else if (scenario === "quota error")
         res.end('data: {"error":{"code":"insufficient_quota"}}\n\n');
@@ -269,7 +269,7 @@ test.each(["early close", "quota error", "late close", "success"])(
     const switched = vi.fn();
     const fallback = await origin((_req, res) => {
       switched();
-      res.writeHead(200, { "Content-Type": "text/event-stream" }).end(token + done);
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).end(token + doneEvent);
     });
     const config = modelConfig(upstream.baseUrl);
     const { url } = await running({
@@ -291,7 +291,7 @@ test.each(["early close", "quota error", "late close", "success"])(
     if (scenario === "early close" || scenario === "quota error") {
       expect(response.headers.get("X-Hexu-Provider")).toBe("fallback");
       expect(response.headers.get("X-Hexu-Fallback-Count")).toBe("1");
-      expect(await response.text()).toBe(token + done);
+      expect(await response.text()).toBe(token + doneEvent);
       expect(switched).toHaveBeenCalledTimes(1);
     } else {
       expect(response.headers.get("X-Hexu-Provider")).toBe("primary");
@@ -307,7 +307,7 @@ test.each(["early close", "quota error", "late close", "success"])(
         }
         disconnect.resolve();
         await expect(reader.read()).rejects.toThrow();
-      } else expect(await response.text()).toBe(role + token + done);
+      } else expect(await response.text()).toBe(role + token + doneEvent);
       expect(switched).not.toHaveBeenCalled();
     }
   },

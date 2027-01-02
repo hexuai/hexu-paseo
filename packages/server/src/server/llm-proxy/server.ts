@@ -161,6 +161,60 @@ async function forward(
   }
 }
 
+async function handleChatRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  routes: ReadonlyMap<string, ProxyTarget[]>,
+  logger: ProxyLogger,
+) {
+  const client = new AbortController();
+  response.once("close", () => client.abort());
+  const input = await parseRequest(request, response);
+  if (!input) return;
+  const chain = routes.get(input.model);
+  if (!chain) {
+    reject(response, 404, "Model is not configured", "model_not_found");
+    return;
+  }
+  for (const [index, target] of chain.entries()) {
+    if (client.signal.aborted) return;
+    const attempt = new AbortController();
+    const signal = AbortSignal.any([
+      client.signal,
+      attempt.signal,
+      AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+    ]);
+    try {
+      await forward(input, target, index, response, signal, logger);
+      return;
+    } catch (error) {
+      if (client.signal.aborted) return;
+      const failure = error instanceof UpstreamFailure ? error : new UpstreamFailure(502);
+      const fallback = !response.headersSent && failure.canFallback && index + 1 < chain.length;
+      logger.debug(
+        {
+          provider: target.provider,
+          fallbackCount: index,
+          status: failure.status,
+          fallback,
+          streamStarted: response.headersSent,
+        },
+        "Proxy backend failed",
+      );
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      if (!fallback) {
+        reject(response, failure.status, "Upstream request failed", "upstream_error");
+        return;
+      }
+    } finally {
+      attempt.abort();
+    }
+  }
+}
+
 export async function startLlmProxy(
   config: LlmProxyConfig | undefined,
   overrides: Record<string, ProviderOverride> | undefined,
@@ -210,52 +264,7 @@ export async function startLlmProxy(
       });
       return;
     }
-    const client = new AbortController();
-    response.once("close", () => client.abort());
-    const input = await parseRequest(request, response);
-    if (!input) return;
-    const chain = routes.get(input.model);
-    if (!chain) {
-      reject(response, 404, "Model is not configured", "model_not_found");
-      return;
-    }
-    for (const [index, target] of chain.entries()) {
-      if (client.signal.aborted) return;
-      const attempt = new AbortController();
-      const signal = AbortSignal.any([
-        client.signal,
-        attempt.signal,
-        AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
-      ]);
-      try {
-        await forward(input, target, index, response, signal, logger);
-        return;
-      } catch (error) {
-        if (client.signal.aborted) return;
-        const failure = error instanceof UpstreamFailure ? error : new UpstreamFailure(502);
-        const fallback = !response.headersSent && failure.canFallback && index + 1 < chain.length;
-        logger.debug(
-          {
-            provider: target.provider,
-            fallbackCount: index,
-            status: failure.status,
-            fallback,
-            streamStarted: response.headersSent,
-          },
-          "Proxy backend failed",
-        );
-        if (response.headersSent) {
-          response.destroy();
-          return;
-        }
-        if (!fallback) {
-          reject(response, failure.status, "Upstream request failed", "upstream_error");
-          return;
-        }
-      } finally {
-        attempt.abort();
-      }
-    }
+    await handleChatRequest(request, response, routes, logger);
   };
 
   const server = createServer(

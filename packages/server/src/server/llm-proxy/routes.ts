@@ -8,11 +8,11 @@ export interface ProxyTarget {
   apiKey?: string;
 }
 
-export function resolveProxyRoutes(
+function configuredModels(
   config: LlmProxyConfig,
   overrides: Record<string, ProviderOverride> | undefined,
   env: NodeJS.ProcessEnv,
-): Map<string, ProxyTarget[]> {
+): Map<string, ProxyTarget> {
   const models = new Map<string, ProxyTarget>();
   const addProvider = (provider: string, baseUrl: string, ids: string[], apiKey?: string) => {
     // Provider IDs appear in HTTP headers and diagnostic logs.
@@ -42,6 +42,15 @@ export function resolveProxyRoutes(
     addProvider(provider, spec.baseUrl, spec.models, key);
   }
 
+  return models;
+}
+
+export function resolveProxyRoutes(
+  config: LlmProxyConfig,
+  overrides: Record<string, ProviderOverride> | undefined,
+  env: NodeJS.ProcessEnv,
+): Map<string, ProxyTarget[]> {
+  const models = configuredModels(config, overrides, env);
   const resolve = ({ provider, model }: { provider: string; model: string }) => {
     const target = models.get(`${provider}/${model}`);
     if (!target) throw new Error("Proxy route refers to an unconfigured provider or model");
