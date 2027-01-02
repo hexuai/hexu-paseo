@@ -6671,6 +6671,7 @@ export class Session {
       // `snapshot` predates the initial prompt; subscribers keep the last state they receive.
       await this.agentUpdates.forwardLiveAgent(
         this.agentManager.getAgent(snapshot.id) ?? liveSnapshot,
+        { waitForWorkspace: false },
       );
       if (resolvedIntent.createdDirectoryWorkspace && hasInitialCreationPrompt(msg)) {
         this.workspaceAutoName.scheduleForDirectory(
@@ -8575,8 +8576,8 @@ export class Session {
       });
 
       if (subscription) {
-        await this.workspaceObservation.reconcileNow();
         subscription.goLive();
+        this.workspaceObservation.scheduleReconcile();
       }
     } catch (error) {
       await owner?.release();

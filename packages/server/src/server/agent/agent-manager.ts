@@ -1245,7 +1245,6 @@ interface WriteLabelsResult {
 interface AgentMetadataPatch {
   title?: string;
   labels?: AgentLabelPatch;
-  metadata?: Record<string, JsonValue | null>;
 }
 
 export type SessionEventQueueItem =
@@ -5878,14 +5877,20 @@ export class AgentManager {
     return this.runLifecycleMutation(agentId, async () => {
       const liveAgent = this.agents.get(agentId);
       if (liveAgent) {
-        await this.persistAndEmitState(liveAgent, {
-          pendingFields: { metadata: applyRecordPatch<JsonValue>(liveAgent.metadata, patch) },
-        });
+        const metadata = applyRecordPatch<JsonValue>(liveAgent.metadata, patch);
+        if (isDeepStrictEqual(metadata, liveAgent.metadata)) return liveAgent.metadata;
+        await this.persistAndEmitState(liveAgent, { pendingFields: { metadata } });
         return liveAgent.metadata;
       }
-      const record = await this.writeStoredMetadata(agentId, { metadata: patch });
-      if (!record.internal) this.dispatchStoredAgentUpdated(record);
-      return record.metadata;
+      const registry = this.requireRegistry();
+      const record = await registry.get(agentId);
+      if (!record) throw new Error(`Agent not found: ${agentId}`);
+      const metadata = applyRecordPatch<JsonValue>(record.metadata, patch);
+      if (isDeepStrictEqual(metadata, record.metadata)) return record.metadata;
+      const nextRecord = { ...record, metadata, updatedAt: this.nextStoredUpdatedAt(record) };
+      await registry.upsert(nextRecord);
+      if (!nextRecord.internal) this.dispatchStoredAgentUpdated(nextRecord);
+      return metadata;
     });
   }
 
@@ -5917,7 +5922,6 @@ export class AgentManager {
       ...record,
       ...(patch.title ? { title: patch.title } : {}),
       ...(patch.labels ? { labels: applyRecordPatch(record.labels, patch.labels) } : {}),
-      ...(patch.metadata ? { metadata: applyRecordPatch(record.metadata, patch.metadata) } : {}),
       updatedAt: this.nextStoredUpdatedAt(record),
     };
     await registry.upsert(nextRecord);

@@ -199,6 +199,19 @@ jobs:
           src/server/plugins/workspace-board.e2e.test.ts
           src/server/agent/agent-messages/delivery.test.ts
           src/server/agent/providers/codex-app-server-agent.test.ts
+      - name: Verify daemon RPC regressions
+        working-directory: packages/server
+        env:
+          PASEO_METADATA_BENCHMARK: "1"
+        run: >-
+          ../../node_modules/.bin/vitest run
+          src/server/agent/agent-manager.test.ts
+          src/server/daemon-state-guard.test.ts
+          src/server/session/agent-updates/agent-updates-service.test.ts
+          src/server/session/daemon/daemon-session.test.ts
+          src/server/session.workspaces.test.ts
+          src/server/session.workspace-git-watch.test.ts
+          src/utils/project-icon.test.ts
       - name: Run CLI unit tests
         run: npm run test:unit --workspace=@getpaseo/cli
       - name: Run server unit tests

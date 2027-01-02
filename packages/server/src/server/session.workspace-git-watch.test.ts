@@ -33,6 +33,7 @@ import type { AgentSnapshotPayload } from "./messages.js";
 import { workspaceReadsFromListAll } from "./test-utils/workspace-reads.js";
 
 interface SessionInternals {
+  workspaceObservation: { reconcileNow(): Promise<void> };
   buildWorkspaceDescriptorMap: () => Promise<Map<string, unknown>>;
   listAgentPayloads: () => Promise<unknown[]>;
 }
@@ -444,6 +445,14 @@ function seedGitWorkspace(input: {
   );
 }
 
+async function subscribeAndReconcile(session: Session, requestId: string, source?: object) {
+  await session.handleMessage(
+    { type: "fetch_workspaces_request", requestId, subscribe: {} },
+    source,
+  );
+  await asInternals<SessionInternals>(session).workspaceObservation.reconcileNow();
+}
+
 function createRunningLiveAgent(workspaceId: string, cwd: string, id = `agent-${workspaceId}`) {
   return [
     id,
@@ -471,11 +480,7 @@ describe("workspace git watch targets", () => {
       cwd: REPO_CWD,
       name: "main",
     });
-    await session.handleMessage({
-      type: "fetch_workspaces_request",
-      requestId: "workspace-demand",
-      subscribe: {},
-    });
+    await subscribeAndReconcile(session, "workspace-demand");
 
     let descriptor = {
       id: "ws-10",
@@ -540,11 +545,7 @@ describe("workspace git watch targets", () => {
       cwd: REPO_CWD,
       name: "main",
     });
-    await session.handleMessage({
-      type: "fetch_workspaces_request",
-      requestId: "workspace-demand",
-      subscribe: {},
-    });
+    await subscribeAndReconcile(session, "workspace-demand");
     emitted.length = 0;
 
     subscriptions[0]?.listener(
@@ -709,11 +710,7 @@ describe("workspace git watch targets", () => {
       name: "main",
     });
 
-    await session.handleMessage({
-      type: "fetch_workspaces_request",
-      requestId: "workspace-demand",
-      subscribe: {},
-    });
+    await subscribeAndReconcile(session, "workspace-demand");
     expect(subscriptions).toHaveLength(1);
     expect(subscriptions[0]?.unsubscribe).not.toHaveBeenCalled();
 
@@ -737,11 +734,7 @@ describe("workspace git watch targets", () => {
       cwd: REPO_CWD,
       name: "main",
     });
-    await session.handleMessage({
-      type: "fetch_workspaces_request",
-      requestId: "workspace-demand",
-      subscribe: {},
-    });
+    await subscribeAndReconcile(session, "workspace-demand");
     emitted.length = 0;
 
     subscriptions[0]?.listener(
@@ -986,11 +979,7 @@ describe("active workspace observation rule", () => {
     );
 
     try {
-      await session.handleMessage({
-        type: "fetch_workspaces_request",
-        requestId: "req-scale",
-        subscribe: {},
-      });
+      await subscribeAndReconcile(session, "req-scale");
 
       expect(workspaceGitService.registerWorkspace).toHaveBeenCalledTimes(1);
       expect(workspaceGitService.registerWorkspace).toHaveBeenCalledWith(
@@ -1057,11 +1046,7 @@ describe("active workspace observation rule", () => {
     });
 
     try {
-      await session.handleMessage({
-        type: "fetch_workspaces_request",
-        requestId: "req-oneshot",
-        subscribe: {},
-      });
+      await subscribeAndReconcile(session, "req-oneshot");
 
       await vi.waitFor(() => {
         const upserted = findLatestWorkspaceUpsert(emitted, "ws-oneshot");
@@ -1136,11 +1121,7 @@ describe("active workspace observation rule", () => {
     });
 
     try {
-      await session.handleMessage({
-        type: "fetch_workspaces_request",
-        requestId: "req-pending-ci",
-        subscribe: {},
-      });
+      await subscribeAndReconcile(session, "req-pending-ci");
 
       // One-shot refresh discovers an open PR -> attaches Mode 2 Forge-only polling (0 file watchers).
       await vi.waitFor(() =>
@@ -1252,11 +1233,7 @@ describe("active workspace observation rule", () => {
     );
 
     try {
-      await session.handleMessage({
-        type: "fetch_workspaces_request",
-        requestId: "req-sub-reopen",
-        subscribe: {},
-      });
+      await subscribeAndReconcile(session, "req-sub-reopen");
 
       // Idle (> 24h, unpinned, done) workspace starts unwatched.
       expect(workspaceGitService.registerWorkspace).not.toHaveBeenCalled();
@@ -1360,14 +1337,7 @@ describe("active workspace observation rule", () => {
     session.delivery.attach(source, true);
 
     try {
-      await session.handleMessage(
-        {
-          type: "fetch_workspaces_request",
-          requestId: "req-sub-focus",
-          subscribe: {},
-        },
-        source,
-      );
+      await subscribeAndReconcile(session, "req-sub-focus", source);
       expect(workspaceGitService.registerWorkspace).not.toHaveBeenCalled();
 
       await session.handleMessage(
