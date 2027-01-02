@@ -21,8 +21,12 @@ import type { AgentProfile } from "@getpaseo/protocol/agent-profile";
 import {
   MutableDaemonConfigSchema,
   MutableDaemonConfigPatchSchema,
+  normalizeResumeOnStartup,
 } from "@getpaseo/protocol/messages";
-import type { AgentSkillSelection } from "@getpaseo/protocol/messages";
+import type {
+  AgentSkillSelection,
+  ResumeOnStartupValue,
+} from "@getpaseo/protocol/messages";
 import type { SpeechSettingsPatch } from "@getpaseo/protocol/speech/rpc-schemas";
 import { mergeSpeechSettingsPatch, type SpeechSettingsOwner } from "./speech/speech-settings.js";
 import {
@@ -68,7 +72,7 @@ interface SupportedMutableConfigPatch {
   autoArchiveAfterMerge?: boolean;
   enableTerminalAgentHooks?: boolean;
   idleRuntimeCleanup?: boolean;
-  resumeOnStartup?: boolean;
+  resumeOnStartup?: ResumeOnStartupValue;
   resumePrompt?: string;
   agentShell?: string | null;
   appendSystemPrompt?: string;
@@ -595,7 +599,9 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
     ...(patch.enableTerminalAgentHooks !== undefined
       ? { enableTerminalAgentHooks: patch.enableTerminalAgentHooks }
       : {}),
-    ...(patch.resumeOnStartup !== undefined ? { resumeOnStartup: patch.resumeOnStartup } : {}),
+    ...(patch.resumeOnStartup !== undefined
+      ? { resumeOnStartup: normalizeResumeOnStartup(patch.resumeOnStartup) }
+      : {}),
     ...(patch.resumePrompt !== undefined ? { resumePrompt: patch.resumePrompt } : {}),
     ...(patch.idleRuntimeCleanup !== undefined
       ? { idleRuntimeCleanup: patch.idleRuntimeCleanup }
@@ -1646,7 +1652,9 @@ function hasRestartRecoveryPatch(patch: SupportedMutableConfigPatch) {
 }
 function restartRecoveryPatch(patch: SupportedMutableConfigPatch) {
   return {
-    ...(patch.resumeOnStartup !== undefined ? { resumeOnStartup: patch.resumeOnStartup } : {}),
+    ...(patch.resumeOnStartup !== undefined
+      ? { resumeOnStartup: normalizeResumeOnStartup(patch.resumeOnStartup) }
+      : {}),
     ...(patch.resumePrompt !== undefined ? { resumePrompt: patch.resumePrompt } : {}),
   };
 }

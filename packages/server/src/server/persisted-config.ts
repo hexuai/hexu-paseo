@@ -33,6 +33,21 @@ import { DaemonPermissionSchema } from "@getpaseo/protocol/daemon-permissions";
 import { PaseoServicePortAllocationSchema } from "@getpaseo/protocol/paseo-config-schema";
 import { WorkspaceSandboxPersistedConfigSchema } from "./workspace-sandbox/config.js";
 
+export const ResumeOnStartupModeSchema = z.enum(["off", "prompt", "auto"]);
+export type ResumeOnStartupMode = z.infer<typeof ResumeOnStartupModeSchema>;
+export const ResumeOnStartupValueSchema = z.union([z.boolean(), ResumeOnStartupModeSchema]);
+export type ResumeOnStartupValue = z.infer<typeof ResumeOnStartupValueSchema>;
+
+export function normalizeResumeOnStartup(
+  value: ResumeOnStartupValue | undefined,
+  defaultMode: ResumeOnStartupMode = "prompt",
+): ResumeOnStartupMode {
+  if (value === true || value === "auto") return "auto";
+  if (value === false || value === "off") return "off";
+  if (value === "prompt") return "prompt";
+  return defaultMode;
+}
+
 const RelayEndpointSchema = z.string().superRefine((value, context) => {
   const parsed = parseRelayEndpointInput(value);
   if (!parsed.ok) context.addIssue({ code: "custom", message: parsed.error });
@@ -493,7 +508,7 @@ export const PersistedConfigSchema = z
       .object({
         providers: z.preprocess(normalizeAgentProviders, ProviderOverridesSchema).optional(),
         idleRuntimeCleanup: z.boolean().optional(),
-        resumeOnStartup: z.boolean().optional(),
+        resumeOnStartup: ResumeOnStartupValueSchema.optional(),
         resumePrompt: z.string().optional(),
         shell: z
           .string()

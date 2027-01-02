@@ -5564,6 +5564,76 @@ export class DaemonClientCore {
     return payload;
   }
 
+  async listInterruptedAgents(options?: {
+    requestId?: string;
+    timeout?: number;
+  }): Promise<CorrelatedResponsePayload<"agents.listInterrupted.response">> {
+    if (this.hostFeatures()?.interruptedSessions !== true) {
+      throw new HostFeatureUnsupportedError(
+        "interruptedSessions",
+        "Update the host to list interrupted sessions.",
+      );
+    }
+    const requestId = this.createRequestId(options?.requestId);
+    const message = this.codec.parseInbound({
+      type: "agents.listInterrupted",
+      requestId,
+    });
+    return this.sendRequest({
+      requestId,
+      message,
+      timeout: options?.timeout,
+      options: { skipQueue: true },
+      select: (response) =>
+        response.type === "agents.listInterrupted.response" &&
+        response.payload.requestId === requestId
+          ? response.payload
+          : null,
+    });
+  }
+
+  async resolveInterruptedAgents(
+    input: {
+      batchId?: string | null;
+      restoreIds?: string[];
+      dismissIds?: string[];
+      dismissAll?: boolean;
+      prompt?: string;
+    },
+    options?: {
+      requestId?: string;
+      timeout?: number;
+    },
+  ): Promise<CorrelatedResponsePayload<"agents.resolveInterrupted.response">> {
+    if (this.hostFeatures()?.interruptedSessions !== true) {
+      throw new HostFeatureUnsupportedError(
+        "interruptedSessions",
+        "Update the host to resolve interrupted sessions.",
+      );
+    }
+    const requestId = this.createRequestId(options?.requestId);
+    const message = this.codec.parseInbound({
+      type: "agents.resolveInterrupted",
+      requestId,
+      ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
+      ...(input.restoreIds !== undefined ? { restoreIds: input.restoreIds } : {}),
+      ...(input.dismissIds !== undefined ? { dismissIds: input.dismissIds } : {}),
+      ...(input.dismissAll !== undefined ? { dismissAll: input.dismissAll } : {}),
+      ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+    });
+    return this.sendRequest({
+      requestId,
+      message,
+      timeout: options?.timeout,
+      options: { skipQueue: true },
+      select: (response) =>
+        response.type === "agents.resolveInterrupted.response" &&
+        response.payload.requestId === requestId
+          ? response.payload
+          : null,
+    });
+  }
+
   async archiveProviderSubagents(
     parentAgentId: string,
     options: {

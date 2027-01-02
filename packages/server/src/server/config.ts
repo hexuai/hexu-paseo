@@ -13,6 +13,7 @@ import {
   loadPersistedConfig,
   LogFormatSchema,
   LogLevelSchema,
+  normalizeResumeOnStartup,
   type PersistedConfig,
 } from "./persisted-config.js";
 import type { AgentProvider } from "./agent/agent-sdk-types.js";
@@ -975,7 +976,7 @@ function resolveSpeechOverrideControlledPaths(
 
 function resolveRestartRecoveryConfig(agents: PersistedConfig["agents"]) {
   return {
-    resumeOnStartup: agents?.resumeOnStartup ?? false,
+    resumeOnStartup: normalizeResumeOnStartup(agents?.resumeOnStartup, "prompt"),
     resumePrompt: agents?.resumePrompt ?? "Resume working.",
   };
 }
