@@ -373,7 +373,11 @@ const MutableRelayConfigSchema = z
   })
   .passthrough();
 
-const WorktreesRootSchema = z.string().trim().min(1).refine((root) => !root.includes("\0"));
+const WorktreesRootSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((root) => !root.includes("\0"));
 
 export const MutableDaemonConfigSchema = z
   .object({
@@ -396,7 +400,9 @@ export const MutableDaemonConfigSchema = z
       .passthrough()
       .optional(),
     trustedProxies: z.union([z.literal(true), z.array(z.string())]).optional(),
-    worktrees: z.object({ root: WorktreesRootSchema.nullable(), restartRequired: z.boolean() }).optional(),
+    worktrees: z
+      .object({ root: WorktreesRootSchema.nullable(), restartRequired: z.boolean() })
+      .optional(),
     git: z
       .object({
         maxProcessesPerSecond: z.number().int().positive(),

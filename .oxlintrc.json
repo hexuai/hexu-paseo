@@ -187,6 +187,8 @@
               "server/speech/providers/local/worker-paths.ts": ["existsSync", "mkdirSync"],
               // TODO: static request selection and index injection need bounded async serving with response/error ownership; keep this as a separate request-path conversion.
               "server/web-ui.ts": ["readFileSync", "statSync"],
+              // Local TP3 listener lifecycle and hello: the socket and SHM files must be safe before a client learns of them and gone before shutdown ends.
+              "server/websocket-server.ts": ["chmodSync", "existsSync", "lstatSync", "unlinkSync"],
               // Startup registry hydration: check persisted workspace directories before the runtime reconciliation service starts.
               "server/workspace-registry-bootstrap.ts": ["statSync"],
               // Terminal child process: hook config installation/removal is owned by terminal creation and teardown in the worker.
