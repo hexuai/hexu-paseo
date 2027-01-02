@@ -34,6 +34,7 @@ See [development.md](development.md) for dev daemon startup, lint/format checks,
 | --- | --- |
 | [architecture.md](architecture.md) | Gateway connection, bundled helper names, Paseo interoperability, and fork capabilities |
 | [development.md](development.md) | Local build, test, lint, upstream sync discipline, and standalone CI/release pipelines |
+| [llm-proxy.md](llm-proxy.md) | Loopback model discovery, chat completions, and fallback routing |
 | [roadmap.md](roadmap.md) | Current `0.23.3-hexu` baseline, active backend tracks, and non-goals |
 | [AGENTS.md](AGENTS.md) | Repository rules, documentation standards, and release notes and changelog standards |
 

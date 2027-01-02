@@ -2214,3 +2214,19 @@ export default function contribute(server: { registerProvider(p: ProviderRegistr
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("starts the LLM proxy on its own listener and closes it with the daemon", async () => {
+  const port = await findFreePort();
+  const daemon = await createTestPaseoDaemon({ proxy: { enabled: true, port } });
+  const url = `http://127.0.0.1:${port}/v1/models`;
+  try {
+    expect(await (await fetch(url)).json()).toEqual({ object: "list", data: [] });
+    const main = await fetch(`http://127.0.0.1:${daemon.port}/v1/models`);
+    expect(main.status).toBe(404);
+  } finally {
+    await daemon.close();
+  }
+  await expect(fetch(url)).rejects.toMatchObject({
+    cause: { code: "ECONNREFUSED" },
+  });
+});

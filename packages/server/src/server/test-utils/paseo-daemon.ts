@@ -29,6 +29,7 @@ interface TestPaseoDaemonOptions {
   hostnames?: PaseoDaemonConfig["hostnames"];
   listen?: string;
   listenPort?: number;
+  proxy?: PaseoDaemonConfig["proxy"];
   getTailscaleNetwork?: () => TailscaleNetwork;
   logger?: Parameters<typeof createPaseoDaemon>[1];
   mcpEnabled?: boolean;
@@ -250,6 +251,7 @@ async function prepareTestDaemonConfig(
   const listen = `${listenHost}:${listenPort}`;
   const config: PaseoDaemonConfig = {
     listen,
+    proxy: options.proxy,
     paseoHome,
     daemonVersion: options.daemonVersion,
     desktopManaged: options.desktopManaged,

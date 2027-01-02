@@ -1,3 +1,5 @@
+import type { LlmProxyConfig } from "./llm-proxy/config.js";
+import { startLlmProxy } from "./llm-proxy/server.js";
 import { createRealpathAwarePathMatcher } from "../utils/path.js";
 import { cleanupPendingWorktreeCreations } from "../utils/worktree.js";
 import { unarchiveWorkspaceAgents } from "./workspace-archive-service.js";
@@ -427,6 +429,7 @@ export type DaemonLifecycleIntent =
     };
 
 export interface PaseoDaemonConfig {
+  proxy?: LlmProxyConfig;
   listen: string;
   paseoHome: string;
   daemonVersion?: string;
@@ -2585,6 +2588,7 @@ async function assemblePaseoDaemon({
 
   let stopping = false;
 
+  let llmProxy: Awaited<ReturnType<typeof startLlmProxy>>;
   const start = async () => {
     let mainStarted = false;
     try {
@@ -2871,12 +2875,15 @@ async function assemblePaseoDaemon({
         }
       });
 
+      llmProxy = await startLlmProxy(config.proxy, config.providerOverrides, process.env, logger);
+
       // Start speech service after listening so synchronous Sherpa native
       // model loading doesn't block the server from accepting connections.
       speechService.start();
       scriptHealthMonitor.start();
     } catch (error) {
       stopping = true;
+      await llmProxy?.stop();
       // First, as in stop(): the resumes not yet started stay owed to the next start.
       restartRecovery.close();
       await disposeWorkspaceReconciliation();
@@ -2924,6 +2931,7 @@ async function assemblePaseoDaemon({
   const stop = async (options?: { keepTerminals?: boolean; keepAgents?: boolean }) => {
     stopping = true;
     try {
+      await llmProxy?.stop();
       // First, so nothing below starts another resume or releases messages waiting for one.
       restartRecovery.close();
       const keepTerminals = options?.keepTerminals === true;

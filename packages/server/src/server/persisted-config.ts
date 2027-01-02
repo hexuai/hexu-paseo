@@ -1,3 +1,4 @@
+import { LlmProxyConfigSchema } from "./llm-proxy/config.js";
 import { readFile } from "node:fs/promises";
 import { PluginRegistriesSchema } from "@getpaseo/protocol/plugin-registry";
 import { existsSync, readFileSync } from "node:fs";
@@ -509,6 +510,7 @@ export const PersistedConfigSchema = z
       .optional(),
 
     log: LogConfigSchema.optional(),
+    proxy: LlmProxyConfigSchema.optional(),
   })
   .strict();
 

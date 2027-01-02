@@ -12,7 +12,7 @@ const publishedSchema = JSON.parse(
   ),
 );
 
-test("editors accept the daemon's browser, profile, plugin and metadata configuration", () => {
+test("editors accept the daemon's browser, profile, plugin, proxy and metadata configuration", () => {
   const config = {
     $schema: "https://paseo.sh/schemas/paseo.config.v1.json",
     version: 1,
@@ -23,6 +23,12 @@ test("editors accept the daemon's browser, profile, plugin and metadata configur
     },
     pluginsEnabled: true,
     plugins: {},
+    proxy: {
+      enabled: true,
+      tokenEnv: "PROXY_TOKEN",
+      providers: { local: { baseUrl: "http://127.0.0.1:8000/v1", models: ["local-model"] } },
+      fallbackChain: [{ provider: "local", model: "local-model" }],
+    },
     agents: {
       metadataGeneration: {
         providers: [{ provider: "claude", model: "claude-opus-5" }],
