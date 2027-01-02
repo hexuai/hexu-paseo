@@ -20,6 +20,16 @@ type SupervisorLifecycleMessage =
       keepAgents: boolean;
     }
   | {
+      type: "paseo:standby";
+      listen: string;
+      serverId: string;
+    }
+  | {
+      type: "paseo:quiesced";
+      keepTerminals: boolean;
+      keepAgents: boolean;
+    }
+  | {
       type: "paseo:ready";
       listen: string;
       serverId: string;
@@ -397,21 +407,10 @@ async function main() {
 
   installSupervisorLivenessGuard();
 
-  try {
-    daemon = await createPaseoDaemon(
-      {
-        ...config,
-        onLifecycleIntent: handleLifecycleIntent,
-      },
-      logger,
-    );
-  } catch (err) {
-    logger.fatal({ err }, "Daemon bootstrap failed");
-    throw err;
-  }
+  const warmStandby = process.env.HEXU_WARM_STANDBY === "1";
 
-  try {
-    await daemon.start();
+  const publishReadyToSupervisor = async () => {
+    if (!daemon) return;
     const listenTarget = daemon.getListenTarget();
     const listen = formatListenTarget(listenTarget);
     if (!listen) {
@@ -437,6 +436,46 @@ async function main() {
       serverId: daemon.getServerId(),
       ...(ownerEndpoint ? { ownerEndpoint } : {}),
     });
+  };
+
+  try {
+    daemon = await createPaseoDaemon(
+      {
+        ...config,
+        warmStandby,
+        onWarmActivated: publishReadyToSupervisor,
+        onWarmQuiesced: () => {
+          sendSupervisorLifecycleMessage({
+            type: "paseo:quiesced",
+            keepTerminals: true,
+            keepAgents: true,
+          });
+        },
+        onLifecycleIntent: handleLifecycleIntent,
+      },
+      logger,
+    );
+  } catch (err) {
+    logger.fatal({ err }, "Daemon bootstrap failed");
+    throw err;
+  }
+
+  try {
+    await daemon.start();
+    if (warmStandby) {
+      const listenTarget = daemon.getListenTarget();
+      const listen = formatListenTarget(listenTarget);
+      if (!listen) {
+        throw new Error("Warm-standby daemon did not expose a listen target after startup");
+      }
+      sendSupervisorLifecycleMessage({
+        type: "paseo:standby",
+        listen,
+        serverId: daemon.getServerId(),
+      });
+    } else {
+      await publishReadyToSupervisor();
+    }
   } catch (err) {
     logger.fatal({ err }, "Daemon failed to start listening");
     throw err;

@@ -1,6 +1,7 @@
 import type { PluginSessionsRuntime } from "./agent-tools.js";
 import type { PluginLifecycle } from "./lifecycle/index.js";
 import path from "node:path";
+import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import type pino from "pino";
 import type { ProviderInstallation, ProviderRegistration } from "@getpaseo/plugin/server/provider";
@@ -137,6 +138,18 @@ interface PluginServiceDependencies {
 
 /** Cached native plugins start in 1 to 3 s; compiling one takes about a minute. */
 const NATIVE_STARTUP_GRACE_MS = 15_000;
+const DEFAULT_WARM_SLOW_PLUGIN_GRACE_MS = 5_000;
+
+export interface WarmReadinessStatus {
+  ready: boolean;
+  allReady: boolean;
+  fatal: boolean;
+  error?: string;
+  readyPlugins: string[];
+  starting: string[];
+  coreStarting: string[];
+  failedRequired: string[];
+}
 
 function resolvePluginStatus(input: {
   enabled: boolean;
@@ -181,6 +194,7 @@ export class PluginService {
   private startupComplete = false;
   /** Plugins from startup that have not started or failed yet. */
   private readonly startingPlugins = new Set<string>();
+  private coreSettledAtMs: number | null = null;
   private lateStarts: Promise<void> | null = null;
   private requestStop: () => void = () => undefined;
   private readonly stopRequested = new Promise<void>((resolve) => {
@@ -472,6 +486,139 @@ export class PluginService {
   /** Settles once plugins that outlasted start() have started or failed. Null when none did. */
   get pendingStarts(): Promise<void> | null {
     return this.lateStarts;
+  }
+
+  /**
+   * Reports whether plugins are ready for a warm handover cutover.
+   *
+   * Required, built-in, and bundled/prebuilt plugins always gate readiness. Slow-compiling
+   * third-party user plugins get a bounded grace window once core plugins have settled so a
+   * single uncompiled user plugin cannot stall a server update indefinitely.
+   */
+  getWarmReadiness(options?: {
+    slowPluginGraceMs?: number;
+    requiredPlugins?: readonly string[];
+    waitAll?: boolean;
+    nowMs?: number;
+  }): WarmReadinessStatus {
+    const config = this.configStore.get();
+    const running = this.runtime
+      .catalog()
+      .map((plugin) => plugin.id)
+      .sort((a, b) => a.localeCompare(b));
+    if (config.pluginsEnabled !== true) {
+      return {
+        ready: this.startupComplete,
+        allReady: this.startupComplete,
+        fatal: false,
+        readyPlugins: running,
+        starting: [],
+        coreStarting: [],
+        failedRequired: [],
+      };
+    }
+
+    const runningSet = new Set(running);
+    const starting = [...this.startingPlugins].sort((a, b) => a.localeCompare(b));
+    const explicitRequired = new Set(options?.requiredPlugins ?? []);
+    const envRequired = process.env.HEXU_WARM_REQUIRED_PLUGINS;
+    if (envRequired) {
+      for (const id of envRequired.split(",")) {
+        const trimmed = id.trim();
+        if (trimmed) explicitRequired.add(trimmed);
+      }
+    }
+    const waitAll = options?.waitAll ?? process.env.HEXU_WARM_WAIT_ALL_PLUGINS === "1";
+    const parsedGrace = Number(process.env.HEXU_WARM_SLOW_PLUGIN_GRACE_MS);
+    const slowPluginGraceMs =
+      options?.slowPluginGraceMs ??
+      (Number.isFinite(parsedGrace) && parsedGrace >= 0
+        ? parsedGrace
+        : DEFAULT_WARM_SLOW_PLUGIN_GRACE_MS);
+
+    const enabledEntries = Object.entries(config.plugins ?? {}).filter(
+      ([, source]) => source.enabled !== false,
+    );
+    const failedRequired: string[] = [];
+    for (const [pluginId, source] of enabledEntries) {
+      const mustSucceed = source.required === true || explicitRequired.has(pluginId);
+      if (mustSucceed && !runningSet.has(pluginId) && !this.startingPlugins.has(pluginId)) {
+        if (this.startupComplete || this.errors.has(pluginId)) {
+          failedRequired.push(pluginId);
+        }
+      }
+    }
+    failedRequired.sort((a, b) => a.localeCompare(b));
+
+    if (failedRequired.length > 0) {
+      const details = failedRequired
+        .map((id) => `${id} (${this.errors.get(id) ?? "plugin did not start"})`)
+        .join("; ");
+      return {
+        ready: false,
+        allReady: false,
+        fatal: true,
+        error: `Required plugins failed during warm-up: ${details}`,
+        readyPlugins: running,
+        starting,
+        coreStarting: [],
+        failedRequired,
+      };
+    }
+
+    if (!this.started) {
+      return {
+        ready: false,
+        allReady: false,
+        fatal: false,
+        readyPlugins: running,
+        starting,
+        coreStarting: starting,
+        failedRequired: [],
+      };
+    }
+
+    const coreStarting = starting.filter((pluginId) => {
+      if (waitAll) return true;
+      if (this.builtinPluginIds.has(pluginId) || explicitRequired.has(pluginId)) return true;
+      const source = config.plugins?.[pluginId];
+      if (!source) return false;
+      if (source.required === true) return true;
+      return this.isFastCorePlugin(source.path);
+    });
+
+    const allReady = this.startupComplete && starting.length === 0;
+    const nowMs = options?.nowMs ?? Date.now();
+    if (this.startupComplete && coreStarting.length === 0) {
+      this.coreSettledAtMs ??= nowMs;
+    } else {
+      this.coreSettledAtMs = null;
+    }
+
+    const graceElapsed =
+      this.coreSettledAtMs !== null && nowMs - this.coreSettledAtMs >= slowPluginGraceMs;
+    const ready = allReady || (this.startupComplete && coreStarting.length === 0 && graceElapsed);
+
+    return {
+      ready,
+      allReady,
+      fatal: false,
+      readyPlugins: running,
+      starting,
+      coreStarting,
+      failedRequired: [],
+    };
+  }
+
+  private isFastCorePlugin(rawPath: string): boolean {
+    if (!isNativeBuild()) return true;
+    const resolved = path.resolve(expandTilde(rawPath));
+    const execDir = path.dirname(process.execPath);
+    if (resolved.startsWith(`${execDir}${path.sep}`)) return true;
+    for (const marker of ["plugin.wasm", "dist", "prebuilt"]) {
+      if (existsSync(path.join(resolved, marker))) return true;
+    }
+    return false;
   }
 
   /**

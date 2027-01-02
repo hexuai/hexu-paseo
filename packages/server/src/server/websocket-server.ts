@@ -29,7 +29,7 @@ import {
   Tp3ShmRing,
   type Tp3UnixSocketAdapter,
 } from "@getpaseo/protocol/turbopaseo-node";
-import { chmodSync, existsSync, lstatSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, renameSync, unlinkSync } from "node:fs";
 import type { Server as NetServer } from "node:net";
 import { dirname } from "node:path";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
@@ -420,6 +420,7 @@ interface WebSocketServerConfig {
   daemonStatusRpc?: boolean;
   relayConfig?: boolean;
   startPaused?: boolean;
+  deferLocalListeners?: boolean;
   monotonicNow?: () => number;
   suspendGapDetector?: SuspendGapDetector;
   workspaceFileObserver: FileObserver;
@@ -1451,7 +1452,9 @@ export class VoiceAssistantWebSocketServer {
     });
 
     this.wss = this.createWebSocketServer(server, wsConfig);
-    this.startTp3UnixListener();
+    if (!wsConfig.deferLocalListeners) {
+      this.startTp3UnixListener();
+    }
     this.startRuntimeMetricsInterval();
     this.startApplicationSocketLeaseInterval();
 
@@ -1902,6 +1905,82 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  /** Starts local IPC listeners (TP3 Unix socket) when deferred during warm-standby boot. */
+  public startLocalListeners(): void {
+    if (!this.tp3UnixServer) {
+      this.startTp3UnixListener();
+    }
+  }
+
+  /**
+   * Notifies all connected clients of an imminent warm handover so they reconnect immediately
+   * without error banners or backoff, stops accepting new connections, and closes sockets cleanly.
+   */
+  public async broadcastHandoverAndPrepareShutdown(options?: {
+    retryAfterMs?: number;
+    reason?: string;
+  }): Promise<void> {
+    this.prepareForShutdown();
+    const retryAfterMs = options?.retryAfterMs ?? 0;
+    const reason = options?.reason ?? "warm_handover";
+    const notice = JSON.stringify({
+      type: "session",
+      message: {
+        type: "status",
+        payload: {
+          status: "daemon_handover",
+          retryAfterMs,
+          reason,
+        },
+      },
+    });
+    const uniqueConnections = this.snapshotSessionConnections();
+    const sockets = new Set<WebSocketLike>(this.pendingConnections.keys());
+    for (const connection of uniqueConnections) {
+      for (const ws of connection.sockets) {
+        sockets.add(ws);
+      }
+    }
+    const closes: Promise<void>[] = [];
+    for (const ws of sockets) {
+      if (ws.readyState === 1) {
+        try {
+          ws.send(notice);
+        } catch {
+          // Best-effort delivery before close.
+        }
+      }
+      closes.push(this.closeSocketForHandover(ws, reason));
+    }
+    await Promise.all(closes);
+    this.stopTp3UnixListener();
+  }
+
+  private async closeSocketForHandover(ws: WebSocketLike, reason: string): Promise<void> {
+    if (ws.readyState === 3) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          try {
+            ws.terminate?.();
+          } catch {
+            // Ignore termination error.
+          }
+          resolve();
+        }, 75);
+        ws.once("close", () => resolve());
+        try {
+          ws.close(1012, reason);
+        } catch {
+          resolve();
+        }
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** An archived or removed workspace keeps no setup snapshot in daemon memory. */
   private forgetSetupOfInactiveWorkspaces(): (() => void) | null {
     return (
@@ -2007,22 +2086,31 @@ export class VoiceAssistantWebSocketServer {
     const socketPath = envPath && envPath.length > 0 ? envPath : join(this.paseoHome, "tp3.sock");
     if (socketPath.length >= 104 || !existsSync(dirname(socketPath))) return;
     try {
-      if (existsSync(socketPath)) {
-        const st = lstatSync(socketPath);
+      // Atomic bind + rename avoids any ENOENT window during warm handover when path length allows.
+      const stagingPath = `${socketPath}.n${process.pid}`;
+      const useAtomicSwap = stagingPath.length < 104;
+      const bindPath = useAtomicSwap ? stagingPath : socketPath;
+      if (existsSync(bindPath)) {
+        const st = lstatSync(bindPath);
         if (st.isSocket()) {
-          unlinkSync(socketPath);
+          unlinkSync(bindPath);
         } else {
           return;
         }
       }
-      const srv = createTp3UnixServer(socketPath, (adapter: Tp3UnixSocketAdapter) => {
+      const srv = createTp3UnixServer(bindPath, (adapter: Tp3UnixSocketAdapter) => {
         void this.attachLocalTp3Socket(adapter);
       });
       srv.on("listening", () => {
         try {
-          chmodSync(socketPath, 0o600);
+          chmodSync(bindPath, 0o600);
+          if (useAtomicSwap) {
+            renameSync(bindPath, socketPath);
+          }
+          const st = lstatSync(socketPath);
+          this.tp3UnixSocketIdentity = { dev: st.dev, ino: st.ino };
         } catch {
-          // Best-effort owner-only permissions
+          // Best-effort owner-only permissions and atomic publish
         }
       });
       srv.on("error", (err: Error) => {
@@ -2030,6 +2118,7 @@ export class VoiceAssistantWebSocketServer {
         if (this.tp3UnixServer === srv) {
           this.tp3UnixServer = null;
           this.tp3UnixSocketPath = null;
+          this.tp3UnixSocketIdentity = null;
         }
       });
       srv.unref();
@@ -2067,8 +2156,10 @@ export class VoiceAssistantWebSocketServer {
     }
     const srv = this.tp3UnixServer;
     const socketPath = this.tp3UnixSocketPath;
+    const socketIdentity = this.tp3UnixSocketIdentity;
     this.tp3UnixServer = null;
     this.tp3UnixSocketPath = null;
+    this.tp3UnixSocketIdentity = null;
     if (srv) {
       try {
         srv.close();
@@ -2078,8 +2169,14 @@ export class VoiceAssistantWebSocketServer {
     }
     if (socketPath) {
       try {
-        if (existsSync(socketPath) && lstatSync(socketPath).isSocket()) {
-          unlinkSync(socketPath);
+        if (existsSync(socketPath)) {
+          const st = lstatSync(socketPath);
+          const sameSocket =
+            socketIdentity === null ||
+            (st.dev === socketIdentity.dev && st.ino === socketIdentity.ino);
+          if (st.isSocket() && sameSocket) {
+            unlinkSync(socketPath);
+          }
         }
       } catch {
         // Ignore unlink errors during shutdown
@@ -2737,6 +2834,7 @@ export class VoiceAssistantWebSocketServer {
   private tp3JournalWal: { close: () => void } | null = null;
   private tp3UnixServer: NetServer | null = null;
   private tp3UnixSocketPath: string | null = null;
+  private tp3UnixSocketIdentity: { dev: number; ino: number } | null = null;
   private readonly tp3UnixSockets = new WeakMap<WebSocketLike, Tp3UnixSocketAdapter>();
   private readonly tp3ShmRings = new WeakMap<WebSocketLike, Tp3ShmRing>();
   private readonly tp3ShmPaths = new WeakMap<WebSocketLike, string>();
