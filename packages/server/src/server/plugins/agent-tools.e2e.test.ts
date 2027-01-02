@@ -181,8 +181,14 @@ test("reports per-plugin context after launch through list and cached catalog re
   try {
     const uiDir = path.join(h.directory, "ui-only");
     await mkdir(uiDir);
-    await writeFile(path.join(uiDir, "paseo-plugin.json"), JSON.stringify({ id: "ui-only" }));
-    await writeFile(path.join(uiDir, "index.client.ts"), "export default function contribute() {}");
+    await writeFile(
+      path.join(uiDir, "paseo-plugin.json"),
+      JSON.stringify({ id: "ui-only", requirements: { paseo: ">=0.14.0-beta.1" } }),
+    );
+    await writeFile(
+      path.join(uiDir, "index.client.ts"),
+      "export default function contribute() { return () => {}; }",
+    );
     await h.client.installDirectoryPlugin(uiDir);
 
     const initialCatalog = await h.client.getPluginCatalog();
