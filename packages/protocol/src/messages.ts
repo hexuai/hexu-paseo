@@ -9336,6 +9336,21 @@ export function parseHubExecutionOutboundMessage(value: unknown): HubExecutionOu
 
 export type DaemonUpdateProgressMessage = z.infer<typeof DaemonUpdateProgressMessageSchema>;
 
+const contextSize = z.number().int().nonnegative();
+/** Latest successful interactive launch, or static registrations when measuredAgents is zero. */
+export const PluginContextStatsSchema = z.object({
+  systemPromptBytes: contextSize,
+  systemPromptTokens: contextSize,
+  toolCount: contextSize,
+  toolSchemaBytes: contextSize,
+  toolSchemaTokens: contextSize,
+  totalBytes: contextSize,
+  totalTokens: contextSize,
+  tools: z.array(z.object({ name: z.string(), bytes: contextSize, tokens: contextSize })),
+  measuredAgents: contextSize,
+});
+export type PluginContextStats = z.infer<typeof PluginContextStatsSchema>;
+
 export const PluginCatalogGetResponseSchema = z.object({
   type: z.literal("plugin.catalog.get.response"),
   payload: z.object({
@@ -9348,6 +9363,7 @@ export const PluginCatalogGetResponseSchema = z.object({
         /** SHA-256 of `clientBundle`, hex encoded. */
         clientBundleHash: z.string().optional(),
         requirements: PluginRequirementsSchema.optional(),
+        contextStats: PluginContextStatsSchema.optional(),
       }),
     ),
   }),
@@ -9374,6 +9390,7 @@ export const PluginListItemSchema = z.object({
   // COMPAT(pluginRequired): added in v0.20.4, older daemons omit this field; remove compat note after 2027-06-09.
   required: z.boolean().optional(),
   status: PluginStatusSchema,
+  contextStats: PluginContextStatsSchema.optional(),
   source: z.enum(["directory", "git"]).optional(),
   npm: PluginNpmInstallationSchema.optional(),
   installation: PluginInstallationSchema.optional(),

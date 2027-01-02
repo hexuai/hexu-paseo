@@ -1,3 +1,5 @@
+import type { PluginContextStats } from "@getpaseo/protocol/messages";
+import { measureContext } from "./context-stats.js";
 import { PluginIdSchema } from "@getpaseo/protocol/plugin-config";
 import { raceAbort } from "../../utils/race-abort.js";
 import { restoreLegacyPluginStorage } from "./legacy-storage.js";
@@ -631,6 +633,7 @@ function send(child: PluginChild, message: PluginProcessRequest): Promise<void> 
 export class PluginRuntime {
   readonly authentication: AuthenticationService;
   private readonly plugins = new Map<string, LoadedPlugin>();
+  private readonly contextStats = new WeakMap<LoadedPlugin, PluginContextStats>();
   private readonly hooksByName = new Map<string, LoadedPlugin[]>();
   private worktreeManagers: LoadedPlugin[] = [];
   private worktreeRemoveCount = 0;
@@ -674,6 +677,12 @@ export class PluginRuntime {
       {
         sessionOpenPlugins: () => this.sessionOpenPlugins(),
         detachEverywhere: (agentId) => this.detachTools(agentId),
+        recordContext: ({ pluginId, pluginInstanceId, systemPromptBytes, tools }) => {
+          const loaded = this.plugins.get(pluginId);
+          if (!loaded || loaded.instanceId !== pluginInstanceId) return;
+          const measuredAgents = (this.contextStats.get(loaded)?.measuredAgents ?? 0) + 1;
+          this.contextStats.set(loaded, measureContext(systemPromptBytes, tools, measuredAgents));
+        },
       },
       this.logger,
     );
@@ -735,7 +744,11 @@ export class PluginRuntime {
     publishTurn: Promise<unknown> = Promise.resolve(),
   ): Promise<void> {
     if (this.plugins.has(input.id)) throw new Error(`Plugin is already running: ${input.id}`);
-    await this.trackStartup(input.id, () => true, () => this.loadBuiltin(input, publishTurn));
+    await this.trackStartup(
+      input.id,
+      () => true,
+      () => this.loadBuiltin(input, publishTurn),
+    );
   }
 
   private async loadBuiltin(input: BuiltinPlugin, publishTurn: Promise<unknown>): Promise<void> {
@@ -876,11 +889,17 @@ export class PluginRuntime {
     return true;
   }
 
+  getContextStats(pluginId: string): PluginContextStats {
+    const loaded = this.plugins.get(pluginId);
+    return (loaded && this.contextStats.get(loaded)) ?? measureContext(0, [], 0);
+  }
+
   catalog(): Array<{
     id: string;
     clientBundle: string;
     clientBundleHash: string;
     requirements?: PluginRequirements;
+    contextStats?: PluginContextStats;
   }> {
     return [...this.plugins.values()]
       .map(({ id, clientBundle, clientBundleHash, requirements }) => ({
@@ -888,6 +907,7 @@ export class PluginRuntime {
         clientBundle,
         clientBundleHash,
         requirements,
+        contextStats: this.getContextStats(id),
       }))
       .sort((left, right) => PLUGIN_ID_COLLATOR.compare(left.id, right.id));
   }
@@ -2933,6 +2953,7 @@ export class PluginRuntime {
     if (existing) {
       this.unregisterPlugin(existing);
     }
+    this.contextStats.set(loaded, measureContext(0, loaded.wasm?.tools ?? [], 0));
     this.plugins.set(loaded.id, loaded);
     for (const hook of new Set(loaded.hooks)) {
       this.addHookSubscriber(hook, loaded);
